@@ -115,11 +115,9 @@ const PROBES = {
     },
     {
       name: 'try-in-fn-return',
-      // ⚠️ 已知分歧：**解释器**在这里是错的。`return` 在 try 块内时解释器会把它
-      // 当成异常吞进 catch（f(-1) 应返回 "ok"，解释器却返回 "caught:[object Object]"），
-      // 因为解释器用"抛出信号"实现 return。CLC 生成的是 setjmp/longjmp + 显式 return，
-      // 行为正确（返回 "ok"）。此条不计入 PASS/FAIL，只报告。
-      knownDivergence: '解释器把 try 块内的 return 误判为异常（解释器缺陷），CLC 行为正确',
+      // 曾在解释器侧失败（try 块内的 return 被 catch 吞掉），已在 src/core/interpreter.ts
+      // 的 executeTry 修复（放行 ReturnSignal / BreakException / ContinueException / YieldSignal）。
+      // 回归：tests/unit/test-try-catch-control-flow.js
       src: 'fn f(x) {\n  try {\n    if x > 0 {\n      throw "positive"\n    }\n    return "ok"\n  } catch(e) {\n    return "caught:" + e\n  }\n}\nprint(f(1))\nprint(f(-1))',
     },
     {

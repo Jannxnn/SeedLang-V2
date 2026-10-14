@@ -130,12 +130,12 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 | P3 | `match` 模式匹配 | 🟡 部分：**切片 1** 已可用 —— 字面量模式（数字/字符串/布尔）+ 通配 `_`，含「无匹配项抛运行时错误」；范围 `1..10` / 守卫 `when` / 解构 / 或模式未实现。验收：`npm run verify:clc-feature` |
 | P3 | `generics` 泛型 | ⬜ 计划中 |
 
-> **已知分歧（CLC 正确、解释器有缺陷）**：`return` 写在 `try` 块内时，解释器会把 `return`
-> 当成异常吞进 `catch` —— 实测
-> `fn f(x) { try { if x > 0 { throw "p" } return "ok" } catch(e) { return "caught:" + e } }`
-> 在未抛出的分支（`f(-1)`）返回 `caught:[object Object]` 而非 `"ok"`（解释器用"抛出信号"实现
-> return，被 try/catch 误捕）。CLC 生成的代码行为正确。
-> 复现与对照：`npm run verify:clc-feature` 的 `try-in-fn-return` 探针（标记为 DIVERGE）。
+> **已修复的解释器缺陷（2026-10-15）**：`return` / `break` / `continue` 写在 `try` 块内时，
+> 解释器曾把它们当成异常吞进 `catch`（例如 `fn f(x) { try { if x > 0 { throw "p" } return "ok" }
+> catch(e) { return "caught:" + e } }` 在 `f(-1)` 返回 `caught:[object Object]` 而非 `"ok"`）。
+> 根因：`executeTry` 的 `catch (e)` 无差别捕获了 `ReturnSignal` / `BreakException` /
+> `ContinueException` / `YieldSignal` 这些**控制流信号**。现已在 `src/core/interpreter.ts`
+> 中放行这四类信号。回归测试：`tests/unit/test-try-catch-control-flow.js`（11 例）。
 
 ---
 

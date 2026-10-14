@@ -3216,6 +3216,14 @@ export class Interpreter {
       }
       return result;
     } catch (e) {
+      // 控制流信号**不是错误**：return / break / continue / yield 在 try 块内必须原样
+      // 向上传播，否则会被 catch 吞掉。缺陷实录（修复前）：
+      //   fn f(x) { try { if x > 0 { throw "p" } return "ok" } catch(e) { return "caught:" + e } }
+      //   f(-1) 本应返回 "ok"，实际返回 "caught:[object Object]" —— return 被当成异常捕获。
+      if (e instanceof ReturnSignal || e instanceof BreakException
+          || e instanceof ContinueException || e instanceof YieldSignal) {
+        throw e;
+      }
       if (tryStmt.catchClause) {
         if (tryStmt.catchClause.param) {
           this.environment.define(tryStmt.catchClause.param, {

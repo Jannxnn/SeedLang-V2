@@ -78,6 +78,7 @@ const allTestFiles = [
     { name: 'CLC Symbol Contract', file: 'unit/test-clc-symbols.js', expected: 6, format: 'unit', tier: TIER_QUICK },
     { name: 'CLC Corpus Symbol Scan', file: 'unit/test-clc-corpus-symbols.js', expected: 5, format: 'unit', tier: TIER_STANDARD },
     { name: 'sleep Blocking Semantics', file: 'unit/test-sleep-blocks.js', expected: 6, format: 'unit', tier: TIER_STANDARD },
+    { name: 'try/catch Control-Flow Signals', file: 'unit/test-try-catch-control-flow.js', expected: 11, format: 'unit', tier: TIER_QUICK },
     { name: 'Diff-Engine Classifier', file: 'unit/test-diff-classifier.js', expected: 14, format: 'unit', tier: TIER_QUICK },
     { name: 'Published Package Usability', file: 'unit/test-published-package.js', expected: 7, format: 'unit', timeout: 300, tier: TIER_STANDARD },
     { name: 'Concurrent Safety Unit Test', file: 'unit/test-concurrent.js', expected: 22, format: 'unit', tier: TIER_STANDARD },
