@@ -62,7 +62,7 @@ npm run run:clc-seed
 #    （输入/输出路径写死为 selfhost/clc/clc_cli_full.{seed,c}），会直接往仓库里写文件。
 #    要做「用 clc.seed 重建编译器」的验收，请用下面这条（在临时目录里跑，不污染仓库）。
 
-# 路径 B：用 clc.seed 重建编译器并做行为验收 —— 已通过（12/12）
+# 路径 B：用 clc.seed 重建编译器并做行为验收 —— 已通过（13/13 + 逐字节不动点）
 npm run verify:clc-seed
 #    加 --chain 8 会继续迭代自举链，直到**逐字节不动点**并验收不动点编译器的行为
 #    （已达成：gen 4 与 gen 3 的生成 C 逐字节相同）

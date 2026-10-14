@@ -550,7 +550,7 @@ if expr.op == "||" || expr.op == "or" {
 ```bash
 npm run verify:clc-seed -- --chain 8
 #   gen 4: C=210046  gcc=ok  fixed-point=YES
-#   [PASS] 行为一致（12/12）
+#   [PASS] 行为一致（13/13）
 #   [PASS] 自举链不动点（含不动点编译器的行为验收）
 
 npm run verify:clc-feature logic
@@ -574,3 +574,99 @@ npm run verify:clc-feature logic
 ```
 
 这不是"把失败藏起来"：该用例没有任何断言失败，只是默认超时对它偏紧。
+
+---
+
+## 11. 自查发现：自举烟测的定点项被**静默降级成 SKIP**（并由此修掉 2 条过时断言）
+
+改完 §9 之后，`npm run test:bootstrap` 仍然报 **10 passed / 0 failed** —— 看起来全绿。
+但用严格模式一跑就露馅了：
+
+```bash
+SEED_CLC_BOOTSTRAP_STRICT=1 node tests/bootstrap/test-clc-bootstrap.js
+#   [FAIL] Self-bootstrap fixed point
+#   Summary: 8 passed, 1 failed
+```
+
+也就是说那条"Self-bootstrap fixed point"已经从 **PASS 悄悄变成 SKIP**，而 SKIP 在默认模式下
+**不算失败**。这正是本项目最该警惕的失败模式——**"绿"不等于"验过"**，
+上一轮 §7 G 的缺陷之所以能潜伏，也是同一个原因（`sl_v_len` 把错误静默吞掉）。
+
+### 为什么会降级
+
+`tests/bootstrap/test-clc-bootstrap.js` 的定点项比较的是：
+
+```
+boot1.c = clc_cli.exe(种子)        # 签入编译器产出的 C
+boot2.c = gcc(boot1.c)(种子)       # 由上一代再编一次
+h1 === h2 ?
+```
+
+这要求**签入 `clc_cli.exe` 的代码生成与种子源码所描述的代码生成一致**。
+而签入的 `clc_cli.exe` 是一个**更老的编译器**：它生成 `sl_v_and(` / `sl_v_or(`、
+位运算没有整数快速路径、`main` 里没有 try/catch 的 `jmp_buf` 帧。
+§9 把种子的 `&&` / `||` 改成短路之后，两边就对不上了 → 哈希不等 → **SKIP**。
+
+> 附带说明一处**设计上的不对称**：`clc.seed`（38 KB，冻结的最小自举种子）至今仍是
+> 老代码生成（急切 `&&`、宽松 `sl_v_len`）。这**无害** —— 它只被喂一个固定输入
+> `clc_cli_full.seed`，且路径 B 的行为验收 13/13 通过。但它解释了为什么路径 B 里
+> `stageB` 是宽松的、而 `g2.exe` 是严格的：前者由 `clc.seed` 生成，后者由 `clc_cli_full.seed` 生成。
+
+### 修复
+
+按 `tests/bootstrap/test-clc-bootstrap.js` 头部早就写好的要求重建签入编译器
+（"更新 compileToC 后请重新编译 `selfhost/clc/clc_cli.exe`"）：
+
+```bash
+# 1) 签入 exe 是旧解析器，解析不了类型标注，先擦
+node tools/strip-type-annotations.js selfhost/clc/clc_cli_full.seed /tmp/rb/seed_stripped.seed
+# 2) 旧 exe 编种子 -> C
+./selfhost/clc/clc_cli.exe /tmp/rb/seed_stripped.seed /tmp/rb/boot1.c
+gcc -O0 -w -I tools/clc -I . /tmp/rb/boot1.c -o /tmp/rb/boot1.exe -lm
+# 3) 再迭代一代，确认**幂等**（这才是"不动点"）
+/tmp/rb/boot1.exe /tmp/rb/seed_stripped.seed /tmp/rb/boot2.c
+gcc -O0 -w -I tools/clc -I . /tmp/rb/boot2.c -o /tmp/rb/boot2.exe -lm
+/tmp/rb/boot2.exe /tmp/rb/seed_stripped.seed /tmp/rb/boot3.c
+cmp /tmp/rb/boot2.c /tmp/rb/boot3.c      # 必须逐字节相同
+# 4) 装回去（clc_cli.exe 不在 git 里，是本地构建产物）
+cp /tmp/rb/boot2.exe selfhost/clc/clc_cli.exe
+```
+
+⚠️ **`selfhost/clc/clc_cli.exe` 不被 git 跟踪**（`git ls-files selfhost/clc/` 只有 3 个 `.seed`）。
+所以每次改动 CLC 的代码生成之后，**每个 checkout 都要各自重建一次**，否则定点项会静默 SKIP。
+
+### 顺带修掉 2 条**过时断言**
+
+重建后 `tests/bootstrap/test-clc-bootstrap.js` 有两条用例立刻失败 —— 它们此前"通过"
+纯粹是因为 stage0 是个老编译器，断言的是**老代码生成**的实现细节：
+
+| 用例 | 原断言 | 问题 | 现在 |
+|---|---|---|---|
+| Test 7 `and/or/not` | 生成的 C 含 `sl_v_and(` / `sl_v_or(` | §9 之后改成 C 自带的 `&&` / `||` | 断言 `&&` / `||` + `sl_v_not(`（**顺带成了 §9 的回归保护**：退回函数调用就会失败） |
+| Test 8 `Bitwise operators` | 含 `sl_v_bitAnd` 等 6 个助手 | 字面量操作数会命中整数快速路径，折叠成 `sl_int((5) & (3))`，助手根本不生成 | 把测试程序的操作数换成**非字面量**（`m.k`），助手就真的被生成——保留原断言，且测的是更有意义的路径 |
+
+### 结果
+
+```bash
+SEED_CLC_BOOTSTRAP_STRICT=1 node tests/bootstrap/test-clc-bootstrap.js
+#   Summary: 9 passed, 0 failed, 0 skipped
+```
+
+从"10 passed（含 1 条静默 SKIP）"变成"9 passed / **0 skipped**"——**数字变少，可信度变高**。
+
+### 顺带的收益：路径 A / B 也变强了
+
+把 stage0 换成"与种子代码生成一致"的编译器之后，另两项验收同时提升：
+
+| 项 | 重建前 | 重建后 |
+|---|---|---|
+| 路径 A `生成 C 相同` | `no`（只有行为一致） | **`YES`**（生成的 C **逐字节相同**） |
+| 路径 B 可比较用例 | `12/12`（签入编译器连 `range` 都编不过，该项 `FAIL(gcc)`） | **`13/13`**（`range` 也通过） |
+
+原因很直接：老 stage0 缺少整数快速路径、`range`、try/catch 等实现，
+它生成的 C 与新种子描述的代码生成**本来就不可能一致**。
+`C-eq` 从 `no` 变成 `YES` 说明"签入编译器 ↔ 种子"这一环现在是**真正对齐**的。
+
+> **教训**：本项目里凡是"静默返回 / 静默跳过"的地方，都要顺手确认它**没有在掩盖问题**。
+> `sl_v_len` 静默返回 0 掩盖了 §9；定点项的 SKIP 掩盖了 stage0 漂移。
+> 判断自举是否真的健康，请用 `SEED_CLC_BOOTSTRAP_STRICT=1`。

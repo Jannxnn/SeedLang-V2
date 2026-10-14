@@ -38,12 +38,17 @@
 
 | 路径 | 结果 |
 |---|---|
-| **A. 使用仓库签入的 `selfhost/clc/clc_cli.exe`** | ✅ **可用**（能正确编译，产物可编译可运行） |
-| **B. 用 `clc.seed` 生成 C → 编译 → 得到编译器** | ✅ **可用 + 达到自举不动点**：重建出的编译器 **12/12 程序与签入编译器 stdout 逐字节一致**，且自举链在第 4 代**逐字节收敛** |
+| **A. 使用仓库签入的 `selfhost/clc/clc_cli.exe`** | ✅ **可用**：**20/20 程序 stdout 一致**，且**生成的 C 逐字节相同**（`C-eq=YES`） |
+| **B. 用 `clc.seed` 生成 C → 编译 → 得到编译器** | ✅ **可用 + 达到自举不动点**：重建出的编译器 **13/13 程序与签入编译器 stdout 逐字节一致**，且自举链在第 4 代**逐字节收敛** |
 | **C. 用 TS CLC（`--compile-c`）直接编 `clc_cli_full.seed` → 编译** | ✅ **可用**：**18/18 可比较程序与签入编译器 stdout 逐字节一致** |
 
+> ⚠️ **`selfhost/clc/clc_cli.exe` 不被 git 跟踪**（本地构建产物）。改动 CLC 的代码生成后
+> 必须重建它，否则路径 A 的 `C-eq` 与冒烟测试的定点项会退化（后者是**静默 SKIP**，默认模式看不出来）。
+> 重建步骤与两个"静默掩盖问题"的实例见 [CLC_CODEGEN_FIXES.md](./CLC_CODEGEN_FIXES.md) §11。
+> 判断自举是否真的健康请用 `SEED_CLC_BOOTSTRAP_STRICT=1`。
+
 > 完整记录见 [CLC_TYPE_ANNOTATIONS.md](./CLC_TYPE_ANNOTATIONS.md) §43–§47。复现：
-> `npm run verify:clc-seed -- --chain 8`（路径 B：**12/12 PASS + 不动点 PASS**）、
+> `npm run verify:clc-seed -- --chain 8`（路径 B：**13/13 PASS + 不动点 PASS**）、
 > `npm run verify:clc-ts`（路径 C，**18/18 PASS**，另有 7/7 仅路径 C 的 `range` 用例）、
 > `node tools/clc-bootstrap-acceptance.js`（路径 A，**20/20 PASS**）。
 >
@@ -56,13 +61,16 @@
 
 ```
 === 自举链（stageB 再编 clc_cli_full.seed） ===
-  gen 2: C=176185  gcc=ok  fixed-point=no
-  gen 3: C=175746  gcc=ok  fixed-point=no
-  gen 4: C=175746  gcc=ok  fixed-point=YES
+  gen 2: C=210386  gcc=ok  fixed-point=no
+  gen 3: C=210046  gcc=ok  fixed-point=no
+  gen 4: C=210046  gcc=ok  fixed-point=YES
   -> 达到不动点（本代生成的 C 与上一代逐字节相同）
 --- 不动点编译器的行为验收（对签入编译器）---
-  可对比 12 例，stdout 相同 12/12
+  可对比 13 例，stdout 相同 13/13
 ```
+
+> `C=` 的数值随生成 C 的写法变化（例如把 `sl_v_and(a, b)` 展开成短路形式就会变大），
+> **它不是基准**；判断只看 `fixed-point=YES`。
 
 > 达成这一点的关键是 `tools/clc/sl_runtime.h` 的 `sl_to_str` 缺陷：
 > 它对 **SL_INT / SL_DBL 返回 NULL**，而 `sl_v_add` 把 NULL 当字符串 `"null"` ——

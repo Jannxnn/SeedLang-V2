@@ -298,7 +298,14 @@ function runAll() {
             runCmd(CLC_CLI, [seedFile, outFile], { cwd: tmpdir });
             if (!fs.existsSync(outFile)) throw new Error('logic_out.c not generated');
             const content = fs.readFileSync(outFile, 'utf8');
-            const expected = ['sl_v_and(', 'sl_v_or(', 'sl_v_not('];
+            /**
+             * `&&` / `||` 现在降级为 **C 自带的 `&&` / `||`**（承载短路语义，
+             * 见 docs/CLC_CODEGEN_FIXES.md §9），不再生成 `sl_v_and(` / `sl_v_or(` 调用。
+             * 断言改为"运算符本身"，这正好也是 §9 那处修复的回归保护：
+             * 一旦退回 `sl_v_and(...)` 函数调用，短路就没了，这里会失败。
+             * `not` 仍走 `sl_v_not(`。
+             */
+            const expected = ['&&', '||', 'sl_v_not('];
             for (const fn of expected) {
                 if (!content.includes(fn)) throw new Error(`Missing ${fn} in generated C`);
             }
@@ -308,7 +315,14 @@ function runAll() {
         // Test 8: Bitwise operators
         results.push(test('Bitwise operators', () => {
             const seedFile = path.join(tmpdir, 'bitwise.seed');
-            fs.writeFileSync(seedFile, 'print(5 & 3)\nprint(5 | 3)\nprint(5 ^ 3)\nprint(~5)\nprint(1 << 4)\nprint(16 >> 2)\n', 'utf8');
+            /**
+             * 操作数故意**不用字面量**：位运算对字面量会命中整数快速路径，
+             * 直接折叠成 `sl_int((5) & (3))`（`gCIntExpr` 能给出整数表达式），
+             * 运行时助手 `sl_v_bitAnd` 等根本不会被生成。
+             * 用 `m.k`（map 成员，整数上下文里拿不到整数表达式）才能真的走到助手，
+             * 这也正是本用例想覆盖的路径。
+             */
+            fs.writeFileSync(seedFile, 'm = { k: 5 }\nprint(m.k & 3)\nprint(m.k | 3)\nprint(m.k ^ 3)\nprint(~m.k)\nprint(m.k << 4)\nprint(m.k >> 2)\n', 'utf8');
             const outFile = path.join(tmpdir, 'bitwise_out.c');
             runCmd(CLC_CLI, [seedFile, outFile], { cwd: tmpdir });
             if (!fs.existsSync(outFile)) throw new Error('bitwise_out.c not generated');
