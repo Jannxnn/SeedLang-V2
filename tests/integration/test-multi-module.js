@@ -1,6 +1,7 @@
 // 多模块集成测试：验证跨模块依赖、循环引用、模块缓存、命名空间隔离等复杂模块场景
 
 const { SeedLangVM } = require('../../src/runtime/vm.js');
+const Interp = require('../../dist/index.js');
 
 console.log('=== Integration Tests ===\n');
 
@@ -67,17 +68,29 @@ result = parsed.method
     assertEqual(vm.vm.globals.result, 'GET');
 });
 
-test('Time and string processing integration', () => {
+test('Datetime module and builtin clock integration', () => {
     const vm = new SeedLangVM();
+    // 断言真实取值，而不是"调用不报错也算过"：
+    // `time` 是文档化内置函数（毫秒时间戳），模块侧改名为 `datetime`，两者互不遮蔽。
     const result = vm.run(`
-import time as time
+import datetime as dt
 
-timestamp = time.now()
-dateStr = time.date()
-timeStr = time.time()
-result = "Date: " + dateStr + " Time: " + timeStr
+ms = dt.now()
+isNumber = dt.now() > 0
+dateType = type(dt.date())
+timeType = type(dt.time())
+builtinType = type(time())
+tsType = type(timestamp())
+result = "Date: " + dt.date() + " Time: " + dt.time()
 `);
     assertEqual(result.success, true);
+    assertEqual(typeof vm.vm.globals.ms, 'number');
+    assertEqual(vm.vm.globals.isNumber, true);
+    assertEqual(vm.vm.globals.dateType, 'string');
+    assertEqual(vm.vm.globals.timeType, 'string');
+    // 内置 time() 必须仍是函数调用结果（曾因模块同名覆盖而静默返回 null）
+    assertEqual(vm.vm.globals.builtinType, 'number');
+    assertEqual(vm.vm.globals.tsType, 'number');
     assertEqual(vm.vm.globals.result.includes('Date:'), true);
 });
 
@@ -184,6 +197,48 @@ result = deserialized.name
 
 console.log('\n--- Async and Module Integration Tests ---');
 
+test('Parallel API is module-form (no global parallelMap)', () => {
+    // 早期文档把并行 API 写成全局的 parallelMap/parallelFilter/parallelReduce，
+    // 但这三个名字**从未存在**：解释器会报 Undefined variable，而 --vm 会静默返回 null/空数组。
+    // 真实 API 是模块形式，这里把正确用法固定下来，避免文档再走回头路。
+    const vm = new SeedLangVM();
+    // 注意：本语言的 canonical 顺序是 reduce(arr init fn)（数组、初值、函数），
+    // 与 JS 的 arr.reduce(fn, init) 不同；`p.reduce` 与全局 `reduce` 顺序一致。
+    const result = vm.run(`
+import parallel as p
+
+xs = [1 2 3]
+doubled = p.map(xs (x) => x * 2)
+kept = p.filter(xs (x) => x > 1)
+total = p.reduce(xs 0 (a b) => a + b)
+ser = reduce(xs 0 (a b) => a + b)
+result = toString(len(doubled)) + "," + toString(len(kept)) + "," + toString(total) + "," + toString(ser)
+`);
+    assertEqual(result.success, true);
+    assertEqual(vm.vm.globals.result, '3,2,6,6');
+});
+
+test('undefined global is an error on the interpreter path', () => {
+    // 与上一条配套：确认"不存在的全局名"在解释器侧是**硬错误**，
+    // 而 --vm 侧是静默 null（该差异已记录在 docs/VM_CHARACTERISTICS.md）。
+    const out = [];
+    const origLog = console.log;
+    const origErr = console.error;
+    console.log = (...a) => out.push(a.join(' '));
+    console.error = (...a) => out.push(a.join(' '));
+    let caught = null;
+    try {
+        Interp.run('r = parallelMap([1 2 3], (x) => x * 2)\n');
+    } catch (e) {
+        caught = e;
+    } finally {
+        console.log = origLog;
+        console.error = origErr;
+    }
+    assertEqual(caught !== null, true);
+    assertEqual(/Undefined variable/.test(String(caught.message)), true);
+});
+
 test('Async and parallel module integration', () => {
     const vm = new SeedLangVM();
     const result = vm.run(`
@@ -197,15 +252,20 @@ result = map(items processItem)
     assertEqual(result.success, true);
 });
 
-test('Async and time module integration', () => {
+test('Async and datetime module integration', () => {
     const vm = new SeedLangVM();
+    // 原版这里调用 `time.format(start)`，但 datetime/time 模块从未导出 format，
+    // 而 VM 对缺失成员返回 null 且不报错，于是该断言实际什么都没验证。改为断言真实取值。
     const result = vm.run(`
-import time as time
+import datetime as dt
 
-start = time.now()
-result = time.format(start)
+start = dt.now()
+elapsed = dt.now() - start
+nonNegative = elapsed >= 0
+result = nonNegative
 `);
     assertEqual(result.success, true);
+    assertEqual(vm.vm.globals.nonNegative, true);
 });
 
 console.log('\n--- Error Handling Integration Tests ---');

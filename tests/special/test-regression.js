@@ -1,7 +1,7 @@
 // 回归测试集合：收集历史 bug 修复对应的回归用例，防止已修复问题再次出现
 
 const { SeedLangVM } = require('../../src/runtime/vm.js');
-const { execSync } = require('child_process');
+const { execChildSync } = require('../helpers/child-runner');
 const fs = require('fs');
 const path = require('path');
 
@@ -259,7 +259,7 @@ const TMP_JS = path.join(__dirname, '_tmp_forin_test.js');
 
 function compileSeedToJS(code) {
     fs.writeFileSync(TMP_SEED, code, 'utf8');
-    execSync(`node "${path.join(__dirname, '../../dist/cli.js')}" --compile "${TMP_SEED}" -o "${TMP_JS}"`, { encoding: 'utf8' });
+    execChildSync(process.execPath, [path.join(__dirname, '../../dist/cli.js'), '--compile', TMP_SEED, '-o', TMP_JS]);
     const js = fs.readFileSync(TMP_JS, 'utf8');
     fs.unlinkSync(TMP_SEED);
     fs.unlinkSync(TMP_JS);

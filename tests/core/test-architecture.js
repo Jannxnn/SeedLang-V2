@@ -426,37 +426,29 @@ test('cli', 'File execution', () => {
     const testFile = path.join(__dirname, 'test-cli-temp.seed');
     fs.writeFileSync(testFile, 'print("CLI test")');
     
-    const { execSync } = require('child_process');
-    const output = execSync(`node ${path.join(__dirname, '../../dist/cli.js')} ${testFile}`, {
-        encoding: 'utf-8'
-    });
-    
+    const { execChildSync } = require('../helpers/child-runner');
+    const output = execChildSync(process.execPath, [path.join(__dirname, '../../dist/cli.js'), testFile]);
+
     fs.unlinkSync(testFile);
     assertEqual(output.includes('CLI test'), true);
 });
 
 test('cli', 'Eval mode', () => {
-    const { execSync } = require('child_process');
-    const output = execSync(`node ${path.join(__dirname, '../../dist/cli.js')} --eval "print(123)"`, {
-        encoding: 'utf-8'
-    });
+    const { execChildSync } = require('../helpers/child-runner');
+    const output = execChildSync(process.execPath, [path.join(__dirname, '../../dist/cli.js'), '--eval', 'print(123)']);
     assertEqual(output.includes('123'), true);
 });
 
 test('cli', 'Version flag', () => {
-    const { execSync } = require('child_process');
-    const output = execSync(`node ${path.join(__dirname, '../../dist/cli.js')} --version`, {
-        encoding: 'utf-8'
-    });
+    const { execChildSync } = require('../helpers/child-runner');
+    const output = execChildSync(process.execPath, [path.join(__dirname, '../../dist/cli.js'), '--version']);
     const pkg = require(path.join(__dirname, '../../package.json'));
     assertEqual(output.includes(`SeedLang v${pkg.version}`), true);
 });
 
 test('cli', 'Help flag', () => {
-    const { execSync } = require('child_process');
-    const output = execSync(`node ${path.join(__dirname, '../../dist/cli.js')} --help`, {
-        encoding: 'utf-8'
-    });
+    const { execChildSync } = require('../helpers/child-runner');
+    const output = execChildSync(process.execPath, [path.join(__dirname, '../../dist/cli.js'), '--help']);
     assertEqual(output.includes('Usage:'), true);
 });
 

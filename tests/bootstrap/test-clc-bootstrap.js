@@ -17,11 +17,38 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { execFileSync, execSync } = require('child_process');
+const { envWithCompilerOnPath } = require('../../tools/resolve-gcc');
 
 const root = path.resolve(__dirname, '..', '..');
 
 const CLC_CLI = path.join(root, 'selfhost', 'clc', 'clc_cli.exe');
 const SEED_SOURCE = path.join(root, 'selfhost', 'clc', 'clc_cli_full.seed');
+
+/**
+ * MSYS2 的 cc1 依赖编译器目录下的 DLL，该目录默认不在 PATH —— 不注入时
+ * hello-world 探测静默失败，整个测试会被误判为"无编译器"而跳过。
+ * runCmd 默认带上；gccCompile 等地自行覆盖时以调用方为准。
+ */
+let GCC_ENV = null;
+
+/**
+ * seed 里现在带 `: any` 类型标注（见 tools/annotate-ast-params.js），
+ * 而签入的 `clc_cli.exe` 用的是旧解析器，**解析不了标注**
+ * （直接 `Parse error: expected IDENT got COLON`）。
+ *
+ * 所以凡是"把 seed 喂给 exe"的地方，都必须先擦掉标注 ——
+ * 用 tools/strip-type-annotations.js，实测擦除后与原始无标注版本逐字节等价。
+ */
+function seedSourceForExe(tmpdir) {
+  const raw = fs.readFileSync(SEED_SOURCE, 'utf8');
+  if (!/\)\s*\{/.test(raw) || !/:\s*\w/.test(raw)) return SEED_SOURCE;   // 无标注，直接用
+  const stripped = path.join(tmpdir, '_seed_stripped.seed');
+  // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
+  execFileSync(process.execPath,
+    [path.join(root, 'tools', 'strip-type-annotations.js'), SEED_SOURCE, stripped],
+    { cwd: root, encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'] });
+  return stripped;
+}
 
 function sha256(filePath) {
   const buf = fs.readFileSync(filePath);
@@ -60,9 +87,37 @@ function findGcc() {
     return null;
 }
 
+/**
+ * A compiler that is merely present is not enough: a broken MinGW install (missing DLLs,
+ * uninitialised environment) exits non-zero on a hello-world while still answering
+ * `--version`, which would surface here as a bogus bootstrap regression. Per this file's
+ * contract ("prerequisites missing -> skip, do not fail"), probe a real build.
+ */
+function gccBuildsHelloWorld(gccExe) {
+    let dir;
+    try {
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clc-gcc-probe-'));
+        const src = path.join(dir, 'probe.c');
+        const exe = path.join(dir, 'probe.exe');
+        fs.writeFileSync(src, '#include <stdio.h>\nint main(void){ printf("ok"); return 0; }\n');
+        const build = runCmd(gccExe, ['-O0', src, '-o', exe], { cwd: dir });
+        if (build && build.error) return false;
+        if (!fs.existsSync(exe)) return false;
+        const run = runCmd(exe, [], { cwd: dir });
+        return !(run && run.error);
+    } catch {
+        return false;
+    } finally {
+        if (dir) {
+            try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+        }
+    }
+}
+
 function runCmd(exe, args, opts) {
     try {
-        return execFileSync(exe, args, { ...opts, encoding: 'utf8', timeout: 30000 });
+        // 显式 stdio（stdin  ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
+        return execFileSync(exe, args, { env: GCC_ENV, stdio: ['ignore', 'pipe', 'pipe'], ...opts, encoding: 'utf8', timeout: 30000 });
     } catch (e) {
         return { error: e.stderr || e.message || String(e), ok: false };
     }
@@ -74,6 +129,9 @@ function test(name, fn) {
     try {
         ok = fn();
     } catch (e) {
+        if (process.env.SEED_CLC_BOOTSTRAP_VERBOSE === '1') {
+            console.error(`[test:${name}] threw: ${e && e.message ? e.message : e}`);
+        }
         ok = false;
     }
     const ms = (Date.now() - t0).toFixed(1);
@@ -93,25 +151,40 @@ function runAll() {
     }
 
     const gccExe = findGcc();
+    GCC_ENV = envWithCompilerOnPath(gccExe);
+    if (!gccBuildsHelloWorld(gccExe)) {
+        return {
+            results: [{ name: `C compiler "${gccExe}" cannot build a hello-world`, ok: 'SKIP', ms: '0.0' }],
+            total: 0, passed: 0, failed: 0, skipped: 1,
+        };
+    }
     const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'clc-regress-'));
     const cleanup = () => {
         try { fs.rmSync(tmpdir, { recursive: true, force: true }); } catch {}
     };
 
     try {
-        const incDir = root;
+        /**
+         * 生成代码里是 `#include "sl_runtime.h"`，而该头文件在 `tools/clc/`。
+         * 此前这里只加了仓库根目录，gcc 直接报
+         * `fatal error: sl_runtime.h: No such file or directory` ——
+         * 也就是说定点测试在 HEAD 上就已经是 FAIL，不是后来引入的。
+         * 两处都加，根目录保留以兼容将来可能生成到根目录的情况。
+         */
+        const incDirs = [root, path.join(root, 'tools', 'clc')];
 
         function gccCompile(cFile, exeFile) {
             const gccDir = path.dirname(gccExe);
             const env = { ...process.env, PATH: gccDir + (process.platform === 'win32' ? ';' : ':') + (process.env.PATH || '') };
-            const args = ['-O0', '-g', '-I', incDir, cFile, '-o', exeFile, '-lm'];
+            const args = ['-O0', '-g', ...incDirs.flatMap(d => ['-I', d]), cFile, '-o', exeFile, '-lm'];
             return runCmd(gccExe, args, { env, cwd: tmpdir });
         }
 
         // Test 1: Self-bootstrap fixed point
         results.push(test('Self-bootstrap fixed point', () => {
             const clcCli = CLC_CLI;
-            const seedSrc = SEED_SOURCE;
+            // exe 解析不了类型标注，先擦（擦除后与原 seed 等价）
+            const seedSrc = seedSourceForExe(tmpdir);
 
             const boot1C = path.join(tmpdir, 'boot1.c');
             runCmd(clcCli, [seedSrc, boot1C], { cwd: tmpdir });

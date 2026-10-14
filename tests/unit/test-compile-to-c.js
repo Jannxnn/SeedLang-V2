@@ -1,3 +1,23 @@
+/**
+ * CLC (compileToC) 输出测试
+ *
+ * ⚠️ 资源与副作用说明（改这个文件前请先读）
+ *
+ * 本文件含 **101 处**"生成 C → 调本机 C 编译器编译 → 运行产物"的测试。
+ * 也就是说：只要本机 C 编译器可用，跑一次就会产生**上百次编译器进程启动**
+ * （每次 gcc 还会拉起 cc1 / as / ld），并**运行上百个生成的可执行文件**。
+ *
+ * 因此请遵守以下约束，避免把开发机拖慢或产生可见干扰：
+ *
+ *   1. **不要在这个文件里构建/运行 GUI 程序**（见文件末尾 Win32 GUI 测试的说明）。
+ *   2. 单个编译/运行都已设 timeout，勿去掉；新增同类测试必须同样设 timeout。
+ *   3. 若需大批量调用，请显式降级或分批，不要默认堆到一次运行里。
+ *
+ * 环境开关：
+ *   CLC_OPT=O1|O2|O3          编译优化档位（默认 -O0，最快）
+ *   SEED_CLC_WIN32_GUI_TEST=1 显式启用会弹窗的 Win32 GUI 测试（默认跳过）
+ *   CLC_MAX_GC_RUNS=<n>       限制真正执行编译的用例数（用于在慢机器上限流）
+ */
 const { execSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -8,11 +28,40 @@ console.log('='.repeat(60));
 
 let passed = 0;
 let failed = 0;
+let skipped = 0;
+
+/**
+ * Sentinel returned by compiler-dependent helpers when no usable C compiler exists.
+ * The assert* helpers unwrap it into an exception so a SKIP propagates out of nested
+ * test bodies instead of leaking into string operations inside them.
+ */
+const SKIP = Symbol('skip');
+
+function skipIfUnavailable(value) {
+    if (value === SKIP) throw SKIP;
+    return value;
+}
+
+/** Read the captured stdout of a compiled SeedLang program as trimmed lines. */
+function outputLines(output) {
+    return skipIfUnavailable(output).split('\n').map((l) => l.trim()).filter(Boolean);
+}
+
+/** Assert one line of compiled-program stdout. Returns an error string, or nothing when OK. */
+function assertLine(output, index, expected, label) {
+    const lines = outputLines(output);
+    if (lines[index] !== expected) {
+        return `${label || `line ${index}`}: expected ${expected} got ${lines[index]}`;
+    }
+}
 
 function test(name, fn) {
     try {
         const result = fn();
-        if (result === true || result === undefined) {
+        if (result === SKIP) {
+            console.log(`  [SKIP] ${name}`);
+            skipped++;
+        } else if (result === true || result === undefined) {
             console.log(`  [OK] ${name}`);
             passed++;
         } else {
@@ -20,20 +69,64 @@ function test(name, fn) {
             failed++;
         }
     } catch (e) {
+        if (e === SKIP) {
+            console.log(`  [SKIP] ${name}`);
+            skipped++;
+            return;
+        }
         console.log(`  [FAIL] ${name}: ${e.message}`);
         failed++;
     }
 }
 
-const { resolveGcc, WIN_DEFAULT_GCC } = require(path.join(__dirname, '..', '..', 'tools', 'resolve-gcc.js'));
+const { resolveGcc, envWithCompilerOnPath } = require(path.join(__dirname, '..', '..', 'tools', 'resolve-gcc.js'));
 function resolveTestGcc() {
     const g = resolveGcc();
-    if (g) return g.replace(/^"|"$/g, '');
-    return WIN_DEFAULT_GCC;
+    return g ? g.replace(/^"|"$/g, '') : null;
 }
 const GCC = resolveTestGcc();
+/**
+ * gcc 所在目录必须排在 PATH 前面。否则在 Windows/MinGW 上会出问题：
+ * `gcc.exe` 自身能跑（--version 正常），但它拉起的 `cc1.exe` 还需要
+ * libgmp/libisl/libmpc/libmpfr/libzstd，这些 DLL 只在编译器自己的 bin 目录里，
+ * 该目录默认不在 PATH 上 —— 于是编译**静默失败**（退出码 1、无诊断输出），
+ * 看起来像"工具链损坏"。把目录注入 PATH 即可修复。
+ */
+const GCC_ENV = envWithCompilerOnPath(GCC);
 const TMPDIR = path.join(__dirname, '_clc_tmp');
 if (!fs.existsSync(TMPDIR)) fs.mkdirSync(TMPDIR, { recursive: true });
+
+/**
+ * Compiler-dependent tests must SKIP (not FAIL) when no usable C compiler is present,
+ * matching tests/bootstrap/test-clc-bootstrap.js. A compiler that is present but cannot
+ * build even a hello-world — e.g. a broken MinGW install — counts as unusable, otherwise
+ * an environment problem masquerades as ~100 CLC regressions in the `--full` tier.
+ */
+function probeCCompiler() {
+    if (!GCC) return 'no C compiler found on PATH (set SEED_GCC or CC)';
+    const src = path.join(TMPDIR, 'probe_hello.c');
+    const exe = path.join(TMPDIR, 'probe_hello.exe');
+    try {
+        fs.writeFileSync(src, '#include <stdio.h>\nint main(void){ printf("ok"); return 0; }\n');
+        // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY，
+        // 会让探测误判"编译器坏了"，进而把上百个 CLC 用例全部静默 SKIP。
+        execSync(`"${GCC}" -O0 -o "${exe}" "${src}"`, { stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, env: GCC_ENV });
+        const out = execSync(`"${exe}"`, { encoding: 'utf-8', timeout: 15000, env: GCC_ENV, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+        if (out !== 'ok') return `C compiler produced no output when running a hello-world`;
+        return null;
+    } catch (e) {
+        const detail = String((e && (e.stderr || e.message)) || e).split('\n')[0].slice(0, 160);
+        return `C compiler "${GCC}" is present but cannot build a hello-world: ${detail}`;
+    } finally {
+        try { fs.unlinkSync(src); } catch (e) {}
+        try { fs.unlinkSync(exe); } catch (e) {}
+    }
+}
+
+const COMPILER_SKIP_REASON = probeCCompiler();
+if (COMPILER_SKIP_REASON) {
+    console.log(`  [SKIP-NOTE] Compiler-dependent tests will be skipped: ${COMPILER_SKIP_REASON}\n`);
+}
 
 let _cli = null;
 function getCli() {
@@ -41,23 +134,29 @@ function getCli() {
     return _cli;
 }
 
+/**
+ * 真正执行"编译 + 运行"的用例计数，用于限流。
+ * 本文件有 101 处此类测试，每处都会启动一次 C 编译器（gcc 还会再拉起 cc1/as/ld）
+ * 并运行一个可执行文件。在慢机器或需要控制负载时，用 CLC_MAX_GC_RUNS 设上限，
+ * 超出的用例按 SKIP 处理（而不是失败）——避免"为了跑测试把机器拖慢"。
+ *
+ * 默认 0 = 不限制（保持原有覆盖面），需要限流时显式设置。
+ */
+const MAX_GC_RUNS = parseInt(process.env.CLC_MAX_GC_RUNS || '0', 10) || 0;
+let gcRuns = 0;
+
 function compileAndRun(seedCode, testId) {
     const cFile = path.join(TMPDIR, `test_${testId}.c`);
     const exeFile = path.join(TMPDIR, `test_${testId}.exe`);
+    if (COMPILER_SKIP_REASON) return SKIP;
+    if (MAX_GC_RUNS > 0 && gcRuns >= MAX_GC_RUNS) return SKIP;
+    gcRuns++;
     try {
         const cli = getCli();
         const cCode = cli.compileToC(seedCode);
         fs.writeFileSync(cFile, cCode);
         const optLevel = process.env.CLC_OPT || '-O0';
-        if (fs.existsSync(GCC)) {
-            execSync(`"${GCC}" ${optLevel} -o "${exeFile}" "${cFile}" -lm`, { stdio: 'pipe', timeout: 30000 });
-        } else {
-            try { execSync(`gcc ${optLevel} -o "${exeFile}" "${cFile}" -lm`, { stdio: 'pipe', timeout: 30000 }); } catch (e) {
-                try { execSync(`clang ${optLevel} -o "${exeFile}" "${cFile}" -lm`, { stdio: 'pipe', timeout: 30000 }); } catch (e2) {
-                    throw new Error('No C compiler available');
-                }
-            }
-        }
+        execSync(`"${GCC}" ${optLevel} -o "${exeFile}" "${cFile}" -lm`, { stdio: 'pipe', timeout: 30000, env: GCC_ENV });
         const output = execSync(`"${exeFile}"`, { encoding: 'utf-8', timeout: 10000 }).trim();
         return output;
     } finally {
@@ -86,7 +185,7 @@ print(pow(2 10))
 print(floor(3.9))
 print(ceil(3.2))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '42') return `abs: expected 42 got ${lines[0]}`;
     if (lines[1] !== '3') return `min: expected 3 got ${lines[1]}`;
     if (lines[2] !== '7') return `max: expected 7 got ${lines[2]}`;
@@ -122,7 +221,7 @@ print(arr[0])
 `,
         ++testId
     );
-    const lines = output.split('\n').map((l) => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '400') return `expected 400 (empty [] starts as U8; old sl_arr_set_int truncated), got ${lines[0]}`;
 });
 
@@ -139,7 +238,7 @@ while i < 200 {
 }
 print(ok)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '1') return `expected all samples in [lo,hi], got ok=${lines[0]}`;
 });
 
@@ -155,7 +254,7 @@ sorted = sort(arr)
 print(sorted[0])
 print(sorted[5])
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '6') return `len: expected 6 got ${lines[0]}`;
     if (lines[1] !== '28') return `sum: expected 28 got ${lines[1]}`;
     if (lines[2] !== '2') return `indexOf: expected 2 got ${lines[2]}`;
@@ -176,7 +275,7 @@ print(p)
 push(arr 40)
 print(arr[2])
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '0') return `range[0]: expected 0 got ${lines[0]}`;
     if (lines[1] !== '4') return `range[4]: expected 4 got ${lines[1]}`;
     if (lines[2] !== '30') return `pop: expected 30 got ${lines[2]}`;
@@ -191,7 +290,7 @@ print(trim("  hi  "))
 print(replace("cat dog cat" "cat" "fish"))
 print(substring("abcdef" 2 5))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'HELLO') return `upper: expected HELLO got ${lines[0]}`;
     if (lines[1] !== 'world') return `lower: expected world got ${lines[1]}`;
     if (lines[2] !== 'hi') return `trim: expected hi got ${lines[2]}`;
@@ -206,7 +305,7 @@ print(endsWith("hello" "lo"))
 print(repeat("ab" 3))
 print(len("hello"))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '1') return `startsWith: expected 1 got ${lines[0]}`;
     if (lines[1] !== '1') return `endsWith: expected 1 got ${lines[1]}`;
     if (lines[2] !== 'ababab') return `repeat: expected ababab got ${lines[2]}`;
@@ -220,7 +319,7 @@ print(str(42))
 print(parseInt("123"))
 print(parseFloat("3.14") > 3.0)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '42') return `toString: expected 42 got ${lines[0]}`;
     if (lines[1] !== '42') return `str: expected 42 got ${lines[1]}`;
     if (lines[2] !== '123') return `parseInt: expected 123 got ${lines[2]}`;
@@ -235,7 +334,7 @@ for x in arr {
 }
 print(total)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '150') return `expected 150 got ${lines[0]}`;
 });
 
@@ -247,7 +346,7 @@ for i in range(5) {
 }
 print(s)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '10') return `expected 10 got ${lines[0]}`;
 });
 
@@ -259,7 +358,7 @@ for (i = 0; i < 10; i = i + 1) {
 }
 print(s)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '45') return `expected 45 got ${lines[0]}`;
 });
 
@@ -277,7 +376,7 @@ class Point {
 p = Point(3 4)
 print(p.sumSquare())
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '25') return `expected 25 got ${lines[0]}`;
 });
 
@@ -302,7 +401,7 @@ print(d.name)
 print(d.breed)
 print(d.speak())
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'Rex') return `name: expected Rex got ${lines[0]}`;
     if (lines[1] !== 'Lab') return `breed: expected Lab got ${lines[1]}`;
     if (lines[2] !== 'Rex speaks') return `speak: expected 'Rex speaks' got '${lines[2]}'`;
@@ -330,7 +429,7 @@ class Circle extends Shape {
 c = Circle("Sun" 5)
 print(c.describe())
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'Sun r=5') return `expected 'Sun r=5' got '${lines[0]}'`;
 });
 
@@ -344,7 +443,7 @@ print(obj.score)
 print(has(obj "name"))
 print(has(obj "email"))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'Alice') return `name: expected Alice got ${lines[0]}`;
     if (lines[1] !== '30') return `age: expected 30 got ${lines[1]}`;
     if (lines[2] !== '100') return `score: expected 100 got ${lines[2]}`;
@@ -368,7 +467,7 @@ try {
     print("caught: " + e)
 }
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'five') return `switch: expected five got ${lines[0]}`;
     if (lines[1] !== 'before throw') return `try: expected 'before throw' got '${lines[1]}'`;
     if (lines[2] !== 'caught: 42') return `catch: expected 'caught: 42' got '${lines[2]}'`;
@@ -384,7 +483,7 @@ while i < 5 {
 }
 print(s)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '10') return `expected 10 got ${lines[0]}`;
 });
 
@@ -402,7 +501,7 @@ print(len(evens))
 total = reduce(arr 0 add)
 print(total)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '2') return `map[0]: expected 2 got ${lines[0]}`;
     if (lines[1] !== '4') return `map[1]: expected 4 got ${lines[1]}`;
     if (lines[2] !== '2') return `filter: expected 2 got ${lines[2]}`;
@@ -415,7 +514,7 @@ print(clamp(15 0 10))
 print(clamp(-5 0 10))
 print(clamp(5 0 10))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '10') return `clamp(15): expected 10 got ${lines[0]}`;
     if (lines[1] !== '0') return `clamp(-5): expected 0 got ${lines[1]}`;
     if (lines[2] !== '5') return `clamp(5): expected 5 got ${lines[2]}`;
@@ -436,7 +535,7 @@ for (j = 0; j < 10; j = j + 1) {
 }
 print(s2)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '10') return `break: expected 10 got ${lines[0]}`;
     if (lines[1] !== '25') return `continue: expected 25 got ${lines[1]}`;
 });
@@ -450,7 +549,7 @@ fn fib(n) {
 print(fib(10))
 print(fib(20))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '55') return `fib(10): expected 55 got ${lines[0]}`;
     if (lines[1] !== '6765') return `fib(20): expected 6765 got ${lines[1]}`;
 });
@@ -465,7 +564,7 @@ for (i = 0; i < 5; i = i + 1) {
 }
 print(sum)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '100') return `expected 100 got ${lines[0]}`;
 });
 
@@ -477,7 +576,7 @@ print(doubled[0])
 print(doubled[2])
 print(doubled[4])
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '2') return `doubled[0]: expected 2 got ${lines[0]}`;
     if (lines[1] !== '6') return `doubled[2]: expected 6 got ${lines[1]}`;
     if (lines[2] !== '10') return `doubled[4]: expected 10 got ${lines[2]}`;
@@ -492,7 +591,7 @@ print(evens[0])
 print(evens[1])
 print(evens[2])
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '3') return `len: expected 3 got ${lines[0]}`;
     if (lines[1] !== '2') return `evens[0]: expected 2 got ${lines[1]}`;
     if (lines[2] !== '4') return `evens[1]: expected 4 got ${lines[2]}`;
@@ -505,7 +604,7 @@ arr = [1 2 3 4 5]
 total = reduce(arr 0 fn(acc x) { return acc + x })
 print(total)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '15') return `expected 15 got ${lines[0]}`;
 });
 
@@ -515,7 +614,7 @@ arr = [1 2 3 4 5 6 7 8 9 10]
 result = reduce(filter(map(arr fn(x) { return x * x }) fn(x) { return x > 20 }) 0 fn(acc x) { return acc + x })
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '355') return `expected 355 got ${lines[0]}`;
 });
 
@@ -527,7 +626,7 @@ print(doubled[0])
 print(doubled[1])
 print(doubled[2])
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '20') return `doubled[0]: expected 20 got ${lines[0]}`;
     if (lines[1] !== '40') return `doubled[1]: expected 40 got ${lines[1]}`;
     if (lines[2] !== '60') return `doubled[2]: expected 60 got ${lines[2]}`;
@@ -539,7 +638,7 @@ add = fn(a b) { return a + b }
 print(add(3 4))
 print(add(10 20))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '7') return `add(3,4): expected 7 got ${lines[0]}`;
     if (lines[1] !== '30') return `add(10,20): expected 30 got ${lines[1]}`;
 });
@@ -550,7 +649,7 @@ double = fn(x) { return x * 2 }
 print(double(5))
 print(double(21))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '10') return `double(5): expected 10 got ${lines[0]}`;
     if (lines[1] !== '42') return `double(21): expected 42 got ${lines[1]}`;
 });
@@ -563,7 +662,7 @@ print(multiply(5))
 n = 20
 print(multiply(5))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '50') return `multiply(5) with n=10: expected 50 got ${lines[0]}`;
     if (lines[1] !== '100') return `multiply(5) with n=20: expected 100 got ${lines[1]}`;
 });
@@ -574,7 +673,7 @@ fn apply(f x) { return f(x) }
 result = apply(fn(x) { return x * x } 7)
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '49') return `expected 49 got ${lines[0]}`;
 });
 
@@ -588,7 +687,7 @@ result = match x {
 }
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '99') return `expected 99 got ${lines[0]}`;
 });
 
@@ -602,7 +701,7 @@ result = match x {
 }
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '20') return `expected 20 got ${lines[0]}`;
 });
 
@@ -615,7 +714,7 @@ result = match x {
 }
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '100') return `expected 100 got ${lines[0]}`;
 });
 
@@ -628,7 +727,7 @@ result = match x {
 }
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '84') return `expected 84 got ${lines[0]}`;
 });
 
@@ -641,7 +740,7 @@ result = match s {
 }
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '2') return `expected 2 got ${lines[0]}`;
 });
 
@@ -653,7 +752,7 @@ macro square(x) {
 result = square!(7)
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '49') return `expected 49 got ${lines[0]}`;
 });
 
@@ -666,7 +765,7 @@ macro max(a b) {
 result = max!(15 42)
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '42') return `expected 42 got ${lines[0]}`;
 });
 
@@ -683,7 +782,7 @@ macro factorial(n) {
 }
 print(factorial!(5))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '120') return `expected 120 got ${lines[0]}`;
 });
 
@@ -696,7 +795,7 @@ result = match arr {
 }
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '60') return `expected 60 got ${lines[0]}`;
 });
 
@@ -710,7 +809,7 @@ result = match arr {
 }
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '111') return `expected 111 got ${lines[0]}`;
 });
 
@@ -723,7 +822,7 @@ result = match obj {
 }
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '30') return `expected 30 got ${lines[0]}`;
 });
 
@@ -737,7 +836,7 @@ result = match x {
 }
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '100') return `expected 100 got ${lines[0]}`;
 });
 
@@ -749,7 +848,7 @@ content = readFile("${tmpFile.replace(/\\/g, '\\\\')}")
 print(content)
 `, testId);
     try { fs.unlinkSync(tmpFile); } catch (e) {}
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'hello world') return `expected 'hello world' got '${lines[0]}'`;
 });
 
@@ -761,7 +860,7 @@ print(fileExists("${tmpFile.replace(/\\/g, '\\\\')}"))
 print(fileExists("${tmpFile.replace(/\\/g, '\\\\')}_nonexistent"))
 `, testId);
     try { fs.unlinkSync(tmpFile); } catch (e) {}
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '1') return `exists: expected 1 got ${lines[0]}`;
     if (lines[1] !== '0') return `nonexistent: expected 0 got ${lines[1]}`;
 });
@@ -778,7 +877,7 @@ print(remove("${tmpFile.replace(/\\/g, '\\\\')}"))
 print(fileExists("${tmpFile.replace(/\\/g, '\\\\')}"))
 `, testId);
     try { fs.rmSync(tmpDir, { recursive: true }); } catch (e) {}
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '1') return `mkdir: expected 1 got ${lines[0]}`;
     if (lines[1] !== '1') return `exists after mkdir: expected 1 got ${lines[1]}`;
     if (lines[2] !== '1') return `file exists: expected 1 got ${lines[2]}`;
@@ -793,7 +892,7 @@ print(a)
 print(b)
 print(c)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '10') return `a: expected 10 got ${lines[0]}`;
     if (lines[1] !== '20') return `b: expected 20 got ${lines[1]}`;
     if (lines[2] !== '30') return `c: expected 30 got ${lines[2]}`;
@@ -809,7 +908,7 @@ print(x)
 print(y)
 print(x + y)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '3') return `x: expected 3 got ${lines[0]}`;
     if (lines[1] !== '4') return `y: expected 4 got ${lines[1]}`;
     if (lines[2] !== '7') return `x+y: expected 7 got ${lines[2]}`;
@@ -823,7 +922,7 @@ fn test() {
 }
 print(test())
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '300') return `expected 300 got ${lines[0]}`;
 });
 
@@ -835,7 +934,7 @@ y = 2
 print(x)
 print(y)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '2') return `x: expected 2 got ${lines[0]}`;
     if (lines[1] !== '1') return `y: expected 1 got ${lines[1]}`;
 });
@@ -847,7 +946,7 @@ y = -1 >>> 1
 print(x)
 print(y > 0)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '2') return `x: expected 2 got ${lines[0]}`;
     if (lines[1] !== 'true') return `y>0: expected true got ${lines[1]}`;
 });
@@ -876,7 +975,7 @@ print(c.x)
 print(c.double())
 print(c.triple())
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '5') return `c.x: expected 5 got ${lines[0]}`;
     if (lines[1] !== '10') return `c.double(): expected 10 got ${lines[1]}`;
     if (lines[2] !== '13') return `c.triple(): expected 13 got ${lines[2]}`;
@@ -890,7 +989,7 @@ b = trimEnd(s)
 print(len(a))
 print(len(b))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '7') return `trimStart len: expected 7 got ${lines[0]}`;
     if (lines[1] !== '7') return `trimEnd len: expected 7 got ${lines[1]}`;
 });
@@ -901,7 +1000,7 @@ s = "  hello  "
 print(len(s.trimStart()))
 print(len(s.trimEnd()))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '7') return `trimStart len: expected 7 got ${lines[0]}`;
     if (lines[1] !== '7') return `trimEnd len: expected 7 got ${lines[1]}`;
 });
@@ -919,7 +1018,7 @@ class Item {
 i = Item("apple")
 print(i.greet())
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'apple!') return `expected 'apple!' got '${lines[0]}'`;
 });
 
@@ -933,7 +1032,7 @@ files = listDir("${tmpDir.replace(/\\/g, '\\\\')}")
 print(len(files))
 `, ++testId);
     try { fs.rmSync(tmpDir, { recursive: true }); } catch (e) {}
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '2') return `expected 2 files got ${lines[0]}`;
 });
 
@@ -943,7 +1042,7 @@ ts = time()
 result = dateFormat(ts "%Y")
 print(len(result))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '4') return `year length: expected 4 got ${lines[0]}`;
 });
 
@@ -955,7 +1054,7 @@ n = data.get("count")
 print(s)
 print(n)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'hello') return `name: expected hello got ${lines[0]}`;
     if (lines[1] !== '42') return `count: expected 42 got ${lines[1]}`;
 });
@@ -971,7 +1070,7 @@ print(name)
 print(age)
 print(active)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'Alice') return `name: expected Alice got ${lines[0]}`;
     if (lines[1] !== '30') return `age: expected 30 got ${lines[1]}`;
     if (lines[2] !== '1') return `active: expected 1 got ${lines[2]}`;
@@ -985,7 +1084,7 @@ first = items[0]
 print(first)
 print(items.len())
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '10') return `first: expected 10 got ${lines[0]}`;
     if (lines[1] !== '3') return `len: expected 3 got ${lines[1]}`;
 });
@@ -996,7 +1095,7 @@ data = jsonParse("{\\"name\\": \\"hello\\", \\"count\\": 42}")
 result = jsonStringify(data)
 print(len(result))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (!lines[0] || parseInt(lines[0]) < 10) return `stringify length too short: ${lines[0]}`;
 });
 
@@ -1011,7 +1110,7 @@ print(h1)
 print(h2)
 print(v)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '1') return `has name: expected 1 got ${lines[0]}`;
     if (lines[1] !== '0') return `has missing: expected 0 got ${lines[1]}`;
     if (lines[2] !== '99') return `added: expected 99 got ${lines[2]}`;
@@ -1024,7 +1123,7 @@ print(s.toLower())
 print(s.toUpper())
 print(s.replaceAll("o" "0"))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'hello world') return `toLower: expected hello world got ${lines[0]}`;
     if (lines[1] !== 'HELLO WORLD') return `toUpper: expected HELLO WORLD got ${lines[1]}`;
     if (lines[2] !== 'Hell0 W0rld') return `replaceAll: expected Hell0 W0rld got ${lines[2]}`;
@@ -1037,7 +1136,7 @@ print(strEq("abc" "def"))
 print(strNe("abc" "abc"))
 print(strNe("abc" "def"))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '1') return `strEq same: expected 1 got ${lines[0]}`;
     if (lines[1] !== '0') return `strEq diff: expected 0 got ${lines[1]}`;
     if (lines[2] !== '0') return `strNe same: expected 0 got ${lines[2]}`;
@@ -1051,7 +1150,7 @@ arr = [name 42]
 result = format("Hello {}! Count: {}" arr)
 print(result)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'Hello World! Count: 42') return `format: expected 'Hello World! Count: 42' got '${lines[0]}'`;
 });
 
@@ -1060,7 +1159,7 @@ test('env: getEnv', () => {
 path = getEnv("PATH")
 print(len(path))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (!lines[0] || parseInt(lines[0]) < 10) return `PATH length too short: ${lines[0]}`;
 });
 
@@ -1069,7 +1168,7 @@ test('array: mixed string/int elements', () => {
 arr = ["hello" 42]
 print(len(arr))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '2') return `len: expected 2 got ${lines[0]}`;
 });
 
@@ -1083,7 +1182,7 @@ print(a == c)
 print(a != c)
 print(a != b)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'true') return `eq same: expected true got ${lines[0]}`;
     if (lines[1] !== 'false') return `eq diff: expected false got ${lines[1]}`;
     if (lines[2] !== 'true') return `ne diff: expected true got ${lines[2]}`;
@@ -1100,7 +1199,7 @@ print(a <= b)
 print(b >= a)
 print(a <= "apple")
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'true') return `lt: expected true got ${lines[0]}`;
     if (lines[1] !== 'true') return `gt: expected true got ${lines[1]}`;
     if (lines[2] !== 'true') return `le: expected true got ${lines[2]}`;
@@ -1117,7 +1216,7 @@ for key in data {
 }
 print(count)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '3') return `count: expected 3 got ${lines[0]}`;
 });
 
@@ -1131,7 +1230,7 @@ for key in data {
   }
 }
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'Bob') return `name: expected Bob got ${lines[0]}`;
 });
 
@@ -1143,7 +1242,7 @@ print(type(data.get("name")))
 print(type(data.get("active")))
 print(type(data.get("items")))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'number') return `price type: expected number got ${lines[0]}`;
     if (lines[1] !== 'string') return `name type: expected string got ${lines[1]}`;
     if (lines[2] !== 'boolean') return `active type: expected boolean got ${lines[2]}`;
@@ -1157,7 +1256,7 @@ p = data.getDbl("price")
 t = data.getDbl("tax")
 print(p + t)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     const val = parseFloat(lines[0]);
     if (Math.abs(val - 10.49) > 0.01) return `sum: expected ~10.49 got ${lines[0]}`;
 });
@@ -1169,7 +1268,7 @@ print(isNumber(data.get("price")))
 print(isString(data.get("name")))
 print(isArray(data.get("items")))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '1') return `isNumber: expected 1 got ${lines[0]}`;
     if (lines[1] !== '1') return `isString: expected 1 got ${lines[1]}`;
     if (lines[2] !== '1') return `isArray: expected 1 got ${lines[2]}`;
@@ -1183,7 +1282,7 @@ print(data.getStr("name"))
 data.set("count" 42)
 print(data.get("count"))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'hello') return `name: expected hello got ${lines[0]}`;
     if (lines[1] !== '42') return `count: expected 42 got ${lines[1]}`;
 });
@@ -1193,7 +1292,7 @@ test('type() with array index access', () => {
 arr = [10 20 30]
 print(type(arr[0]))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== 'number') return `type: expected number got ${lines[0]}`;
 });
 
@@ -1205,7 +1304,7 @@ for i in range(1 11 1) {
 }
 print(s)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '55') return `expected 55 got ${lines[0]}`;
 });
 
@@ -1277,7 +1376,7 @@ for i in rangeRev(n 2) {
 }
 print(v)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '55') return `rangeRev(11 1) sum: expected 55 got ${lines[0]}`;
     if (lines[1] !== '6') return `rangeRev(4) sum: expected 6 got ${lines[1]}`;
     if (lines[2] !== '5') return `len(rangeRev(5)): expected 5 got ${lines[2]}`;
@@ -1358,12 +1457,15 @@ while win32.pollEvents() {
     const um = c.indexOf('int sl_user_main');
     const pollCall = c.indexOf('while ((long long)sl_win32_poll_events');
     if (um < 0 || pollCall < 0) return 'expected sl_user_main and poll driver while';
+    // Shadow locals are declared with the variable's inferred C type (long long for the
+    // numeric accumulators here), so match the declaration shape rather than a stale type.
+    const shadowDecl = (name) => new RegExp(`\\b\\w+\\s+_wl_${name}\\s*=`);
     const beforePoll = c.slice(um, pollCall);
-    if (/int\s+_wl_accumMs\s*=\s*\(int\)sl_accumMs/.test(beforePoll)) {
+    if (shadowDecl('accumMs').test(beforePoll)) {
         return 'outer poll loop must not hoist accumMs/steps as _wl_* (breaks nested fixed-step loop)';
     }
     const afterPoll = c.slice(pollCall, pollCall + 900);
-    if (!/\{\s*int\s+_wl_accumMs\s*=\s*\(int\)sl_accumMs/.test(afterPoll)) {
+    if (!shadowDecl('accumMs').test(afterPoll)) {
         return 'inner fixed-step while should still use loopVarShadow for accumMs';
     }
 });
@@ -1401,8 +1503,17 @@ win32.drawInt(30 40 0xFFFFFFFF 42)`,
 });
 
 test('Win32 GUI CLC: MinGW links sl_win32_rt.c (Windows + gcc only)', () => {
-    if (process.platform !== 'win32') return true;
-    if (!fs.existsSync(GCC)) return true;
+    if (process.platform !== 'win32') return SKIP;
+    if (COMPILER_SKIP_REASON) return SKIP;
+    /**
+     * 该测试会**构建并运行一个真正的 Win32 GUI 程序**，因此会在屏幕上弹出窗口、
+     * 抢焦点，并额外消耗资源。默认必须跳过 —— 自动化测试不应有可见副作用。
+     *
+     * 背景：本测试过去因为"编译器不可用"一直被跳过，所以问题没暴露；一旦 gcc 变得真正可用
+     * （例如把编译器目录注入 PATH 之后），它就会开始真的弹窗。想跑时显式开启：
+     *   SEED_CLC_WIN32_GUI_TEST=1 node tests/unit/test-compile-to-c.js
+     */
+    if (process.env.SEED_CLC_WIN32_GUI_TEST !== '1') return SKIP;
     const RT = path.join(__dirname, '..', '..', 'tools', 'clc', 'sl_win32_rt.c');
     if (!fs.existsSync(RT)) return `missing runtime ${RT}`;
     const cli = getCli();
@@ -1418,11 +1529,11 @@ test('Win32 GUI CLC: MinGW links sl_win32_rt.c (Windows + gcc only)', () => {
         const sfx = '-mwindows -municode -luser32 -lgdi32 -lcomdlg32 -lwinmm';
         const inc = path.join(__dirname, '..', '..', 'tools', 'clc');
         const linkMs = parseInt(process.env.SEED_CLC_WIN32_LINK_TEST_MS || '', 10) || 180000;
-        execSync(`"${GCC}" ${optLevel} -I"${inc}" -o "${exeFile}" "${cFile}" "${RT}" ${sfx}`, { stdio: 'pipe', timeout: linkMs });
+        execSync(`"${GCC}" ${optLevel} -I"${inc}" -o "${exeFile}" "${cFile}" "${RT}" ${sfx}`, { stdio: 'pipe', timeout: linkMs, env: GCC_ENV });
         execSync(`"${exeFile}"`, {
             encoding: 'utf-8',
             timeout: 30000,
-            env: { ...process.env, SEED_WIN32_AUTOCLOSE: '1' }
+            env: { ...GCC_ENV, SEED_WIN32_AUTOCLOSE: '1' }
         });
     } finally {
         try {
@@ -1447,7 +1558,7 @@ print(floor(v0 * 100))
 print(floor(v1 * 100))
 print(floor(v2 * 100))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '314') return `arr[0]: expected 314 got ${lines[0]}`;
     if (lines[1] !== '271') return `arr[1]: expected 271 got ${lines[1]}`;
     if (lines[2] !== '141') return `arr[2]: expected 141 got ${lines[2]}`;
@@ -1462,7 +1573,7 @@ arr[2] = 2.5
 s = arr[0] + arr[1] + arr[2]
 print(floor(s * 10))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '45') return `sum: expected 45 got ${lines[0]}`;
 });
 
@@ -1473,7 +1584,7 @@ print(floor(x * 10))
 y = abs(-42)
 print(y)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '37') return `abs(-3.7): expected 37 got ${lines[0]}`;
     if (lines[1] !== '42') return `abs(-42): expected 42 got ${lines[1]}`;
 });
@@ -1485,7 +1596,7 @@ print(floor(x * 10))
 y = 7 % 3
 print(y)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '15') return `7.5%2.0: expected 15 got ${lines[0]}`;
     if (lines[1] !== '1') return `7%3: expected 1 got ${lines[1]}`;
 });
@@ -1501,7 +1612,7 @@ print(c)
 d = max(3 7)
 print(d)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '20') return `min(3.5 2.0): expected 20 got ${lines[0]}`;
     if (lines[1] !== '35') return `max(3.5 2.0): expected 35 got ${lines[1]}`;
     if (lines[2] !== '3') return `min(3 7): expected 3 got ${lines[2]}`;
@@ -1519,7 +1630,7 @@ print(floor(b * 10))
 print(floor(c * 10))
 print(floor(d * 10))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '35') return `1+2.5: expected 35 got ${lines[0]}`;
     if (lines[1] !== '25') return `3.5-1: expected 25 got ${lines[1]}`;
     if (lines[2] !== '30') return `2*1.5: expected 30 got ${lines[2]}`;
@@ -1537,7 +1648,7 @@ print(floor(b * 100) + 500)
 print(floor(c * 100))
 print(floor(d * 100))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '250') return `-2.5: expected 250 got ${lines[0]}`;
     if (lines[1] !== '350') return `-(3-1.5): expected 350 got ${lines[1]}`;
     if (lines[2] !== '314') return `ternary 3.14: expected 314 got ${lines[2]}`;
@@ -1554,7 +1665,7 @@ print(grid[0][2])
 print(grid[1][1])
 print(grid[1][2])
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '1') return `grid[0][0]: expected 1 got ${lines[0]}`;
     if (lines[1] !== '3') return `grid[0][2]: expected 3 got ${lines[1]}`;
     if (lines[2] !== '5') return `grid[1][1]: expected 5 got ${lines[2]}`;
@@ -1572,7 +1683,7 @@ print(grid[0][1])
 print(grid[1][2])
 print(grid[0][0])
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '42') return `grid[0][1]: expected 42 got ${lines[0]}`;
     if (lines[1] !== '99') return `grid[1][2]: expected 99 got ${lines[1]}`;
     if (lines[2] !== '0') return `grid[0][0]: expected 0 got ${lines[2]}`;
@@ -1585,14 +1696,14 @@ items = data.items
 print(items[0])
 print(items[2])
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '10') return `items[0]: expected 10 got ${lines[0]}`;
     if (lines[1] !== '30') return `items[2]: expected 30 got ${lines[1]}`;
 });
 
 test('[regression CLC seed] sl_map_store_value: map return retains local SlArray* (see clc_regression/)', () => {
     const output = compileAndRunSeedFile('regression_clc_map_local_arrays.seed');
-    const lines = output.split('\n').map((l) => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '8') return `xs[1]: expected 8 got ${lines[0]}`;
     if (lines[1] !== '1') return `ys[0]: expected 1 got ${lines[1]}`;
     if (lines[2] !== '42') return `tag: expected 42 got ${lines[2]}`;
@@ -1600,13 +1711,13 @@ test('[regression CLC seed] sl_map_store_value: map return retains local SlArray
 
 test('[regression CLC seed] sl_map_store_value: nested SlMap* in literal (see clc_regression/)', () => {
     const output = compileAndRunSeedFile('regression_clc_map_nested_slmap.seed');
-    const lines = output.split('\n').map((l) => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '100') return `wrap.k: expected 100 got ${lines[0]}`;
 });
 
 test('[regression CLC seed] sl_map_set replace key releases old SlArray* (see clc_regression/)', () => {
     const output = compileAndRunSeedFile('regression_clc_map_set_replace_array.seed');
-    const lines = output.split('\n').map((l) => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '10') return `nums[0]: expected 10 got ${lines[0]}`;
     if (lines[1] !== '20') return `nums[1]: expected 20 got ${lines[1]}`;
 });
@@ -1620,7 +1731,7 @@ d = makeData()
 total = d.price * d.count
 print(floor(total * 10))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '499') return `total: expected 499 got ${lines[0]}`;
 });
 
@@ -1633,7 +1744,7 @@ push(arr 3.5)
 s = arr[0] + arr[1] + arr[2]
 print(floor(s * 10))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '75') return `sum: expected 75 got ${lines[0]}`;
 });
 
@@ -1643,7 +1754,7 @@ arr = [2.0 4.0 6.0]
 a = avg(arr)
 print(floor(a * 10))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '40') return `avg: expected 40 got ${lines[0]}`;
 });
 
@@ -1656,7 +1767,7 @@ c = getCoord()
 print(c.x)
 print(c.y)
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '3') return `c.x: expected 3 got ${lines[0]}`;
     if (lines[1] !== '7') return `c.y: expected 7 got ${lines[1]}`;
 });
@@ -1669,7 +1780,7 @@ print(floor(y * 10))
 z = 5.0 * 2
 print(floor(z * 10))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '40') return `3.0+1: expected 40 got ${lines[0]}`;
     if (lines[1] !== '100') return `5.0*2: expected 100 got ${lines[1]}`;
 });
@@ -1685,7 +1796,7 @@ pos[1] = pos[1] + vel[1]
 print(floor(pos[0] * 10))
 print(floor(pos[1] * 10))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '30') return `pos[0]: expected 30 got ${lines[0]}`;
     if (lines[1] !== '40') return `pos[1]: expected 40 got ${lines[1]}`;
 });
@@ -1702,12 +1813,22 @@ v2 = grid[1][2]
 print(floor(v1 * 100))
 print(floor(v2 * 100))
 `, ++testId);
-    const lines = output.split('\n').map(l => l.trim()).filter(Boolean);
+    const lines = outputLines(output);
     if (lines[0] !== '550') return `grid[0][1]: expected 550 got ${lines[0]}`;
     if (lines[1] !== '725') return `grid[1][2]: expected 725 got ${lines[1]}`;
 });
 
+// Leave no artefacts behind: this test creates TMPDIR for its C/EXE scratch files.
+try {
+    if (fs.readdirSync(TMPDIR).length === 0) fs.rmdirSync(TMPDIR);
+} catch (e) {}
+
 console.log('-'.repeat(60));
-console.log(`  Results: ${passed} passed, ${failed} failed`);
+console.log(`  Results: ${passed} passed, ${failed} failed, ${skipped} skipped`);
 console.log('-'.repeat(60));
+if (COMPILER_SKIP_REASON) {
+    console.log(`  Note: ${skipped} test(s) not executed — ${COMPILER_SKIP_REASON}`);
+} else if (skipped > 0) {
+    console.log(`  Note: ${skipped} test(s) skipped (platform or prerequisite not applicable).`);
+}
 if (failed > 0) process.exit(1);

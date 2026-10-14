@@ -21,7 +21,8 @@
 const { SeedLangVM } = require('../../src/runtime/vm.js');
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
+const { envWithCompilerOnPath } = require('../../tools/resolve-gcc');
 
 console.log('=== Performance Benchmark Tests ===');
 console.log('Part 1 — SeedLangVM in Node. Part 2 — CLC (compileToC + gcc + exe).');
@@ -185,8 +186,13 @@ function clcBenchmark(name, code, vmStyleIterations = 100) {
     fs.writeFileSync(cFile, cCode);
 
     const t1 = performance.now();
+    /** MSYS2 的 cc1 依赖编译器目录下的 DLL，该目录默认不在 PATH —— 不注入会静默失败。 */
+    const gccEnv = envWithCompilerOnPath(gcc);
     try {
-        execSync(`"${gcc}" ${optLevel} -o "${exeFile}" "${cFile}" -lm`, { stdio: 'pipe', timeout: 120000, shell: false });
+        // execFileSync + argv + 显式 stdio：避免 execSync 拼 shell 时在部分环境（ConPTY 沙箱）EBUSY
+        execFileSync(gcc, [optLevel, '-o', exeFile, cFile, '-lm'], {
+            stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, env: gccEnv, maxBuffer: 32 * 1024 * 1024,
+        });
     } catch (e) {
         console.log(`[SKIP CLC] ${name}: link — ${e.message}`);
         clcSkipped++;
@@ -200,7 +206,9 @@ function clcBenchmark(name, code, vmStyleIterations = 100) {
     const t2 = performance.now();
     try {
         for (let i = 0; i < runN; i++) {
-            execSync(`"${exeFile}"`, { stdio: 'pipe', timeout: 15000 });
+            execFileSync(exeFile, [], {
+                stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000, env: gccEnv, maxBuffer: 32 * 1024 * 1024,
+            });
         }
     } catch (e) {
         console.log(`[FAIL CLC] ${name}: run — ${e.message}`);

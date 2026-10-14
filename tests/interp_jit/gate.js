@@ -100,7 +100,8 @@ function runBenchSweep() {
     const t0 = Date.now();
     let last;
     for (let w = 0; w < 3; w++) {
-      last = spawnSync(process.execPath, [cliJs, benchFile], { cwd: root, env, encoding: 'utf8' });
+      // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
+      last = spawnSync(process.execPath, [cliJs, benchFile], { cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     }
     const ms = Date.now() - t0;
 

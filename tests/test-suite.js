@@ -72,6 +72,14 @@ const allTestFiles = [
     { name: 'JIT Compiler Unit Test', file: 'unit/test-jit-memory.js', expected: 44, format: 'unit', tier: TIER_QUICK },
     { name: 'Runtime Safety Unit Test', file: 'unit/test-safety-errors.js', expected: 28, format: 'unit', tier: TIER_QUICK },
     { name: 'Core Module Unit Test', file: 'unit/test-core-modules.js', expected: 20, format: 'unit', tier: TIER_QUICK },
+    { name: 'VM Free-Variable Scope Regression', file: 'unit/test-vm-freevars.js', expected: 23, format: 'unit', tier: TIER_QUICK },
+    { name: 'CLI Exit-Code Contract', file: 'unit/test-cli-exit-codes.js', expected: 8, format: 'unit', tier: TIER_QUICK },
+    { name: 'VM Builtin Contract', file: 'unit/test-vm-builtin-contract.js', expected: 9, format: 'unit', tier: TIER_QUICK },
+    { name: 'CLC Symbol Contract', file: 'unit/test-clc-symbols.js', expected: 6, format: 'unit', tier: TIER_QUICK },
+    { name: 'CLC Corpus Symbol Scan', file: 'unit/test-clc-corpus-symbols.js', expected: 5, format: 'unit', tier: TIER_STANDARD },
+    { name: 'sleep Blocking Semantics', file: 'unit/test-sleep-blocks.js', expected: 6, format: 'unit', tier: TIER_STANDARD },
+    { name: 'Diff-Engine Classifier', file: 'unit/test-diff-classifier.js', expected: 14, format: 'unit', tier: TIER_QUICK },
+    { name: 'Published Package Usability', file: 'unit/test-published-package.js', expected: 7, format: 'unit', timeout: 300, tier: TIER_STANDARD },
     { name: 'Concurrent Safety Unit Test', file: 'unit/test-concurrent.js', expected: 22, format: 'unit', tier: TIER_STANDARD },
     { name: 'New Features Unit Test', file: 'unit/test-new-features.js', expected: 34, format: 'unit', tier: TIER_STANDARD },
     { name: 'Advanced Optimization Test', file: 'unit/test-advanced-optimizations.js', expected: 25, format: 'unit', tier: TIER_STANDARD },
@@ -309,8 +317,15 @@ function runTestFileAsync(testFile) {
                 logVerbose(`${progress} [FAIL] ${testFile.name} (${passed}/${total}) [${elapsed}s]`);
                 failedTests.push({ name: testFile.name, result: `${passed}/${total}` });
             } else if (total === 0) {
-                logVerbose(`${progress} [FAIL] ${testFile.name} (No results parsed) [${elapsed}s]`);
-                failedTests.push({ name: testFile.name, result: 'No results parsed' });
+                // A file may legitimately self-skip (missing C compiler, wrong platform, absent
+                // optional corpus). It reports [SKIP] and exits 0; that is not an unparsed result.
+                const selfSkipped = /\[SKIP\]/.test(output) && code === 0;
+                if (selfSkipped) {
+                    logVerbose(`${progress} [SKIP] ${testFile.name} (prerequisites not met) [${elapsed}s]`);
+                } else {
+                    logVerbose(`${progress} [FAIL] ${testFile.name} (No results parsed) [${elapsed}s]`);
+                    failedTests.push({ name: testFile.name, result: 'No results parsed' });
+                }
             } else {
                 const elapsedNum = parseFloat(elapsed);
                 const slowWarn = elapsedNum >= SLOW_THRESHOLD ? ' ⚠' : '';

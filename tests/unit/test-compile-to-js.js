@@ -1,4 +1,4 @@
-const { execSync } = require('child_process');
+const { execChildSync } = require('../helpers/child-runner');
 const fs = require('fs');
 const path = require('path');
 
@@ -34,7 +34,7 @@ function compile(seedCode) {
     const outFile = path.join(__dirname, '_tmp_compile_test.js');
     try {
         fs.writeFileSync(tmpFile, seedCode);
-        execSync(`node "${path.join(__dirname, '..', '..', 'dist', 'cli.js')}" --compile "${tmpFile}"`, { stdio: 'pipe' });
+        execChildSync(process.execPath, [path.join(__dirname, '..', '..', 'dist', 'cli.js'), '--compile', tmpFile]);
         return fs.readFileSync(outFile, 'utf-8');
     } finally {
         try { fs.unlinkSync(tmpFile); } catch (e) {}
