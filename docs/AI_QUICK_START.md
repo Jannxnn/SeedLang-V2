@@ -155,7 +155,11 @@ toString(val) toInt(val) toBool(val) type(val)
 isArray(val) isObject(val) isString(val) isNumber(val)
 
 // Utility
-range(start end step) sleep(ms) time()
+range(start end step) time() timestamp() sleep(ms)
+// sleep(ms) blocks synchronously on both execution paths.
+// Caveat: on the interpreter path an `async fn` body runs deferred (setTimeout 0),
+// so it may not execute at all if the synchronous part of the script ends first.
+// See docs/VM_CHARACTERISTICS.md
 ```
 
 ## File Structure

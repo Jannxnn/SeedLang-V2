@@ -1,0 +1,65 @@
+name: CI
+
+# 这个仓库此前只有游戏基准的定时任务，**没有任何 CI 跑过测试套件**。
+# 结果是所有回归门禁（tests/test-suite.js 下的 2000+ 断言与 unit/ 下的契约测试）
+# 只在有人手动执行时才生效——包括曾经静默破坏自举链路的 sl_exit 缺失、
+# --vm 的 v0 is not defined 崩溃、以及 time() 被同名模块覆盖这类缺陷，都不会被拦住。
+#
+# 本工作流把已有的测试套件接进 CI。注意：需要本机 C 编译器的测试
+# （CLC 的 --compile-c 链路、自举回归）在缺少可用编译器时会**自行优雅跳过**，
+# 因此明确设置 SEED_CORPUS_CC=0，避免把环境差异误判成缺陷。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支的新推送取消上一次仍在跑的构建
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: build + test-suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      # 先跑构建：后续所有测试都依赖 dist/（CLI、库入口、CLC 生成器）
+      - name: Build (tsc)
+        run: npm run build
+
+      # 快速档：核心门禁，目标 <30s，失败即早停
+      - name: Test suite (quick tier)
+        run: node tests/test-suite.js --quick
+
+      # 标准档：功能 + 集成
+      - name: Test suite (standard tier)
+        run: node tests/test-suite.js --standard
+
+      # SeedLang 语料静态检查（0 error 为通过；warning 不阻断）
+      - name: SeedLint
+        run: npm run lint:seed
+
+      # 完整档：含 CLC 交叉验证与性能测试。放在最后，
+      # 因为其中一部分在缺少可用 C 编译器时会跳过。
+      - name: Test suite (full tier)
+        env:
+          SEED_CORPUS_CC: '0'
+        run: node tests/test-suite.js --full

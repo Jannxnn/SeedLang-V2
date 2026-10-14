@@ -12,7 +12,7 @@
 
 - **不是**工业级语言或生产就绪工具链；**不承诺** Web / 游戏 / 嵌入式 / Agent 等场景能「真上线干活」。仓库里出现的 OpenMP、GPU、CUDA、Win32 窗口、`bench/industry`（目录名）、「并行」「交付物」等，只表示 **有过实验代码或本地脚本**，**不等于**具备对应领域的可靠工程能力。
 - **阅读主线（学习向）**：若想跟代码走一圈，可优先跟 **`--compile-c`（CLC）**、**自举**（`selfhost/`、`npm run test:bootstrap`）与 **AST 解释器**；其余多为拼图式实验。
-- **字节码 VM（`--vm`）**：练习用路径之一，**不**作为能力宣传；与 CLC / 规范勿混谈。**VM 专项回归文件**（单元测、`tests/seed/vm/` 语料、字节码快照）**已从本公开树移除**；本地若自行补回，请勿提交（见 `.gitignore`）。
+- **字节码 VM（`--vm`）**：练习用路径之一，**不**作为能力宣传；与 CLC / 规范勿混谈。**实测特性与边界**（内置集比解释器窄：无文件 IO；算术密集更快、数组密集更慢；与解释器的语义一致性对照）见 **[docs/VM_CHARACTERISTICS.md](docs/VM_CHARACTERISTICS.md)**。**VM 专项回归文件**（单元测、`tests/seed/vm/` 语料、字节码快照）**已从本公开树移除**；本地若自行补回，请勿提交（见 `.gitignore`）。
 
 ### 对外承诺 / 拆仓备忘（MIT 下仍可整仓保留）
 
@@ -58,6 +58,20 @@ node dist/cli.js --compile-c examples/clc/physics_demo_clc.seed
 
 # 自举 CLC 管线（仓库根 selfhost/）
 npm run run:clc-seed
+# ⚠️ 该命令用 selfhost/clc/clc.seed 生成 C；clc.seed **不是 CLI 编译器**
+#    （输入/输出路径写死为 selfhost/clc/clc_cli_full.{seed,c}），会直接往仓库里写文件。
+#    要做「用 clc.seed 重建编译器」的验收，请用下面这条（在临时目录里跑，不污染仓库）。
+
+# 路径 B：用 clc.seed 重建编译器并做行为验收 —— 已通过（12/12）
+npm run verify:clc-seed
+#    加 --chain 8 会继续迭代自举链，直到**逐字节不动点**并验收不动点编译器的行为
+#    （已达成：gen 4 与 gen 3 的生成 C 逐字节相同）
+
+# 路径 C：用 TypeScript CLC 把完整种子编成 C、构建出编译器，并做行为验收 —— 已通过（18/18）
+npm run verify:clc-ts
+# 路径 A：签入编译器的自举验收 —— 20/20
+node tools/clc-bootstrap-acceptance.js
+# 总览见 docs/BOOTSTRAP_STATUS.md，细节见 docs/CLC_TYPE_ANNOTATIONS.md §43–§47
 
 # 运行测试
 npm test
@@ -102,6 +116,8 @@ npm run build
 3. `node dist/cli.js --compile your.seed -o out.js`，再 `node out.js`（产物结构随示例变化，接进严肃项目前请先读生成代码）
 
 想继续可试 `--compile-c` + 本机编译器；其它 CLI 开关当 **选修实验**。读代码入口见 **[docs/ARCHITECTURE_MAP.md](docs/ARCHITECTURE_MAP.md)**。
+
+> **CLC 代码生成的已知缺陷与修复**：让 gcc 真正跑起来之后（本机曾是 `cc1.exe` 的 DLL 不在 PATH 上，表现为 gcc 静默失败），`tests/unit/test-compile-to-c.js` 暴露出一批类型推断缺陷——字符串赋值的悬垂指针/双重释放、构造器参数被推成整数、分支内首次赋值的局部变量被推成整数。均已定位并修复，实测记录（含 AST 字段名 `target`/`value` 等踩坑点）见 **[docs/CLC_CODEGEN_FIXES.md](docs/CLC_CODEGEN_FIXES.md)**；**自举链路的根因（字符串双重转义）亦已定位并修复**，三条重建路径（A/B/C）均可用且自举链收敛到逐字节不动点（见 [docs/BOOTSTRAP_STATUS.md](docs/BOOTSTRAP_STATUS.md) §0 / §1）。
 
 ### 热点优化（`src/jit`）说明
 
@@ -216,10 +232,12 @@ node dist/cli.js --compile-c win32_app.seed --subsystem windows
 
 ## 项目结构
 
+> 下面只是**入口与并行线**的粗览；目录会随实验变动，**以源码为准**。逐目录的「读代码从哪开始」见 [docs/ARCHITECTURE_MAP.md](docs/ARCHITECTURE_MAP.md)。
+
 ```
 seedlang/
 ├── src/                          # 核心源码（TypeScript / JavaScript）
-│   ├── core/                     # 编译器核心
+│   ├── core/                     # 编译器核心（TS）
 │   │   ├── lexer.ts              # 词法分析器
 │   │   ├── parser.ts             # 语法分析器
 │   │   ├── ast.ts                # AST 节点类型定义
@@ -229,25 +247,31 @@ seedlang/
 │   │   ├── macro_expand.ts       # 宏展开
 │   │   └── debugger.ts           # 调试器
 │   ├── cli/                      # CLI 模块（从 cli.ts 拆分）
+│   │   ├── cli_argv.ts           # 参数解析
 │   │   ├── cli_usage.ts          # 帮助/版本输出
-│   │   ├── cli_run_modes.ts      # 文件运行/eval/watch
+│   │   ├── cli_run_modes.ts      # 文件运行 / eval / watch / --vm 等模式
+│   │   ├── cli_async_drain.ts    # 顶层 Promise 收尾
 │   │   ├── cli_repl.ts           # REPL 交互模式
 │   │   ├── cli_dev_tools.ts      # format/lint/stats/init
 │   │   ├── cli_clc_native.ts     # C 编译 & 原生链接
 │   │   ├── clc_win32_link.ts     # Win32 子系统链接
-│   │   ├── clc_runtime.ts        # CLC 生成用 C 模板（2200+ 行）
+│   │   ├── clc_runtime.ts        # 读取 tools/clc/sl_runtime.h（已非内嵌模板）
 │   │   ├── clc_types.ts          # CLC 常量 & 错误类
 │   │   ├── js_compiler.ts        # JS 编译器（compileToJS）
+│   │   ├── seed_source_map.ts    # --compile 的 sourcemap 拼装
 │   │   └── compiler_shared.ts    # 共享 AST 分析工具
-│   ├── cli.ts                    # CLI 入口（compileToC + main）
-│   ├── index.ts                  # 库入口
+│   ├── cli.ts                    # CLI 入口（含 compileToC 等大函数）
+│   ├── index.ts                  # 库入口（npm 包的解析/运行面）
 │   ├── api.js                    # 聚合入口（体积大；导出面见「开源边界」）
 │   ├── token-counter.js          # Token 计数器
-│   └── …                         # 另有 jit / aot / 绑定 / 扩展模块等目录，README 不列；是否公开见「开源边界」
+│   ├── runtime/vm/               # 字节码 VM（纯 JS：vm.js + compiler/run_*/jit_*…）
+│   └── …                         # 另有 jit / aot / async / concurrent / modules /
+│                                 #   types / errors / safety / sandbox / native / wasm 等
 │
 ├── tools/                        # 工具链
-│   ├── clc/                      # CLC Win32（头文件/C 源码）
+│   ├── clc/                      # CLC 运行时头文件 sl_runtime.h（唯一来源）与 Win32 运行时
 │   ├── tcc/                      # Tiny C Compiler 分发版
+│   ├── resolve-gcc.js            # C 编译器解析（SEED_GCC → CC → GCC → MinGW → PATH）
 │   ├── seed-doc.js               # 文档生成器
 │   ├── seed-format.js            # 代码格式化器
 │   ├── seed-lint.js              # 代码检查器
@@ -255,25 +279,22 @@ seedlang/
 │   └── seed-web-compile.js       # Web 编译器
 │
 ├── dist/                         # 编译产物（tsc 输出，勿手动编辑）
-├── docs/                         # 规范与指南文档
-├── tests/                        # 测试套件
-├── bench/                        # 性能基准测试
-│   ├── run.js                    # 主基准测试（跨语言对比）
-│   ├── bench.{js,cpp,rs,py}      # 各语言基线实现
+├── docs/                         # 规范与指南文档（含 ARCHITECTURE_MAP.md）
+├── tests/                        # 测试套件（tests/test-suite.js 为入口）
+├── bench/                        # 性能基准测试（脚本同时含 SeedLang 侧与对照语言源码）
+│   ├── run.js                    # 主基准测试（跨语言墙钟对照）
 │   ├── game/                     # 游戏专项基准
 │   ├── industry/                 # 本地对照脚本（目录名历史遗留，非行业标准套件）
-│   ├── samples/                  # 基准样本（矩阵/循环/嵌套）
-│   ├── seedlang/                 # SeedLang 专项基准（含 CLC C 代码）
+│   ├── seedlang/                 # SeedLang 专项基准（含生成的 CLC C 代码）
 │   ├── sources/                  # 各语言基准源码（含并行版本）
 │   └── win32/                    # Win32 性能测试
 ├── examples/                     # `hello/` 最小脚本 + CLC / Win32（见 examples/README.md）
 │   ├── clc/                      # `.seed`、Win32 bat、应力/展示用例
 │   └── particle_bench_win32/     # C++/Rust 与 CLC 对齐的 Win32 粒子基准
+├── selfhost/                     # CLC 自举（clc.seed 等）
 ├── scripts/                      # 工具脚本
 ├── editors/vscode/               # VS Code 扩展源码
-├── crl/                          # CRL（压缩表示层）词典与规则
-├── data/                         # 数据/配置
-└── seedlang/                     # 语言配置与元数据
+└── data/                         # 数据/配置
 ```
 
 ## 可用命令（均为本地开发/实验脚本）
@@ -304,9 +325,29 @@ seedlang/
 | **对象** | keys, values, entries, merge, has |
 | **类型** | type, toInt, toFloat, toString, toBool |
 | **文件** | readFile, writeFile, exists, listDir, mkdir, remove |
-| **时间** | time, timestamp, date, sleep |
+| **时间** | time, timestamp, date, sleep（`sleep(ms)` 为**同步阻塞**；注意解释器侧 `async fn` 的函数体是延后执行的，见下） |
 | **JSON** | jsonParse, jsonStringify |
-| **并行** | parallelMap, parallelFilter, parallelReduce（实验 API，非调度器保证） |
+| **并行** | **无全局名**。实际是模块形式：`import parallel as p` → `p.map` / `p.filter` / `p.all` / `p.any` / `p.race` / `p.spawn`。`p.reduce(arr init fn)` 与全局 `reduce(arr init fn)` 顺序一致（注意本语言是**数组、初值、函数**，与 JS 的 `arr.reduce(fn, init)` 不同） |
+
+> **`sleep(ms)` 是同步阻塞的**（优先 `Atomics.wait`，不可用时忙等），两条执行路径一致。
+> 历史注记：它曾**两条路径都不阻塞**——解释器侧写成 `async`+`setTimeout` 而 AST 路径不 await，
+> VM 侧返回未被 await 的 Promise，`sleep(400)` 实测仅耗 7ms / 27ms，属静默失效；现已修复并有回归测试。
+>
+> ⚠️ 但**解释器侧的 `async fn` 函数体是延后执行的**（实现为 `setTimeout(..., 0)` 回调），
+> 因此若脚本同步部分先结束，函数体可能根本不会运行——这与 `sleep` 无关，属 `async fn` 语义：
+> ```seedlang
+> async fn w() { sleep(400)  print("inside") }
+> w()
+> print("sync-done")     // 解释器：只会打印这一行，函数体未及执行
+> ```
+> VM 路径的 `async fn` 体是内联执行的，不会出现该现象。跨路径脚本请注意这一差异。
+>
+> `--vm` 路径的内置集另有差异（无文件 IO、无 `date`、无 `clamp`/`has`），见 [docs/VM_CHARACTERISTICS.md](docs/VM_CHARACTERISTICS.md)。
+>
+> ⚠️ **未定义的全局名在两条路径上行为不同**：解释器会报 `Undefined variable: <name>` 并停止；
+> **`--vm` 下不报错，一律得到 `null`**（`len()` 得 0、运算得 0/空数组）。也就是说 **VM 路径上的拼写错误会静默产生错误结果**。
+> 例子：早期文档列过的 `parallelMap(xs, fn)` 并不存在——解释器会报错，VM 则静默返回空数组。
+> 写跨路径脚本时建议先跑一遍解释器。
 
 ## VS Code 扩展
 
@@ -333,6 +374,15 @@ npm run test:bootstrap          # 自举烟测（若触及 selfhost）
 node bench/run.js               # 本地墙钟对照（读法见上文；非标准测评）
 ```
 
+另有 `.github/workflows/ci.yml`：**push 到 `main` 与每个 PR** 自动跑
+`npm ci` → `build` → 测试套件三档 → `SeedLint`。需要本机 C 编译器的测试在缺少可用编译器时
+**自行跳过而非失败**，因此纯净环境也能通过；详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+其中 **`Published Package Usability`** 按**真实用户方式**验证上面「快速开始」的命令：
+`npm pack` → 安装到临时目录 → 通过 bin 执行 `seedlang <file>` / `--vm` / `--compile`，
+并确认编译产物可运行。补这一环的原因：此前所有测试都用 `node <repo>/dist/cli.js` 这类
+**开发者用法**，绕开了打包/安装环节，导致「发布包缺文件 → 任意命令崩溃」这类缺陷长期存在。
+
 ## 社区与开源
 
 MIT 开源，学习与实验向；欢迎 **Issue / PR**（默认预期是玩具质量，请自行把握投入）：
@@ -342,6 +392,8 @@ MIT 开源，学习与实验向；欢迎 **Issue / PR**（默认预期是玩具�
 | [docs/AI_QUICK_START.md](docs/AI_QUICK_START.md) | Hello World、`print`、常用语法速查（人类与 AI 辅助） |
 | [docs/SYNTAX_MENTAL_MODEL.md](docs/SYNTAX_MENTAL_MODEL.md) | 为何有人觉得语法「杂」、推荐单一写法与对外口径 |
 | [docs/AI_PROMPT.md](docs/AI_PROMPT.md) | 给模型用的 SeedLang 语法与约定 |
+| [docs/VM_CHARACTERISTICS.md](docs/VM_CHARACTERISTICS.md) | `--vm` 实测特性与边界（内置集差异、性能对照、已知未覆盖） |
+| [docs/BOOTSTRAP_STATUS.md](docs/BOOTSTRAP_STATUS.md) | 自举链路的**当前实测状态**：可用的路径与不可重建的原因 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 开发环境、提交流程、提交信息规范 |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | 社区行为准则 |
 | [SECURITY.md](SECURITY.md) | 漏洞报告与支持版本 |

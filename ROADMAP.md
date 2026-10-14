@@ -201,7 +201,7 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 
 ## 贡献指南
 
-欢迎贡献！详见 `CONTRIBUTING.md`（即将添加）。开发流程：
+欢迎贡献！详见 `CONTRIBUTING.md`。开发流程：
 
 1. Fork 仓库
 2. 创建特性分支

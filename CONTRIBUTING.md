@@ -30,6 +30,25 @@ npm run build
    ```
 5. 提交 Pull Request
 
+## CI
+
+`.github/workflows/ci.yml` 在 **push 到 `main`** 与**每个 Pull Request** 上运行：
+`npm ci` → `npm run build` → 测试套件（quick / standard / full 三档）→ `npm run lint:seed`。
+请先本地跑通再提 PR，CI 失败会直接反映在 PR 上。
+
+测试套件分档（本地同样可用，便于快速迭代）：
+
+```bash
+node tests/test-suite.js --quick      # 核心门禁，<30s
+node tests/test-suite.js --standard   # 功能 + 集成
+node tests/test-suite.js --full       # 含 CLC 交叉验证与性能测试
+```
+
+**关于 C 编译器**：一部分测试（CLC 的 `--compile-c` 链路、自举回归）需要本机可用的 C 编译器
+（gcc / clang / MinGW，可用 `SEED_GCC` 或 `CC` 指定）。**缺少可用编译器时这些测试会自行跳过而非失败**，
+因此纯净环境（如默认 CI 容器）也能通过全套测试。若你想让语料交叉验证强制启用，设置
+`SEED_CORPUS_CC=1`。
+
 ## 代码风格
 
 - TypeScript 严格模式，遵循 `tsconfig.json` 配置

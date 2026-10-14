@@ -123,3 +123,9 @@ tests/unit/test-vm-execution-budget.js
 tests/unit/test-vm-opcodes.js
 tests/unit/test-vm-frame-limits.js
 tests/unit/test-vm-jit.js
+
+# Local runtime artefacts of test-compile-to-js.js (regenerated on each run)
+tests/unit/_tmp_compile_test.*
+.workbuddy-ai/
+.workbuddy/
+/tmp/
