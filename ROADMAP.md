@@ -124,11 +124,18 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 | 优先级 | 特性 | 状态 |
 |--------|------|------|
 | P1 | `//` 单行注释 / `/* */` 多行注释 | ✅ 已支持（`tools/clc-bootstrap-acceptance.js` 的 `comment` 用例） |
-| P2 | `try/catch/throw` 错误处理 | ⬜ 计划中 |
+| P2 | `try/catch/throw` 错误处理 | 🟡 部分：**切片 1** 已可用 —— `throw expr` + `try { } catch(e) { }`（setjmp/longjmp 实现）；catch 绑定抛出值的**字符串形式**，未捕获时写 stderr + `exit(1)`（与解释器一致）；**不支持 `finally`**（解释器里 finally 块同样不执行）。验收：`npm run verify:clc-feature` |
 | P2 | `import/export` 模块系统 | ⬜ 计划中 |
 | P3 | `class` 类定义与继承 | 🟡 部分（种子里已有 `class` 关键字与 `parseClassDef`，未进验收） |
 | P3 | `match` 模式匹配 | 🟡 部分：**切片 1** 已可用 —— 字面量模式（数字/字符串/布尔）+ 通配 `_`，含「无匹配项抛运行时错误」；范围 `1..10` / 守卫 `when` / 解构 / 或模式未实现。验收：`npm run verify:clc-feature` |
 | P3 | `generics` 泛型 | ⬜ 计划中 |
+
+> **已知分歧（CLC 正确、解释器有缺陷）**：`return` 写在 `try` 块内时，解释器会把 `return`
+> 当成异常吞进 `catch` —— 实测
+> `fn f(x) { try { if x > 0 { throw "p" } return "ok" } catch(e) { return "caught:" + e } }`
+> 在未抛出的分支（`f(-1)`）返回 `caught:[object Object]` 而非 `"ok"`（解释器用"抛出信号"实现
+> return，被 try/catch 误捕）。CLC 生成的代码行为正确。
+> 复现与对照：`npm run verify:clc-feature` 的 `try-in-fn-return` 探针（标记为 DIVERGE）。
 
 ---
 

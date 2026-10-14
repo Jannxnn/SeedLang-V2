@@ -319,6 +319,9 @@ fn initKeywords() {
   mapSet(gKeywordsMap "continue" "CONTINUE")
   mapSet(gKeywordsMap "let" "LET")
   mapSet(gKeywordsMap "match" "MATCH")
+  mapSet(gKeywordsMap "try" "TRY")
+  mapSet(gKeywordsMap "catch" "CATCH")
+  mapSet(gKeywordsMap "throw" "THROW")
   mapSet(gKeywordsMap "class" "CLASS")
   mapSet(gKeywordsMap "this" "THIS")
   mapSet(gKeywordsMap "true" "TRUE")
@@ -384,6 +387,8 @@ fn parseStatement() {
     return parseForIn()
   }
   if t.type == "RETURN" { return parseReturn() }
+  if t.type == "TRY" { return parseTry() }
+  if t.type == "THROW" { return parseThrow() }
   if t.type == "BREAK" { pAdvance() return { type: "BreakStmt" } }
   if t.type == "CONTINUE" { pAdvance() return { type: "ContinueStmt" } }
   if t.type == "LET" {
@@ -575,6 +580,31 @@ fn parseReturn() {
   }
   val = parseExpr()
   return { type: "Return" value: val }
+}
+
+// ---------------------------------------------------------------- try / catch / throw（切片 1）
+// 语义对齐解释器：catch 绑定的是**抛出值的字符串形式**（`throw 42` 时 e 是 "42"）；
+// 未捕获时写 stderr "Runtime Error: <值>" 并退出。解释器里 finally 块**不执行**，
+// 因此本切片不实现 finally（写了会直接报错，而不是静默忽略）。
+fn parseThrow() {
+  pAdvance()
+  v = parseExpr()
+  return { type: "Throw" value: v }
+}
+
+fn parseTry() {
+  pAdvance()
+  body = parseBlock()
+  if pPeek().type != "CATCH" {
+    print("Parse error: expected 'catch' after try block (finally not supported)")
+    exit(1)
+  }
+  pAdvance()
+  pExpect("LPAREN")
+  name = pExpect("IDENT").value
+  pExpect("RPAREN")
+  handler = parseBlock()
+  return { type: "Try" body: body param: name handler: handler }
 }
 
 fn parseBlock() {
@@ -898,6 +928,7 @@ gIntParamVars = set()
 gHoistedArrPtrs = map()
 gGlobalVars = set()
 gIntArrays = set()
+gTryCounter = 0
 /**
  * **反证集合**：收到过非整数 push/下标的数组名。
  *
@@ -975,6 +1006,12 @@ fn inferIntVarsFromStmts(stmts: [any]) {
         if s.init.init != null && isIntExpr(s.init.init) { setAdd(found s.init.name) }
       }
       sub = inferIntVarsFromStmts(s.body)
+      for k in setToArray(sub) { setAdd(found k) }
+    }
+    if s.type == "Try" {
+      sub = inferIntVarsFromStmts(s.body)
+      for k in setToArray(sub) { setAdd(found k) }
+      sub = inferIntVarsFromStmts(s.handler)
       for k in setToArray(sub) { setAdd(found k) }
     }
   }
@@ -1116,6 +1153,12 @@ fn collectIntArraysInStmts(stmts: [any]) {
     }
     if s.type == "LetDecl" && s.init != null {
       collectIntArraysFromExpr(s.init found)
+    }
+    if s.type == "Try" {
+      sub = collectIntArraysInStmts(s.body)
+      for n in sub { if !includes(found n) { push(found n) } }
+      sub = collectIntArraysInStmts(s.handler)
+      for n in sub { if !includes(found n) { push(found n) } }
     }
   }
   return found
@@ -1828,11 +1871,41 @@ fn gCStmt(stmt: any indent) {
     code = code + pad + "}\n"
     return code
   }
+  if stmt.type == "Throw" {
+    return pad + "sl_throw(" + gCExpr(stmt.value) + ");\n"
+  }
+  if stmt.type == "Try" {
+    gTryCounter = gTryCounter + 1
+    tid = gTryCounter
+    code = pad + "{\n"
+    code = code + pad + "  jmp_buf _jb" + tid + ";\n"
+    code = code + pad + "  jmp_buf* volatile _prev" + tid + " = sl_try_cur;\n"
+    code = code + pad + "  SlValue volatile _err" + tid + ";\n"
+    code = code + pad + "  sl_try_cur = &_jb" + tid + ";\n"
+    code = code + pad + "  if (setjmp(_jb" + tid + ") == 0) {\n"
+    for s in stmt.body {
+      code = code + gCStmt(s indent + 2)
+    }
+    code = code + pad + "    sl_try_cur = _prev" + tid + ";\n"
+    code = code + pad + "  } else {\n"
+    code = code + pad + "    sl_try_cur = _prev" + tid + ";\n"
+    code = code + pad + "    _err" + tid + " = sl_err_value;\n"
+    code = code + pad + "    SlValue " + stmt.param + " = sl_str(sl_to_str(_err" + tid + "));\n"
+    for s in stmt.handler {
+      code = code + gCStmt(s indent + 2)
+    }
+    code = code + pad + "  }\n"
+    code = code + pad + "}\n"
+    return code
+  }
   if stmt.type == "Return" {
-    if stmt.value == null { return pad + "return sl_null();\n" }
+    // 返回会跳过 try 块自己的 handler 恢复 —— 用函数入口记下的 _try_entry 兜底。
+    // 否则残留的 handler 指向已销毁的栈帧，后续 throw 会 longjmp 到野帧（静默崩溃）。
+    rPad = pad + "sl_try_cur = _try_entry;\n"
+    if stmt.value == null { return rPad + pad + "return sl_null();\n" }
     iv = gCIntExpr(stmt.value)
-    if iv != null { return pad + "return sl_int(" + iv + ");\n" }
-    return pad + "return " + gCExpr(stmt.value) + ";\n"
+    if iv != null { return rPad + pad + "return sl_int(" + iv + ");\n" }
+    return rPad + pad + "return " + gCExpr(stmt.value) + ";\n"
   }
   if stmt.type == "BreakStmt" { return pad + "break;\n" }
   if stmt.type == "ContinueStmt" { return pad + "continue;\n" }
@@ -1921,6 +1994,11 @@ fn gCollectVars(stmts: [any] vars: set) {
         gCollectVars(m.body vars)
       }
     }
+    if s.type == "Try" {
+      gCollectVars(s.body vars)
+      setAdd(gDeclaredVars s.param)
+      gCollectVars(s.handler vars)
+    }
   }
 }
 
@@ -1984,6 +2062,13 @@ fn hasSideEffectStmt(stmts: [any]) {
       for m in s.body {
         if hasSideEffectStmt(m.body) { return true }
       }
+    }
+    if s.type == "Try" {
+      if hasSideEffectStmt(s.body) { return true }
+      if hasSideEffectStmt(s.handler) { return true }
+    }
+    if s.type == "Throw" {
+      return true
     }
   }
   return false
@@ -2069,6 +2154,13 @@ fn hasRecursiveCall(stmts: [any] funcName) {
       for m in s.body {
         if hasRecursiveCall(m.body funcName) { return true }
       }
+    }
+    if s.type == "Try" {
+      if hasRecursiveCall(s.body funcName) { return true }
+      if hasRecursiveCall(s.handler funcName) { return true }
+    }
+    if s.type == "Throw" {
+      if hasCallTo(s.value funcName) { return true }
     }
   }
   return false
@@ -2263,7 +2355,7 @@ fn gCompileClass(cNode: any) {
         setAdd(gDeclaredVars k2)
       }
 
-      mVarDecls = ""
+      mVarDecls = "  jmp_buf* _try_entry = sl_try_cur;\n"
       for k2 in setToArray(mLocalVars) {
         if setHas(gIntVars k2) {
           mVarDecls = mVarDecls + "  long long " + k2 + ";\n"
@@ -2330,7 +2422,7 @@ fn gCompileFunc(funcNode: any) {
     setAdd(gDeclaredVars k)
   }
 
-  varDecls = ""
+  varDecls = "  jmp_buf* _try_entry = sl_try_cur;\n"
   for k in setToArray(localVars) {
     if k == "pTokens" || k == "pPos" || k == "gKeywordsMap" || k == "gFuncReturns" || k == "gUserFuncs" || k == "gDeclaredVars" || k == "gMemoFuncs" || k == "gIntVars" || k == "gLetVars" || k == "gParamVars" || k == "gGlobalVars" {
       continue
@@ -2357,6 +2449,7 @@ fn gCompileFunc(funcNode: any) {
 
 fn compileToC(source subsystem) {
   initKeywords()
+  gTryCounter = 0
   tokens = tokenize(source)
   pTokens = tokens
   pPos = 0
@@ -2492,7 +2585,7 @@ fn compileToC(source subsystem) {
     }
   }
 
-  mainVarDecls = ""
+  mainVarDecls = "  jmp_buf* _try_entry = sl_try_cur;\n"
   for k in setToArray(mainLocalVars) {
     if !setHas(globalVars k) {
       if setHas(gIntVars k) {

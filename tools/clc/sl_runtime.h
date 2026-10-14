@@ -10,6 +10,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <setjmp.h>
 #include <sys/stat.h>
 
 #define SL_NULL 0
@@ -2797,6 +2798,25 @@ static SlValue sl_v_print(SlValue a) {
    由 CLC 为「没有通配 `_` 的 match」生成兜底分支；无参数，避免在生成代码里内嵌引号。 */
 static SlValue sl_rt_no_match(void) {
     fprintf(stderr, "Runtime Error: No matching pattern found\n");
+    exit(1);
+    return sl_null();
+}
+
+/* ---- try / catch / throw（切片 1：setjmp/longjmp） ----
+   生成代码在 try 块处 setjmp 并把 handler 注册到 sl_try_cur；throw 时 longjmp 回最近的
+   handler。无 handler 时按解释器口径：写 stderr "Runtime Error: <值>" 并 exit(1)。
+
+   已知限制（与解释器对齐的切片 1）：
+   - 不支持 finally（解释器里 finally 块同样不执行）；
+   - 从 try 块里 break/continue 跳出会绕过 handler 恢复（return 已由生成代码的
+     `_try_entry` 恢复处理）；
+   - longjmp 跨函数展开 C 栈，不做引用计数清理（被展开函数里分配的 SlValue 会泄漏）。 */
+static jmp_buf* sl_try_cur = 0;
+static SlValue sl_err_value;
+
+static SlValue sl_throw(SlValue v) {
+    if (sl_try_cur) { sl_err_value = v; longjmp(*sl_try_cur, 1); }
+    fprintf(stderr, "Runtime Error: %s\n", sl_to_str(v) ? sl_to_str(v) : "null");
     exit(1);
     return sl_null();
 }
