@@ -67,12 +67,22 @@ fn tokenize(source) {
 
     if c == "\"" {
       i = i + 1
-      start = i
+      strVal = ""
       while i < srcLen && charAt(source i) != "\"" {
-        if charAt(source i) == "\\" { i = i + 1 }
-        i = i + 1
+        litCh = charAt(source i)
+        if litCh == "\\" && i + 1 < srcLen {
+          escCh = charAt(source i + 1)
+          if escCh == "n" { strVal = strVal + "\n" }
+          else if escCh == "t" { strVal = strVal + "\t" }
+          else if escCh == "r" { strVal = strVal + "\r" }
+          else if escCh == "0" { strVal = strVal + "\0" }
+          else { strVal = strVal + escCh }
+          i = i + 2
+        } else {
+          strVal = strVal + litCh
+          i = i + 1
+        }
       }
-      strVal = substring(source start i)
       push(tokens { type: "STRING" value: strVal })
       i = i + 1
       continue
@@ -407,6 +417,34 @@ fn parseStatement() {
   return { type: "ExprStmt" expr: nE }
 }
 
+/**
+ * 跳过一条**类型标注**（`fn f(a: any b: [any])` / `fn f(x): [any]` 里冒号之后那截）。
+ *
+ * 为什么必须有：本文件自己就带 `: any` / `: [any]` / `: set` 标注，
+ * 而 `parseFnDef` 原先只认 `IDENT` —— 于是**本编译器解析不了自己的源码**，
+ * 自举链只能靠 `tools/strip-type-annotations.js` 先把标注擦掉。
+ * 实测（由 `clc.seed` 重建出的编译器编本文件）：
+ *   `Parse error at pos null: expected IDENT got COLON (:) next: IDENT(any) IDENT(s) RPAREN())`
+ *
+ * ⚠️ 只吃**一个类型单元**，不能"扫到 `,`/`)` 为止"：本语言形参**空格分隔、逗号可选**
+ * （`fn f(expr: any found)`），用定界符当终止条件会把**下一个参数名**吃掉。
+ * 本文件出现过的类型形式只有"单个类型名（`any`/`set`/类名）"与"`[T]` 方括号组"。
+ */
+fn skipTypeAnnotation() {
+  if pPeek().type == "LBRACKET" {
+    depth = 0
+    while true {
+      t = pPeek().type
+      if t == "EOF" { return }
+      if t == "LBRACKET" { depth = depth + 1 }
+      if t == "RBRACKET" { depth = depth - 1 }
+      pAdvance()
+      if depth == 0 { return }
+    }
+  }
+  pAdvance()
+}
+
 fn parseFnDef() {
   pExpect("FN")
   name = pExpect("IDENT").value
@@ -414,9 +452,12 @@ fn parseFnDef() {
   params = []
   while pPeek().type != "RPAREN" {
     push(params pExpect("IDENT").value)
+    if pPeek().type == "COLON" { pAdvance() skipTypeAnnotation() }
     if pPeek().type == "COMMA" { pAdvance() }
   }
   pExpect("RPAREN")
+  // 返回类型标注（`fn f(x): [any] { … }`）：同样丢掉
+  if pPeek().type == "COLON" { pAdvance() skipTypeAnnotation() }
   body = parseBlock()
   return { type: "FunctionDef" name: name params: params body: body }
 }
@@ -438,6 +479,7 @@ fn parseClassDef() {
       mParams = []
       while pPeek().type != "RPAREN" {
         push(mParams pExpect("IDENT").value)
+        if pPeek().type == "COLON" { pAdvance() skipTypeAnnotation() }
         if pPeek().type == "COMMA" { pAdvance() }
       }
       pExpect("RPAREN")
@@ -782,12 +824,12 @@ fn strBuilder() {
   return { parts: [] }
 }
 
-fn sbAdd(sb s) {
+fn sbAdd(sb: any s) {
   push(sb.parts s)
   return sb
 }
 
-fn sbBuild(sb) {
+fn sbBuild(sb: any) {
   return join(sb.parts "")
 }
 
@@ -802,6 +844,15 @@ gIntParamVars = set()
 gHoistedArrPtrs = map()
 gGlobalVars = set()
 gIntArrays = set()
+/**
+ * **反证集合**：收到过非整数 push/下标的数组名。
+ *
+ * `gIntArrays` 方向上是"曾经 push 过整数"，而 `filteredArgs = []` 这类空字面量
+ * 会被 `isIntArrayInit` 判成整数数组；一旦之后 push 了字符串，i64 快路径就会用
+ * `sl_to_int(<字符串>)`（= `atoll`）把它变成 0 —— 见 `inferIntArraysFromStmts` 的说明。
+ * 这里记录反证，在 `inferIntTypes` 末尾把它们从 `gIntArrays` 里**剔除**。
+ */
+gNonIntArrays = set()
 
 fn arrPtr(name) {
   if setHas(gIntArrays name) {
@@ -818,7 +869,7 @@ fn isArrHoisted(name) {
   return false
 }
 
-fn isIntExpr(expr) {
+fn isIntExpr(expr: any) {
   if expr.type == "NumberLiteral" {
     return !includes(expr.value ".")
   }
@@ -840,7 +891,7 @@ fn isIntExpr(expr) {
   return false
 }
 
-fn inferIntVarsFromStmts(stmts) {
+fn inferIntVarsFromStmts(stmts: [any]) {
   found = set()
   for s in stmts {
     if s.type == "Assignment" {
@@ -876,8 +927,9 @@ fn inferIntVarsFromStmts(stmts) {
   return found
 }
 
-fn inferIntTypes(ast) {
+fn inferIntTypes(ast: any) {
   gIntArrays = set()
+  gNonIntArrays = set()
   for stmt in ast.body {
     if stmt.type == "Assignment" && isIntArrayInit(stmt.value) {
       setAdd(gIntArrays stmt.name)
@@ -886,6 +938,20 @@ fn inferIntTypes(ast) {
   iter2 = 0
   while iter2 < 50 {
     prev2 = len(setToArray(gIntArrays))
+    /**
+     * **顶层语句也要扫**（不只是函数体）。
+     *
+     * 反向证据（"往这个数组 push 了非整数"）必须能看见**主流程**上的 push：
+     * 种子自己的 `main` 里就有
+     *   `filteredArgs = []`  …  `push(filteredArgs argsList[cliIdx])`
+     * 而 `filteredArgs` 正是靠 `isIntArrayInit([])` 被判成 i64 数组的。
+     * 原先循环只对 `FunctionDef` / `ClassDef` 的**函数体**调用
+     * `inferIntArraysFromStmts`，顶层 push 一条都看不到。
+     *
+     * `inferIntArraysFromStmts` 对 `FunctionDef` 节点不匹配任何分支、直接跳过，
+     * 所以对整个 `ast.body` 调一次是安全的（函数体另有两处专门调用）。
+     */
+    inferIntArraysFromStmts(ast.body)
     for stmt in ast.body {
       if stmt.type == "FunctionDef" {
         inferIntArraysFromStmts(stmt.body)
@@ -899,6 +965,17 @@ fn inferIntTypes(ast) {
     if len(setToArray(gIntArrays)) == prev2 { break }
     iter2 = iter2 + 1
   }
+  // 剔除"收到过非整数元素"的数组：只有正向证据时，空字面量会被误判成 i64 数组
+  //
+  // ⚠️ 这里**不能直接用 `setDelete`**：`clc.seed` 的 CLC 还没有把 `setDelete`
+  // 降级成 `sl_set_delete`，于是 seed runner 生成的 C 里会出现未声明的 `setDelete`
+  // （实测 `implicit declaration of function 'setDelete'`，stageB 直接编不过）。
+  // 用"重建集合"的写法，只依赖 setToArray / setHas / setAdd。
+  keptArrays = set()
+  for ka in setToArray(gIntArrays) {
+    if !setHas(gNonIntArrays ka) { setAdd(keptArrays ka) }
+  }
+  gIntArrays = keptArrays
   gIntVars = set()
   iter = 0
   while iter < 100 {
@@ -927,13 +1004,28 @@ fn inferIntTypes(ast) {
   }
 }
 
-fn isIntArrayInit(expr) {
-  if expr.type == "ArrayLiteral" { return true }
+fn isIntArrayInit(expr: any) {
+  /**
+   * **只有"元素确实是整数"的数组字面量才能走 i64 快路径。**
+   *
+   * 原先只要 `expr.type == "ArrayLiteral"` 就返回 true —— 于是
+   * `a = ["x", "y"]` 也被当成整数数组，生成
+   *   `sl_arr_push_i64(a.aval, sl_to_int(sl_str("x")));`
+   * `sl_to_int(<SL_STR>)` 走的是 `atoll`，对 `"x"` 得 **0**，
+   * 于是遍历出来的全是 0（实测 `for v in a { print(v) }` 打印 `0 0`）。
+   * 空字面量仍然按整数数组处理（循环体不执行，返回 true），保持原有行为。
+   */
+  if expr.type == "ArrayLiteral" {
+    for el in expr.elements {
+      if !isIntExpr(el) { return false }
+    }
+    return true
+  }
   if expr.type == "Call" && expr.callee.type == "Identifier" && expr.callee.name == "withCapacity" { return true }
   return false
 }
 
-fn collectIntArraysInStmts(stmts) {
+fn collectIntArraysInStmts(stmts: [any]) {
   found = []
   for s in stmts {
     if s.type == "MemberAssignment" && s.computed {
@@ -975,7 +1067,7 @@ fn collectIntArraysInStmts(stmts) {
   return found
 }
 
-fn collectIntArraysFromExpr(expr found) {
+fn collectIntArraysFromExpr(expr: any found) {
   if expr.type == "Member" && expr.computed && expr.object.type == "Identifier" && setHas(gIntArrays expr.object.name) {
     if !includes(found expr.object.name) { push(found expr.object.name) }
   }
@@ -993,21 +1085,40 @@ fn collectIntArraysFromExpr(expr found) {
   }
 }
 
-fn inferIntArraysFromStmts(stmts) {
+fn inferIntArraysFromStmts(stmts: [any]) {
   for s in stmts {
     if s.type == "ExprStmt" && s.expr.type == "Call" {
       name = ""
       if s.expr.callee.type == "Identifier" { name = s.expr.callee.name }
       if name == "push" && len(s.expr.args) >= 2 {
         arrName = s.expr.args[0]
-        if arrName.type == "Identifier" && isIntExpr(s.expr.args[1]) {
-          setAdd(gIntArrays arrName.name)
+        if arrName.type == "Identifier" {
+          if isIntExpr(s.expr.args[1]) {
+            setAdd(gIntArrays arrName.name)
+          } else {
+            /**
+             * **反证：往同一个数组里 push 了非整数 ⇒ 它不是整数数组。**
+             *
+             * 只有正向证据（"push 过整数"）时，`filteredArgs = []` 这种空字面量
+             * 会被当成 i64 数组；随后 `push(filteredArgs, <字符串>)` 走
+             * `sl_arr_push_i64(..., sl_to_int(<字符串>))`，**字符串被 `atoll` 变成 0**。
+             *
+             * 实测：自举链第 4 代编译器的 CLI 因此把源文件路径读成 `0`
+             * （`Compiled 0 -> 0 (0 bytes -> 242 bytes)`），生成 242 字节的空壳 C，
+             * 第 5 代直接"编译种子失败"。
+             */
+            setAdd(gNonIntArrays arrName.name)
+          }
         }
       }
     }
     if s.type == "MemberAssignment" && s.computed {
-      if s.object.type == "Identifier" && isIntExpr(s.value) {
-        setAdd(gIntArrays s.object.name)
+      if s.object.type == "Identifier" {
+        if isIntExpr(s.value) {
+          setAdd(gIntArrays s.object.name)
+        } else {
+          setAdd(gNonIntArrays s.object.name)
+        }
       }
     }
     if s.type == "If" {
@@ -1023,7 +1134,7 @@ fn inferIntArraysFromStmts(stmts) {
   }
 }
 
-fn gCIntExpr(expr) {
+fn gCIntExpr(expr: any) {
   if expr.type == "NumberLiteral" {
     if includes(expr.value ".") { return null }
     return expr.value
@@ -1076,7 +1187,7 @@ fn gCIntExpr(expr) {
   return null
 }
 
-fn gCExpr(expr) {
+fn gCExpr(expr: any) {
   if expr.type == "NumberLiteral" {
     v = expr.value
     if includes(v ".") { return "sl_dbl(" + v + ")" }
@@ -1263,7 +1374,7 @@ fn gWin32Call(prop cArgs) {
   return "sl_null()"
 }
 
-fn gCCall(expr) {
+fn gCCall(expr: any) {
   if expr.callee.type == "Identifier" {
     name = expr.callee.name
     cArgs = []
@@ -1391,7 +1502,51 @@ fn gCCall(expr) {
   return "sl_null()"
 }
 
-fn gCStmt(stmt indent) {
+/**
+ * 把表达式降成**整数** C 表达式（`range`/`rangeRev` 的实参用）。
+ *
+ * 优先用整数降级（能直接给出 raw 整数表达式），否则退回 `sl_to_int(...)`。
+ */
+fn cIntOrToInt(expr: any) {
+  iv = gCIntExpr(expr)
+  if iv != null { return iv }
+  return "sl_to_int(" + gCExpr(expr) + ")"
+}
+
+/**
+ * `for x in range(...)` / `for x in rangeRev(...)` 的**迭代对象**降级。
+ *
+ * `range` / `rangeRev` 不是 C 运行时函数 —— 运行时的对应物是
+ * `sl_arr_range(a, b, step)`（返回 `SlArray*`）。
+ * 此前 ForIn 分支一律写 `gCExpr(iterable)`，于是生成
+ *   `SlValue i_iter_arr = range(sl_int(0), sl_int(3));`
+ * —— gcc 报 `implicit declaration of function 'range'`，**任何用 range 的 for-in 都编不过**。
+ *
+ * 这里把 `range(...)` 物化成真正的数组（`sl_box_arr(sl_arr_range(...))`），
+ * 其余循环结构保持不变：循环变量仍是装箱的 `SlValue`，与其它 for-in 完全一致。
+ *
+ * 返回 `null` 表示"不是 range/rangeRev，按原样降级"。
+ */
+fn rangeIterC(iterable: any) {
+  if iterable.type != "Call" { return null }
+  if iterable.callee.type != "Identifier" { return null }
+  cn = iterable.callee.name
+  ra = iterable.args
+  n = len(ra)
+  if cn == "range" {
+    if n == 1 { return "sl_box_arr(sl_arr_range(0, " + cIntOrToInt(ra[0]) + ", 1))" }
+    if n == 2 { return "sl_box_arr(sl_arr_range(" + cIntOrToInt(ra[0]) + ", " + cIntOrToInt(ra[1]) + ", 1))" }
+    if n >= 3 { return "sl_box_arr(sl_arr_range(" + cIntOrToInt(ra[0]) + ", " + cIntOrToInt(ra[1]) + ", " + cIntOrToInt(ra[2]) + "))" }
+  }
+  if cn == "rangeRev" {
+    if n == 1 { return "sl_box_arr(sl_arr_range((" + cIntOrToInt(ra[0]) + ") - 1, -1, -1))" }
+    if n == 2 { return "sl_box_arr(sl_arr_range((" + cIntOrToInt(ra[0]) + ") - 1, (" + cIntOrToInt(ra[1]) + ") - 1, -1))" }
+    if n >= 3 { return "sl_box_arr(sl_arr_range((" + cIntOrToInt(ra[0]) + ") - 1, (" + cIntOrToInt(ra[1]) + ") - 1, -(" + cIntOrToInt(ra[2]) + ")))" }
+  }
+  return null
+}
+
+fn gCStmt(stmt: any indent) {
   pad = ""
   i = 0
   while i < indent { pad = pad + "  " i = i + 1 }
@@ -1538,8 +1693,10 @@ fn gCStmt(stmt indent) {
     arr = stmt.variable + "_iter_arr"
     idx = stmt.variable + "_iter_i"
     nI = indent + 2
+    iterCode = rangeIterC(stmt.iterable)
+    if iterCode == null { iterCode = gCExpr(stmt.iterable) }
     code = pad + "{\n"
-    code = code + pad + "  SlValue " + arr + " = " + gCExpr(stmt.iterable) + ";\n"
+    code = code + pad + "  SlValue " + arr + " = " + iterCode + ";\n"
     code = code + pad + "  for (long long " + idx + " = 0; " + idx + " < sl_to_int(sl_v_len(" + arr + ")); " + idx + "++) {\n"
     code = code + pad + "    SlValue " + stmt.variable + " = sl_v_index(" + arr + ", sl_int(" + idx + "));\n"
     bodyArr = stmt.body
@@ -1634,7 +1791,7 @@ fn gCStmt(stmt indent) {
   return pad + "/* unknown stmt: " + stmt.type + " */\n"
 }
 
-fn gCollectVars(stmts vars) {
+fn gCollectVars(stmts: [any] vars: set) {
   for s in stmts {
     if s.type == "Assignment" {
       if !setHas(gLetVars s.name) && !setHas(gDeclaredVars s.name) && !setHas(gGlobalVars s.name) && !setHas(gParamVars s.name) {
@@ -1681,7 +1838,7 @@ fn gCollectVars(stmts vars) {
 // Purity & Recursion Detection for Auto-Memoization
 // ============================================================
 
-fn hasSideEffectCall(expr) {
+fn hasSideEffectCall(expr: any) {
   if expr.type != "Call" { return false }
   if expr.callee.type != "Identifier" { return false }
   name = expr.callee.name
@@ -1694,7 +1851,7 @@ fn hasSideEffectCall(expr) {
   return false
 }
 
-fn hasSideEffectStmt(stmts) {
+fn hasSideEffectStmt(stmts: [any]) {
   for s in stmts {
     if s.type == "ExprStmt" {
       if hasSideEffectCall(s.expr) { return true }
@@ -1736,7 +1893,7 @@ fn hasSideEffectStmt(stmts) {
   return false
 }
 
-fn hasCallTo(expr funcName) {
+fn hasCallTo(expr: any funcName) {
   if expr.type == "Call" && expr.callee.type == "Identifier" {
     if expr.callee.name == funcName { return true }
   }
@@ -1773,7 +1930,7 @@ fn hasCallTo(expr funcName) {
   return false
 }
 
-fn hasRecursiveCall(stmts funcName) {
+fn hasRecursiveCall(stmts: [any] funcName) {
   for s in stmts {
     if s.type == "ExprStmt" {
       if hasCallTo(s.expr funcName) { return true }
@@ -1815,7 +1972,7 @@ fn hasRecursiveCall(stmts funcName) {
   return false
 }
 
-fn markMemoFuncs(ast) {
+fn markMemoFuncs(ast: any) {
   gMemoFuncs = set()
   for stmt in ast.body {
     if stmt.type == "FunctionDef" {
@@ -1830,7 +1987,7 @@ fn markMemoFuncs(ast) {
   }
 }
 
-fn genMemoWrapper(funcNode) {
+fn genMemoWrapper(funcNode: any) {
   name = funcNode.name
   implName = name + "_memo_impl"
   params = funcNode.params
@@ -1896,7 +2053,7 @@ fn genMemoWrapper(funcNode) {
   return implCode + wrapperCode
 }
 
-fn gCompileClass(cNode) {
+fn gCompileClass(cNode: any) {
   name = cNode.name
   code = ""
   savedDeclared = set()
@@ -2034,7 +2191,7 @@ fn gCompileClass(cNode) {
   return code
 }
 
-fn gCompileFunc(funcNode) {
+fn gCompileFunc(funcNode: any) {
   name = funcNode.name
   params = funcNode.params
   body = funcNode.body
@@ -2267,15 +2424,15 @@ fn compileToC(source subsystem) {
 argsList = args()
 subsystem = "console"
 filteredArgs = []
-i = 0
-while i < len(argsList) {
-  if argsList[i] == "--subsystem" && i + 1 < len(argsList) {
-    subsystem = argsList[i + 1]
-    i = i + 2
+cliIdx = 0
+while cliIdx < len(argsList) {
+  if argsList[cliIdx] == "--subsystem" && cliIdx + 1 < len(argsList) {
+    subsystem = argsList[cliIdx + 1]
+    cliIdx = cliIdx + 2
     continue
   }
-  push(filteredArgs argsList[i])
-  i = i + 1
+  push(filteredArgs argsList[cliIdx])
+  cliIdx = cliIdx + 1
 }
 if len(filteredArgs) < 2 {
   print("Usage: clc_cli [--subsystem windows] <input.seed> [output.c]")

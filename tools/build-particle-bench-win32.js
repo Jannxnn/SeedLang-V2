@@ -16,7 +16,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
-const { resolveGcc, WIN_DEFAULT_GCC } = require('./resolve-gcc.js');
+const { resolveGcc, WIN_DEFAULT_GCC, isUsableGcc, envWithCompilerOnPath } = require('./resolve-gcc.js');
 
 function quoteCmd(p) {
   const s = String(p).replace(/^"|"$/g, '');
@@ -58,7 +58,9 @@ function main() {
   let gcc = resolveGcc();
   if (gcc) gcc = gcc.replace(/^"|"$/g, '');
   if (!gcc) gcc = WIN_DEFAULT_GCC;
-  const gccOk = fs.existsSync(gcc) || /^gcc|clang$/i.test(path.basename(gcc));
+  const gccOk = isUsableGcc(gcc);
+  /** MSYS2 的 cc1 依赖编译器目录下的 DLL，该目录默认不在 PATH —— 不注入会静默失败。 */
+  const gccEnv = envWithCompilerOnPath(gcc);
 
   const cppSrc = path.join(repoRoot, 'examples', 'particle_bench_win32', 'particle_bench.cpp');
   const rtPath = path.join(repoRoot, 'tools', 'clc', 'sl_win32_rt.c');
@@ -80,17 +82,20 @@ function main() {
       execSync(`${cxx} -O3 -std=c++17 -I"${incPath}" -c "${cppSrc}" -o "${cppObj}"`, {
         stdio: 'inherit',
         cwd: repoRoot,
-        timeout: 120000
+        timeout: 120000,
+        env: gccEnv
       });
       execSync(`${cc} -O3 -I"${incPath}" -c "${rtPath}" -o "${rtObj}"`, {
         stdio: 'inherit',
         cwd: repoRoot,
-        timeout: 120000
+        timeout: 120000,
+        env: gccEnv
       });
       execSync(`${cxx} -o "${cppExe}" "${cppObj}" "${rtObj}" ${sfx}`, {
         stdio: 'inherit',
         cwd: repoRoot,
-        timeout: 300000
+        timeout: 300000,
+        env: gccEnv
       });
       try {
         fs.unlinkSync(cppObj);

@@ -54,10 +54,42 @@ static inline double sl_to_dbl(SlValue v) {
     if (v.type == SL_STR) return atof(v.sval);
     return 0.0;
 }
+/**
+ * 把值转成**字符串形式**（只被 `sl_v_add` 的字符串拼接用）。
+ *
+ * ⚠️ 此前只处理 STR / NULL / BOOL，**SL_INT 与 SL_DBL 落到 `return NULL`**，
+ * 而 `sl_v_add` 又会把 NULL 当成字符串 `"null"` —— 于是"字符串 + 数字"拼出的是
+ * 字面量 `null`：
+ *
+ *     装箱路径（路径 A/B）实测：
+ *       `print("n=" + 5)`          → `n=null`
+ *       `n = 5  print("n=" + n)`   → `n=null`
+ *       `print("x is " + x + "!")` → `x is null!`
+ *
+ * 这**不只是显示问题**：`clc.seed` 自己就是靠"字符串 + 整数"来拼生成的 C 的
+ * （`pad + name + " = sl_v_arr_new_i64(" + cap + ");\n"`），
+ * 所以自举链第 4 代会生成 `filteredArgs = sl_v_arr_new_i64(null);` 并 gcc 失败。
+ * 修好这里，**语言缺陷与链断点一起消失**。
+ *
+ * 数字用**静态环形缓冲**返回（返回类型是 `const char*`，调用方不释放）。
+ * 浮点用 `%g`，与类型化路径的 `sl_dtoa` 保持一致（`"d=" + 2.5` → `d=2.5`）。
+ */
 static inline const char* sl_to_str(SlValue v) {
     if (v.type == SL_STR) return v.sval;
     if (v.type == SL_NULL) return "null";
     if (v.type == SL_BOOL) return v.ival ? "true" : "false";
+    if (v.type == SL_INT) {
+        static char sl_ts_i[4][32]; static int sl_ts_ii = 0;
+        char* b = sl_ts_i[sl_ts_ii++ & 3];
+        snprintf(b, 32, "%lld", v.ival);
+        return b;
+    }
+    if (v.type == SL_DBL) {
+        static char sl_ts_d[4][64]; static int sl_ts_di = 0;
+        char* b = sl_ts_d[sl_ts_di++ & 3];
+        snprintf(b, 64, "%g", v.dval);
+        return b;
+    }
     return NULL;
 }
 static inline long long sl_to_bool(SlValue v) {
@@ -297,9 +329,27 @@ static inline void sl_arr_set_int(SlArray* a, int i, long long val) {
     }
 }
 
+/**
+ * Array slot ownership — **必须与 `sl_map_store_value` 对称**。
+ *
+ * `sl_arr_release` 在 `SL_ENC_MIXED` 下会**释放**槽位里的 ARR/MAP/STR；
+ * 但 `sl_arr_push` / `sl_arr_set` 原先直接把 `SlValue` 写进 `data[]`，**不 retain**。
+ * 于是"存进去不 retain、容器释放时却 release" —— 引用计数少 1，
+ * 被别的持有者仍在引用时提前释放，表现为**堆损坏 0xC0000374**。
+ * `sl_map_set` 走的是 `sl_map_store_value`（会 retain），两者本应一致。
+ */
+static SlValue sl_arr_store_value(SlValue val) {
+    /* 用**已前置声明**的 retain 助手，避免依赖 `struct SlMap_s` 的完整定义：
+     * 精简序言里映射结构体在更后面才定义，直接访问 `->refcount` 会报
+     * `invalid use of undefined type 'struct SlMap_s'`（实测 112 例大面积编译失败）。 */
+    if (val.type == SL_ARR && val.aval) sl_arr_retain(val.aval);
+    else if (val.type == SL_MAP && val.mval) sl_map_retain(val.mval);
+    return val;
+}
+
 static inline void sl_arr_set(SlArray* a, int i, SlValue val) {
     if (a->encoding != SL_ENC_MIXED && val.type != SL_INT) sl_arr_upgrade(a, SL_ENC_MIXED);
-    if (a->encoding == SL_ENC_MIXED) { a->data[i] = val; return; }
+    if (a->encoding == SL_ENC_MIXED) { a->data[i] = sl_arr_store_value(val); return; }
     sl_arr_set_int(a, i, val.ival);
 }
 
@@ -347,7 +397,7 @@ static inline void sl_arr_push(SlArray* a, SlValue val) {
     if (val.type == SL_DBL) { sl_arr_push_dbl(a, val.dval); return; }
     if (a->encoding != SL_ENC_MIXED) sl_arr_upgrade(a, SL_ENC_MIXED);
     sl_arr_grow(a);
-    a->data[a->len++] = val;
+    a->data[a->len++] = sl_arr_store_value(val);
 }
 
 static void sl_arr_ensure(SlArray* a, int need) {
@@ -595,6 +645,24 @@ static char* sl_dtoa(double val) {
     char* buf = (char*)malloc(64);
     snprintf(buf, 64, "%g", val);
     return buf;
+}
+
+/**
+ * 把整数当作**映射键**用（计算成员 `m[k]`，k 是整数）。
+ *
+ * CLC 在"映射 + 整数下标"这条降级路径上会生成 `sl_map_get(obj, sl_str_from_int(k), …)`，
+ * 但本运行时**从来没有定义过 `sl_str_from_int`** —— 于是任何用到它的程序都在链接期失败
+ * （`undefined reference to 'sl_str_from_int'`）。
+ *
+ * 实测（TS CLC 编 `tests/seed/scenarios/*.seed`）：15 个文件卡在这个符号上。
+ * 返回的是**静态环形缓冲**里的字符串，调用方不得释放（与 `sl_map_get` 的 `const char*` 形参一致）。
+ */
+static const char* sl_str_from_int(long long v) {
+    static char sl_sfi_buf[8][32];
+    static int sl_sfi_i = 0;
+    char* b = sl_sfi_buf[sl_sfi_i++ & 7];
+    snprintf(b, 32, "%lld", v);
+    return b;
 }
 
 #include <setjmp.h>
@@ -1960,6 +2028,15 @@ static void sl_gpu_init() {
     sl_gpu.available = 1;
 }
 
+/* Every sl_gpu_* entry point must go through this: sl_gpu.available is only set by
+   sl_gpu_init(), so testing the flag directly silently forced the CPU path whenever a
+   GPU call happened before sl_gpu_available() had run. Defined here, right after
+   sl_gpu_init(), because the sl_gpu_* entry points below call it. */
+static int sl_gpu_ready() {
+    sl_gpu_init();
+    return sl_gpu.available;
+}
+
 static cl_program sl_gpu_compile(const char* source) {
     cl_int err = 0;
     const char* src = source;
@@ -1972,7 +2049,7 @@ static cl_program sl_gpu_compile(const char* source) {
 }
 
 static long long sl_gpu_arr_sum(SlArray* a) {
-    if (!sl_gpu.available || a->len < 1024) {
+    if (!sl_gpu_ready() || a->len < 1024) {
         long long s = 0;
         for (int i = 0; i < a->len; i++) s += sl_arr_get(a, i);
         return s;
@@ -2015,7 +2092,7 @@ static long long sl_gpu_arr_sum(SlArray* a) {
 }
 
 static SlArray* sl_gpu_arr_map(SlArray* a, const char* op) {
-    if (!sl_gpu.available || a->len < 1024) return NULL;
+    if (!sl_gpu_ready() || a->len < 1024) return NULL;
     int n = a->len;
     int* host = (int*)malloc(n * sizeof(int));
     for (int i = 0; i < n; i++) host[i] = (int)sl_arr_get(a, i);
@@ -2058,7 +2135,7 @@ static long long sl_gpu_available() {
 }
 
 static SlArray* sl_gpu_arr_range(long long start, long long end, long long step) {
-    if (!sl_gpu.available) return sl_arr_range(start, end, step);
+    if (!sl_gpu_ready()) return sl_arr_range(start, end, step);
     int n = (int)((end - start) / step);
     if (n <= 0) return sl_arr_new(16);
     if (n < 1024) return sl_arr_range(start, end, step);
@@ -2094,7 +2171,7 @@ static SlArray* sl_gpu_arr_range(long long start, long long end, long long step)
 }
 
 static SlArray* sl_gpu_arr_scale(SlArray* a, long long factor) {
-    if (!sl_gpu.available || a->len < 1024) return NULL;
+    if (!sl_gpu_ready() || a->len < 1024) return NULL;
     int n = a->len;
     int* host = (int*)malloc(n * sizeof(int));
     for (int i = 0; i < n; i++) host[i] = (int)sl_arr_get(a, i);
@@ -2133,7 +2210,7 @@ static SlArray* sl_gpu_arr_scale(SlArray* a, long long factor) {
 }
 
 static SlArray* sl_gpu_arr_add(SlArray* a, SlArray* b) {
-    if (!sl_gpu.available || a->len < 1024 || a->len != b->len) return NULL;
+    if (!sl_gpu_ready() || a->len < 1024 || a->len != b->len) return NULL;
     int n = a->len;
     int* ha = (int*)malloc(n * sizeof(int));
     int* hb = (int*)malloc(n * sizeof(int));
@@ -2175,7 +2252,7 @@ static SlArray* sl_gpu_arr_add(SlArray* a, SlArray* b) {
 }
 
 static SlArray* sl_gpu_arr_multiply(SlArray* a, SlArray* b) {
-    if (!sl_gpu.available || a->len < 1024 || a->len != b->len) return NULL;
+    if (!sl_gpu_ready() || a->len < 1024 || a->len != b->len) return NULL;
     int n = a->len;
     int* ha = (int*)malloc(n * sizeof(int));
     int* hb = (int*)malloc(n * sizeof(int));
@@ -2217,7 +2294,7 @@ static SlArray* sl_gpu_arr_multiply(SlArray* a, SlArray* b) {
 }
 
 static long long sl_gpu_arr_dot(SlArray* a, SlArray* b) {
-    if (!sl_gpu.available || a->len < 1024 || a->len != b->len) {
+    if (!sl_gpu_ready() || a->len < 1024 || a->len != b->len) {
         long long s = 0;
         for (int i = 0; i < a->len && i < b->len; i++) s += sl_arr_get(a, i) * sl_arr_get(b, i);
         return s;
@@ -2310,7 +2387,7 @@ static void sl_gpu_pool_cleanup() {
 }
 
 static SlArray* sl_gpu_matmul(SlArray* a, SlArray* b, int M, int N, int P) {
-    if (!sl_gpu.available) return NULL;
+    if (!sl_gpu_ready()) return NULL;
     int aSz = M * N, bSz = N * P, cSz = M * P;
     int* ha = (int*)malloc(aSz * sizeof(int));
     int* hb = (int*)malloc(bSz * sizeof(int));
@@ -2360,7 +2437,7 @@ static SlArray* sl_gpu_matmul(SlArray* a, SlArray* b, int M, int N, int P) {
 }
 
 static SlArray* sl_gpu_matmul_tiled(SlArray* a, SlArray* b, int M, int N, int P) {
-    if (!sl_gpu.available) return NULL;
+    if (!sl_gpu_ready()) return NULL;
     int aSz = M * N, bSz = N * P, cSz = M * P;
     int* ha = (int*)malloc(aSz * sizeof(int));
     int* hb = (int*)malloc(bSz * sizeof(int));
@@ -2447,33 +2524,71 @@ static long long sl_cuda_available() {
     return sl_cuda.available ? 1 : 0;
 }
 
+/* Grid-stride partial reduction: each thread accumulates a strided subset of the
+   input and folds its result into a single device accumulator. Unlike a plain
+   `__shared__` block reduction this needs no second launch, which keeps the host
+   side (and the correctness argument) simple. */
+__global__ static void sl_cuda_sum_partial(const int* data, long long* acc, int n) {
+    long long local = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        local += (long long)data[i];
+    }
+    if (local != 0) atomicAdd((unsigned long long*)acc, (unsigned long long)local);
+}
+
 static long long sl_cuda_arr_sum(SlArray* a) {
-    if (!sl_cuda.available || a->len < 1024) {
+    sl_cuda_init();
+    int n = a ? a->len : 0;
+    /* CPU path also covers the "no usable device" case, so a machine without a
+       working CUDA runtime still gets a correct sum rather than a silent zero. */
+    if (!sl_cuda.available || n < 1024) {
         long long s = 0;
-        for (int i = 0; i < a->len; i++) s += sl_arr_get(a, i);
+        for (int i = 0; i < n; i++) s += sl_arr_get(a, i);
         return s;
     }
-    int n = a->len;
-    int* host = (int*)malloc(n * sizeof(int));
+    int* host = (int*)malloc((size_t)n * sizeof(int));
+    if (!host) { long long s = 0; for (int i = 0; i < n; i++) s += sl_arr_get(a, i); return s; }
     for (int i = 0; i < n; i++) host[i] = (int)sl_arr_get(a, i);
-    int* d_in; long long* d_out;
-    cudaMalloc(&d_in, n * sizeof(int));
-    cudaMalloc(&d_out, 256 * sizeof(long long));
-    cudaMemcpy(d_in, host, n * sizeof(int), cudaMemcpyHostToDevice);
-    long long* partial = (long long*)calloc(256, sizeof(long long));
-    cudaMemcpy(d_out, partial, 256 * sizeof(long long), cudaMemcpyHostToDevice);
-    cudaStreamSynchronize(sl_cuda.stream);
-    cudaMemcpy(partial, d_out, 256 * sizeof(long long), cudaMemcpyDeviceToHost);
+
+    int* d_in = NULL;
+    long long* d_acc = NULL;
+    if (cudaMalloc((void**)&d_in, (size_t)n * sizeof(int)) != cudaSuccess) {
+        free(host);
+        long long s = 0; for (int i = 0; i < n; i++) s += sl_arr_get(a, i); return s;
+    }
+    if (cudaMalloc((void**)&d_acc, sizeof(long long)) != cudaSuccess) {
+        cudaFree(d_in); free(host);
+        long long s = 0; for (int i = 0; i < n; i++) s += sl_arr_get(a, i); return s;
+    }
+
+    long long zero = 0;
     long long total = 0;
-    for (int i = 0; i < 256; i++) total += partial[i];
+    cudaError_t err = cudaMemcpyAsync(d_in, host, (size_t)n * sizeof(int), cudaMemcpyHostToDevice, sl_cuda.stream);
+    if (err == cudaSuccess) err = cudaMemcpyAsync(d_acc, &zero, sizeof(long long), cudaMemcpyHostToDevice, sl_cuda.stream);
+    if (err == cudaSuccess) {
+        int block = 256;
+        int grid = (n + block - 1) / block;
+        if (grid > 65535) grid = 65535;
+        sl_cuda_sum_partial<<<grid, block, 0, sl_cuda.stream>>>(d_in, d_acc, n);
+        err = cudaGetLastError();
+    }
+    if (err == cudaSuccess) err = cudaMemcpyAsync(&total, d_acc, sizeof(long long), cudaMemcpyDeviceToHost, sl_cuda.stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(sl_cuda.stream);
+
     cudaFree(d_in);
-    cudaFree(d_out);
+    cudaFree(d_acc);
     free(host);
-    free(partial);
+    if (err != cudaSuccess) {
+        cudaGetLastError(); /* clear sticky error so later calls still work */
+        long long s = 0;
+        for (int i = 0; i < n; i++) s += sl_arr_get(a, i);
+        return s;
+    }
     return total;
 }
 
 static SlArray* sl_cuda_matmul(SlArray* a, SlArray* b, int M, int N, int P) {
+    sl_cuda_init();
     if (!sl_cuda.available) return NULL;
     int aSz = M * N, bSz = N * P, cSz = M * P;
     float* ha = (float*)malloc(aSz * sizeof(float));
@@ -2724,6 +2839,17 @@ static SlValue sl_v_setHas(SlValue s, SlValue v) {
     return sl_bool(0);
 }
 
+/**
+ * `setDelete(s, k)` 的装箱版本。
+ *
+ * 只有类型化的 `sl_set_delete`，**装箱侧一直没有对应物** —— 于是
+ * `clc.seed` 里那条 `setDelete` 降级一加上，生成的 C 就找不到 `sl_v_setDelete`。
+ */
+static SlValue sl_v_setDelete(SlValue s, SlValue v) {
+    if (s.type == SL_PTR && s.pval) sl_set_delete((SlSet*)s.pval, v);
+    return s;
+}
+
 static SlValue sl_v_setSize(SlValue s) {
     if (s.type == SL_PTR && s.pval) return sl_int(sl_set_size((SlSet*)s.pval));
     return sl_int(0);
@@ -2765,6 +2891,18 @@ static SlValue sl_v_codePointAt(SlValue s, SlValue idx) {
 static SlValue sl_v_readFile(SlValue path) {
     if (path.type == SL_STR && path.sval) return sl_str(sl_readFile(path.sval));
     return sl_str("");
+}
+
+/* CLC lowers the SeedLang builtin `exit(n)` to `sl_exit(n)`, so this runtime must provide it.
+   It was missing entirely: any CLC-compiled program that used exit() produced C that failed to
+   link ("undefined symbol 'sl_exit'"), which silently broke the self-host bootstrap because
+   selfhost/clc/clc_cli.seed and clc_cli_full.seed both call exit(1) on their error paths.
+   Returns long long so the call stays usable in expression position. */
+static long long sl_exit(long long code) {
+    fflush(stdout);
+    fflush(stderr);
+    exit((int)code);
+    return 0; /* unreachable; keeps the expression form well-typed */
 }
 
 static SlValue sl_v_writeFile(SlValue path, SlValue content) {

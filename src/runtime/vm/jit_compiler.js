@@ -2,6 +2,39 @@
 
 const { isClassicFibFuncRef } = require('./fast_builtin_ops');
 
+/**
+ * True when generated leaf source uses a `v<idx>` name that the caller's wrapper does not
+ * declare. Parameter slots are `a0..a(paramCount-1)`; `v<n>` only ever comes from a global
+ * read, so any `v<n>` at all is an unbound reference in the wrapped function.
+ */
+function _leafReferencesUndeclaredVar(src, paramCount) {
+    const declared = new Set();
+    for (let i = 0; i < paramCount; i++) declared.add(`a${i}`);
+    const re = /\bv(\d+)\b/g;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+        if (!declared.has(`v${m[1]}`)) return true;
+    }
+    return false;
+}
+
+/**
+ * Single exit point for compiled leaf bodies. Every `case` that finishes a leaf must go
+ * through here so the undeclared-variable guard cannot be missed: globals are referenced
+ * as `v<idx>` while the caller's wrapper only declares the parameters, so a leaf that reads
+ * a variable it does not own (e.g. `fn m(n) { return a[n] }` closing over a top-level array)
+ * would throw `v0 is not defined` at call time. Returning null makes the bytecode path,
+ * which resolves such reads correctly, handle the call instead.
+ */
+function _finishLeafSrc(src, paramCount, closure, usedNativeFns) {
+    if (usedNativeFns && usedNativeFns.size > 0) {
+        closure._usedNativeFns = [...usedNativeFns];
+    }
+    const leafSrc = _optimizeLeafSrc(src);
+    if (leafSrc && _leafReferencesUndeclaredVar(leafSrc, paramCount)) return null;
+    return leafSrc;
+}
+
 function _optimizeLeafSrc(src) {
     if (!src) return src;
     let out = src;
@@ -320,12 +353,12 @@ function _compileLeafFunction(vm, closure) {
                 const idx = code[ip++];
                 src += `return a${idx};`;
                 if (ifDepth > 0 && ip < end) return null;
-                return _optimizeLeafSrc(src);
+                return _finishLeafSrc(src, paramCount, closure, usedNativeFns);
             }
             case 64: {
                 if (stackDepth > 0) src += `return ${stack[stackDepth-1]};`;
                 if (ifDepth > 0 && ip < end) return null;
-                return _optimizeLeafSrc(src);
+                return _finishLeafSrc(src, paramCount, closure, usedNativeFns);
             }
             case 65: {
                 return null;
@@ -462,7 +495,7 @@ function _compileLeafFunction(vm, closure) {
                 const b = stack[--stackDepth]; const a = stack[--stackDepth];
                 src += `return ${a}+${b};`;
                 if (ifDepth > 0 && ip < end) return null;
-                return _optimizeLeafSrc(src);
+                return _finishLeafSrc(src, paramCount, closure, usedNativeFns);
             }
             case 121: {
                 const a = code[ip++]; const b = code[ip++]; const ret = code[ip++];
@@ -617,10 +650,7 @@ function _compileLeafFunction(vm, closure) {
             }
             case 255: {
                 if (stackDepth > 0) src += `return ${stack[stackDepth-1]};`;
-                if (usedNativeFns.size > 0) {
-                    closure._usedNativeFns = [...usedNativeFns];
-                }
-                return _optimizeLeafSrc(src);
+                return _finishLeafSrc(src, paramCount, closure, usedNativeFns);
             }
             case 52: {
                 const key = stack[--stackDepth];
@@ -817,7 +847,7 @@ function _compileSelfRecursive(vm, closure) {
                 const b = stack[--stackDepth]; const a = stack[--stackDepth];
                 src += `return ${a}+${b};`;
                 if (ifDepth > 0 && ip < end) return null;
-                return _optimizeLeafSrc(src);
+                return _finishLeafSrc(src, paramCount, closure, usedNativeFns);
             }
             case 147: {
                 ip += 3;
@@ -859,7 +889,7 @@ function _compileSelfRecursive(vm, closure) {
             }
             case 255: {
                 if (stackDepth > 0) src += `return ${stack[stackDepth-1]};`;
-                return _optimizeLeafSrc(src);
+                return _finishLeafSrc(src, paramCount, closure, usedNativeFns);
             }
             default: return null;
         }

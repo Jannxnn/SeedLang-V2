@@ -147,72 +147,114 @@ class VM {
         
         this._jitCompiledCache = new Map();
         
+        // Optional integrations. Each is a dev-tree JavaScript module that is NOT part of the
+        // compiled TypeScript output, so it can be absent (a published install, or a stripped
+        // checkout). They are exposed for embedders and are not used by the execute paths, so a
+        // missing one must degrade rather than throw in the constructor. Set the matching option
+        // to false to skip loading it entirely. Load one explicitly with, e.g.,
+        // new SeedLangVM({ wasm: true }) when you need it.
+        const _optional = (enabled, label, load) => {
+            if (!enabled) return null;
+            try {
+                return load();
+            } catch (e) {
+                if (e && e.code !== 'MODULE_NOT_FOUND') {
+                    console.warn(`[SeedLangVM] optional integration '${label}' failed to load: ${e.message}`);
+                }
+                return null;
+            }
+        };
+
         // 集成运行时安全检查
-        if (this._safetyEnabled) {
+        this.safety = _optional(this._safetyEnabled, 'safety', () => {
             const { RuntimeSafety } = require('../safety/runtime-safety.js');
-            this.safety = new RuntimeSafety({
+            return new RuntimeSafety({
                 strict: options.strictMode || false,
                 checkBounds: options.checkBounds !== false,
                 checkTypes: options.checkTypes !== false,
                 checkNull: options.checkNull !== false
             });
-        }
-        
+        });
+
         // 集成JIT编译器
         if (options.jit !== false) {
-            try {
+            this.jit = _optional(true, 'jit', () => {
                 const { JITCompiler } = require('../jit/compiler.js');
-                this.jit = new JITCompiler({
+                return new JITCompiler({
                     enabled: options.jitEnabled !== false,
                     hotspotThreshold: options.hotspotThreshold || 50,
                     optimizationLevel: options.optimizationLevel || 2
                 });
-                const { TailCallOptimizer } = require('../jit/tail-call.js');
-                this._tco = new TailCallOptimizer();
-            } catch(e) { /* TCO optional */ }
-        } else {
-            try { const { TailCallOptimizer } = require('../jit/tail-call.js'); this._tco = new TailCallOptimizer(); } catch(e) { /* TCO optional */ }
+            });
         }
-        
+        this._tco = _optional(true, 'jit/tail-call', () => {
+            const { TailCallOptimizer } = require('../jit/tail-call.js');
+            return new TailCallOptimizer();
+        });
+
         // 集成并发安全系统
-        if (options.concurrent !== false) {
-            const { AISessionManager, IsolatedContext, ConcurrentSafeVM } = require('../concurrent/index.js');
-            this.aiSessionManager = new AISessionManager();
-            this.isolatedContext = new IsolatedContext('main', options);
-            this.concurrentSafeVM = new ConcurrentSafeVM();
+        this.aiSessionManager = null;
+        this.isolatedContext = null;
+        this.concurrentSafeVM = null;
+        if (options.concurrent) {
+            const concurrent = _optional(true, 'concurrent', () => {
+                const { AISessionManager, IsolatedContext, ConcurrentSafeVM } = require('../concurrent/index.js');
+                return { AISessionManager, IsolatedContext, ConcurrentSafeVM };
+            });
+            if (concurrent) {
+                this.aiSessionManager = new concurrent.AISessionManager();
+                this.isolatedContext = new concurrent.IsolatedContext('main', options);
+                this.concurrentSafeVM = new concurrent.ConcurrentSafeVM();
+            }
         }
-        
+
         // 集成异步运行时
-        if (options.async !== false) {
-            const { AsyncRuntime, EventLoop, AsyncQueue } = require('../async/runtime.js');
-            this.asyncRuntime = new AsyncRuntime();
-            this.eventLoop = new EventLoop();
-            this.asyncQueue = new AsyncQueue();
+        this.asyncRuntime = null;
+        this.eventLoop = null;
+        this.asyncQueue = null;
+        if (options.async) {
+            const asyncRt = _optional(true, 'async', () => {
+                const { AsyncRuntime, EventLoop, AsyncQueue } = require('../async/runtime.js');
+                return { AsyncRuntime, EventLoop, AsyncQueue };
+            });
+            if (asyncRt) {
+                this.asyncRuntime = new asyncRt.AsyncRuntime();
+                this.eventLoop = new asyncRt.EventLoop();
+                this.asyncQueue = new asyncRt.AsyncQueue();
+            }
         }
-        
+
         // 集成沙箱隔离系统
-        if (options.sandbox) {
-            const { Sandbox } = require('../sandbox/index.js');
-            this.sandbox = new Sandbox(options.sandbox);
-        }
-        
+        this.sandbox = options.sandbox
+            ? _optional(true, 'sandbox', () => {
+                const { Sandbox } = require('../sandbox/index.js');
+                return new Sandbox(options.sandbox);
+            })
+            : null;
+
         // 集成WebAssembly加载器
-        if (options.wasm !== false) {
-            const { WASMLoader } = require('../wasm/loader.js');
-            this.wasmLoader = new WASMLoader();
-        }
-        
+        this.wasmLoader = options.wasm
+            ? _optional(true, 'wasm', () => {
+                const { WASMLoader } = require('../wasm/loader.js');
+                return new WASMLoader();
+            })
+            : null;
+
         // 集成AI集成模块
-        if (options.ai) {
-            const { AIIntegration } = require('../ai/integration.js');
-            this.aiIntegration = new AIIntegration(options.ai);
-        }
-        
+        this.aiIntegration = options.ai
+            ? _optional(true, 'ai', () => {
+                const { AIIntegration } = require('../ai/integration.js');
+                return new AIIntegration(options.ai);
+            })
+            : null;
+
         // 集成模块系统
-        if (options.modules !== false) {
-            const { ModuleSystem } = require('../modules/system.js');
-            this.moduleSystem = new ModuleSystem();
-        }
+        this.moduleSystem = options.modules
+            ? _optional(true, 'modules', () => {
+                const { ModuleSystem } = require('../modules/system.js');
+                return new ModuleSystem();
+            })
+            : null;
 
         this._fastRun = null;
     }

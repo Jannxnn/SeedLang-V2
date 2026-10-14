@@ -24,14 +24,20 @@ function resolveRunBytecode(owner, code, options, globalBcCache, maxGlobalCacheS
                 fullAst = ast;
             }
 
-            if (owner._typeCheckerEnabled && options.typeCheck !== false) {
-                const typeResult = owner.typeChecker.check(fullAst, {
+            // The type checker is an optional integration (src/types is not part of the compiled
+            // output); skip the pass when it is unavailable instead of throwing on a null access.
+            const typeChecker = owner._typeCheckerEnabled && options.typeCheck !== false
+                ? owner.typeChecker
+                : null;
+            if (typeChecker) {
+                const typeResult = typeChecker.check(fullAst, {
                     strict: owner.options.strictMode || false
                 });
                 if (!typeResult.success) {
                     const errorMessages = typeResult.errors.map((e) => e.message).join('\n');
-                    if (owner._errorReporterOpts) {
-                        const report = typeResult.errors.map((e) => owner.errorReporter.report({
+                    const errorReporter = owner._errorReporterOpts ? owner.errorReporter : null;
+                    if (errorReporter) {
+                        const report = typeResult.errors.map((e) => errorReporter.report({
                             type: 'TypeError',
                             code: 'TYPE_ERROR',
                             message: e.message,

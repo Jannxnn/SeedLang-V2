@@ -4,7 +4,7 @@
  */
 const path = require('path');
 const { execSync } = require('child_process');
-const { resolveGcc } = require('./resolve-gcc');
+const { resolveGcc, envWithCompilerOnPath } = require('./resolve-gcc');
 
 const root = path.join(__dirname, '..');
 const compileBench = path.join(root, 'bench', 'compile_clc_bench.js');
@@ -31,5 +31,6 @@ const omp = process.env.SEED_OPENMP === '0' ? '' : ' -fopenmp';
 const opt = process.env.SEED_CLC_OPT || '-O2';
 const cmd = `${cc} ${opt}${omp} -o "${exeFile}" "${cFile}" -lm`;
 console.log('Compile:', cmd);
-execSync(cmd, { stdio: 'inherit', cwd: root, shell: true });
+/** MSYS2 的 cc1 依赖编译器目录下的 DLL，该目录默认不在 PATH —— 不注入会静默失败。 */
+execSync(cmd, { stdio: 'inherit', cwd: root, shell: true, env: envWithCompilerOnPath(cc) });
 console.log('OK:', exeFile);

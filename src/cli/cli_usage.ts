@@ -19,7 +19,9 @@ Usage:
 Run Options:
   --eval, -e     Execute inline code
   --repl         Start interactive interpreter
-  --vm           Optional bytecode VM path (learning/experiment; --compile-c is native codegen playground)
+  --vm           Optional bytecode VM path (learning/experiment; --compile-c is native codegen playground).
+                 Narrower builtins than the default interpreter (no file IO; date() unavailable);
+                 faster on tight arithmetic loops, slower on array-heavy ones. See docs/VM_CHARACTERISTICS.md
   Host / JIT (environment):
                  SEED_INTERP_JIT=0  disable interpreter own JIT (default: own JIT on); AST interpreter JIT is bootstrap-era tuning.
                  Toy native path: --compile-c + host C compiler; src/jit optimizes interpreter/IR paths, not a shipping engine.

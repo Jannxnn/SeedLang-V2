@@ -49,6 +49,20 @@ fn tokenize(source) {
       continue
     }
 
+    // 块注释 `/* … */`：必须支持，否则本 seed 引导出来的编译器读不了带块注释的源码
+    // （`clc_cli_full.seed` 里就有，报 `Parse error: unexpected token SLASH (/)`）。
+    if c == "/" && i + 1 < srcLen && charAt(source i + 1) == "*" {
+      i = i + 2
+      while i < srcLen - 1 {
+        if charAt(source i) == "*" && charAt(source i + 1) == "/" {
+          i = i + 2
+          break
+        }
+        i = i + 1
+      }
+      continue
+    }
+
     if c == "\"" {
       i = i + 1
       start = i
@@ -228,6 +242,40 @@ fn parseStatement() {
   return { type: "ExprStmt" expr: nE }
 }
 
+/**
+ * 跳过一条**类型标注**（`fn f(a: any b: [any])` / `fn f(x): [any]` 里冒号之后那截）。
+ *
+ * 为什么必须有：`clc_cli_full.seed` 里到处是 `: any` / `: [any]` / `: set`，
+ * 而原先的 parseFnDef 只认 `IDENT` —— 于是本 seed 被自己编译出来后，
+ * 一读 full seed 就报
+ *   `Parse error at pos null: expected IDENT got COLON (:) next: IDENT(any) IDENT(s) RPAREN())`
+ * **任何 `clc.seed` 引导出来的编译器都无法解析自己的后继源码**，
+ * 这就是「路径 B 不可用」的直接原因之一（见 docs/BOOTSTRAP_STATUS.md）。
+ *
+ * ⚠️ 只吃**一个类型单元**，不能"扫到 `,`/`)` 为止"：
+ * 本语言的形参是**空格分隔、逗号可选**的（`fn f(expr: any found)`），
+ * 用定界符当终止条件会把**下一个参数名**当作类型的一部分吃掉
+ * （实测：`collectIntArraysFromExpr(expr: any found)` 被解析成**一个**形参，
+ * 生成的 C 里原型与定义参数个数不一致 —— `too many arguments to function`）。
+ *
+ * full seed 里出现过的类型形式只有三种：单个类型名（`any` / `set` / 类名）与
+ * `[T]` 方括号组，所以"一个类型名或一个方括号组"正好覆盖。
+ */
+fn skipTypeAnnotation() {
+  if pPeek().type == "LBRACKET" {
+    depth = 0
+    while true {
+      t = pPeek().type
+      if t == "EOF" { return }
+      if t == "LBRACKET" { depth = depth + 1 }
+      if t == "RBRACKET" { depth = depth - 1 }
+      pAdvance()
+      if depth == 0 { return }
+    }
+  }
+  pAdvance()
+}
+
 fn parseFnDef() {
   pExpect("FN")
   name = pExpect("IDENT").value
@@ -235,9 +283,12 @@ fn parseFnDef() {
   params = []
   while pPeek().type != "RPAREN" {
     push(params pExpect("IDENT").value)
+    if pPeek().type == "COLON" { pAdvance() skipTypeAnnotation() }
     if pPeek().type == "COMMA" { pAdvance() }
   }
   pExpect("RPAREN")
+  // 返回类型标注（`fn f(x): [any] { … }`）：同样丢掉
+  if pPeek().type == "COLON" { pAdvance() skipTypeAnnotation() }
   body = parseBlock()
   return { type: "FunctionDef" name: name params: params body: body }
 }
@@ -679,6 +730,15 @@ fn gCCall(expr) {
     if name == "mapSize" { return "sl_v_mapSize(" + cArgs[0] + ")" }
     if name == "setAdd" { return "sl_v_setAdd(" + cArgs[0] + ", " + cArgs[1] + ")" }
     if name == "setHas" { return "sl_v_setHas(" + cArgs[0] + ", " + cArgs[1] + ")" }
+    /**
+     * `setDelete(s k)` —— 原先这条**缺失**，于是生成的 C 里出现未声明的 `setDelete`
+     * （`implicit declaration of function 'setDelete'`，链接期直接失败）。
+     *
+     * 实测触发点：`clc_cli_full.seed` 里"把收到过非整数元素的数组从 gIntArrays 剔除"
+     * 那段代码 —— 由本 seed 引导出的编译器一编它就崩在链接上。
+     * 运行时的对应物是 `sl_set_delete`（返回 1 表示删掉了）。
+     */
+    if name == "setDelete" { return "sl_v_setDelete(" + cArgs[0] + ", " + cArgs[1] + ")" }
     if name == "setSize" { return "sl_v_setSize(" + cArgs[0] + ")" }
     if name == "setToArray" { return "sl_v_setToArray(" + cArgs[0] + ")" }
     if name == "readFile" { return "sl_v_readFile(" + cArgs[0] + ")" }
@@ -962,6 +1022,33 @@ fn genMemoWrapper(funcNode) {
   params = funcNode.params
 
   if len(params) == 0 {
+    return gCompileFunc(funcNode)
+  }
+
+  /**
+   * **只有"全部形参都是整数"的函数才能记忆化。**
+   *
+   * 缓存键是 `snprintf(…, "%lld_%lld", sl_to_int(p1), sl_to_int(p2))`，
+   * 而 `sl_to_int` 对**映射/数组**一律返回 **0**、对字符串走 `atoll`。
+   * 于是凡是带映射/数组形参的函数，**所有不同实参都落到同一个缓存槽**，
+   * 第二次调用起直接返回第一次的结果。
+   *
+   * 实测（本 seed 编 `clc_cli_full.seed` 得到的编译器）：
+   *   `print(2 + 3)` 生成 `sl_v_print(sl_int((2) + (2)))` —— `gCIntExpr(右)` 命中了
+   *   `gCIntExpr(左)` 的缓存；多语句程序的所有语句都变成**第一条语句的副本**
+   *   （`compileToC` 里对 `stmt` 的记忆化同理）。
+   * 这正是「用 clc.seed 重建的编译器产出错误 C」的直接原因。
+   *
+   * `clc_cli_full.seed` 的 `genMemoWrapper` 里本来就有这道闸门（`allInt`），
+   * 所以签入的编译器不会踩这个坑；本 seed 漏了，这里补上。
+   */
+  allInt = true
+  for p in params {
+    if !setHas(gIntVars p) {
+      allInt = false
+    }
+  }
+  if !allInt {
     return gCompileFunc(funcNode)
   }
 

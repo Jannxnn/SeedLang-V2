@@ -10,7 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync, execFileSync } = require('child_process');
-const { resolveGcc } = require(path.join(__dirname, '..', 'tools', 'resolve-gcc.js'));
+const { resolveGcc, envWithCompilerOnPath } = require(path.join(__dirname, '..', 'tools', 'resolve-gcc.js'));
 
 const root = path.resolve(__dirname, '..');
 const compileBenchJs = path.join(root, 'bench', 'compile_clc_bench.js');
@@ -111,10 +111,12 @@ function main() {
 
   console.log('[clc-ci] codegen (strict) + native build + run');
 
+  // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
   const gen = spawnSync(process.execPath, [compileBenchJs], {
     cwd: root,
     encoding: 'utf8',
     env: { ...process.env, SEED_CLC_STRICT: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   if (gen.status !== 0) {
     console.error('[clc-ci] compile_clc_bench failed');
@@ -141,14 +143,16 @@ function main() {
   console.log('[clc-ci]', cmd);
   try {
     const { execSync } = require('child_process');
-    execSync(cmd, { stdio: 'inherit', cwd: root, shell: true });
+    execSync(cmd, { stdio: 'inherit', cwd: root, shell: true, env: envWithCompilerOnPath(cc) });
   } catch {
     process.exit(1);
   }
 
   let stdout;
   try {
-    stdout = execFileSync(exeFile, { encoding: 'utf8', cwd: path.dirname(exeFile), maxBuffer: 32 * 1024 * 1024 });
+    // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY；
+    // env：产物可能需要编译器目录下的运行时 DLL（libgcc 等）。
+    stdout = execFileSync(exeFile, { encoding: 'utf8', cwd: path.dirname(exeFile), maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: envWithCompilerOnPath(cc) });
   } catch (e) {
     console.error('[clc-ci] bench exe failed', e.message || e);
     process.exit(1);

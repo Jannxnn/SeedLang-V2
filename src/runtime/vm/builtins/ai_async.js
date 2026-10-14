@@ -78,9 +78,34 @@ function createAiAsyncBuiltins() {
                 return map[c] ?? c;
             });
         },
+        /**
+         * 同步阻塞睡眠。
+         *
+         * 原实现返回 `new Promise(setTimeout)`，但 VM 的执行路径不会 await 返回值，
+         * 于是 `sleep(400)` 实测只耗 ~27ms 就继续执行（静默失效，且拿到的还是 Promise 对象）。
+         * 改为同步阻塞，使语义与文档一致：调用后确实等满 ms 毫秒。
+         *
+         * 优先 Atomics.wait（真正挂起线程，不烧 CPU），不可用时退化为忙等。
+         * 注意：解释器侧有一份等价实现（src/core/blocking_sleep.ts），修改时请同步。
+         */
         sleep: (args) => {
-            const ms = args[0] ?? 0;
-            return new Promise((resolve) => setTimeout(resolve, ms));
+            const n = Math.max(0, Number(args[0] ?? 0) || 0);
+            if (n <= 0) return null;
+            try {
+                const view = new Int32Array(new SharedArrayBuffer(4));
+                let remaining = n;
+                while (remaining > 0) {
+                    const chunk = Math.min(remaining, 1000);
+                    Atomics.wait(view, 0, 0, chunk);
+                    remaining -= chunk;
+                }
+            } catch {
+                const deadline = Date.now() + n;
+                while (Date.now() < deadline) {
+                    /* spin */
+                }
+            }
+            return null;
         },
         fetch: async (args) => {
             const url = args[0] ?? '';

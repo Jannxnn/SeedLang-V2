@@ -3,7 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execSync } = require('child_process');
-const { resolveGcc, WIN_DEFAULT_GCC } = require('../../tools/resolve-gcc.js');
+const { resolveGcc, WIN_DEFAULT_GCC, isUsableGcc, envWithCompilerOnPath } = require('../../tools/resolve-gcc.js');
 
 const WIN32_DIR = __dirname;
 const ROOT_DIR = path.join(WIN32_DIR, '..', '..');
@@ -142,7 +142,7 @@ function getGcc() {
     let gcc = resolveGcc();
     if (gcc) gcc = gcc.replace(/^"|"$/g, '');
     if (!gcc) gcc = WIN_DEFAULT_GCC;
-    if (!fs.existsSync(gcc) && !/^(gcc|clang)$/i.test(path.basename(gcc))) return null;
+    if (!isUsableGcc(gcc)) return null;
     return gcc;
 }
 
@@ -154,7 +154,7 @@ function compileC(cPath, exePath, extraFlags) {
     const flags = extraFlags ? `-O2 ${extraFlags}` : '-O2';
     try {
         execSync(`${qgcc} ${flags} -I"${INC_PATH}" -o "${exePath}" "${cPath}" "${RT_PATH}" ${sfx}`, {
-            stdio: 'pipe', timeout: 120000
+            stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, env: envWithCompilerOnPath(gcc)
         });
         return null;
     } catch (e) {
@@ -169,7 +169,7 @@ function compileConsoleC(cPath, exePath, extraFlags) {
     const flags = extraFlags ? `-O2 ${extraFlags}` : '-O2';
     try {
         execSync(`${qgcc} ${flags} -o "${exePath}" "${cPath}"`, {
-            stdio: 'pipe', timeout: 120000
+            stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, env: envWithCompilerOnPath(gcc)
         });
         return null;
     } catch (e) {
@@ -179,10 +179,13 @@ function compileConsoleC(cPath, exePath, extraFlags) {
 
 function runExe(exePath, timeoutMs, envExtra) {
     try {
+        // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY；
+        // env：产物可能需要编译器目录下的运行时 DLL（libgcc 等）。
         return execSync(`"${exePath}"`, {
             encoding: 'utf8',
             timeout: timeoutMs || 60000,
-            env: { ...process.env, ...envExtra }
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: { ...envWithCompilerOnPath(getGcc() || 'gcc'), ...envExtra }
         });
     } catch (e) {
         return null;

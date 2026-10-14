@@ -1791,14 +1791,16 @@ function writeBenchFiles() {
 
 function hasCommand(cmd) {
     try {
-        execSync(`${cmd} --version`, { timeout: 2000, stdio: 'pipe' });
+        // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
+        execSync(`${cmd} --version`, { timeout: 2000, stdio: ['ignore', 'pipe', 'pipe'] });
         return true;
     } catch { return false; }
 }
 
 function runCommandDetailed(cmd, cwd) {
     try {
-        const stdout = execSync(cmd, { cwd: cwd || BENCH_DIR, timeout: 600000, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+        // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
+        const stdout = execSync(cmd, { cwd: cwd || BENCH_DIR, timeout: 600000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
         return { ok: true, stdout, stderr: '' };
     } catch (e) {
         return {

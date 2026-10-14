@@ -195,6 +195,10 @@ export class Lexer {
         switch (escaped) {
           case 'n': value += '\n'; break;
           case 't': value += '\t'; break;
+          case 'r': value += '\r'; break;
+          case '0': value += '\0'; break;
+          case 'b': value += '\b'; break;
+          case 'f': value += '\f'; break;
           case '"': value += '"'; break;
           case '\\': value += '\\'; break;
           default: value += escaped;
@@ -231,6 +235,10 @@ export class Lexer {
         switch (escaped) {
           case 'n': value += '\n'; break;
           case 't': value += '\t'; break;
+          case 'r': value += '\r'; break;
+          case '0': value += '\0'; break;
+          case 'b': value += '\b'; break;
+          case 'f': value += '\f'; break;
           case "'": value += "'"; break;
           case '\\': value += '\\'; break;
           default: value += escaped;
@@ -268,6 +276,10 @@ export class Lexer {
         switch (escaped) {
           case 'n': value += '\n'; break;
           case 't': value += '\t'; break;
+          case 'r': value += '\r'; break;
+          case '0': value += '\0'; break;
+          case 'b': value += '\b'; break;
+          case 'f': value += '\f'; break;
           case '`': value += '`'; break;
           case '\\': value += '\\'; break;
           case '$': value += '$'; break;

@@ -47,7 +47,8 @@ function median(nums) {
 function timeRun(cmd, cwd) {
   const t0 = performance.now();
   try {
-    execSync(cmd, { cwd, timeout: 300000, encoding: 'utf8', stdio: 'pipe' });
+    // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
+    execSync(cmd, { cwd, timeout: 300000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     return { ok: true, ms: performance.now() - t0 };
   } catch (e) {
     return { ok: false, ms: performance.now() - t0, err: String(e.stderr || e.message || '').split('\n')[0] };
@@ -107,7 +108,8 @@ function benchSelfhostCliToC(seedRel, reps, notes) {
   if (!fs.existsSync(SELFHOST_JS)) {
     const buildCmd = `node "${CLI}" --compile "${SELFHOST_SRC}" -o "${SELFHOST_JS}"`;
     try {
-      execSync(buildCmd, { cwd, timeout: 60000, encoding: 'utf8', stdio: 'pipe' });
+      // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
+      execSync(buildCmd, { cwd, timeout: 60000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) {
       if (notes) notes.push(`selfhost: build failed: ${String(e.stderr || e.message || '').split('\n')[0]}`);
       return -1;

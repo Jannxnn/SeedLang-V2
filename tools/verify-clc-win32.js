@@ -8,7 +8,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execSync } = require('child_process');
-const { resolveGcc, WIN_DEFAULT_GCC } = require('./resolve-gcc.js');
+const { resolveGcc, WIN_DEFAULT_GCC, isUsableGcc, envWithCompilerOnPath } = require('./resolve-gcc.js');
 
 function main() {
   if (process.platform !== 'win32') {
@@ -26,10 +26,12 @@ function main() {
   let gcc = resolveGcc();
   if (gcc) gcc = gcc.replace(/^"|"$/g, '');
   if (!gcc) gcc = WIN_DEFAULT_GCC;
-  if (!fs.existsSync(gcc) && !/^gcc|clang$/i.test(path.basename(gcc))) {
+  if (!isUsableGcc(gcc)) {
     console.log('verify:clc-win32: skip (no C compiler; set SEED_GCC or install MinGW)');
     process.exit(0);
   }
+  /** MSYS2 的 cc1 依赖编译器目录下的 DLL，该目录默认不在 PATH —— 不注入会静默失败。 */
+  const gccEnv = envWithCompilerOnPath(gcc);
 
   const seedPath = path.join(repoRoot, 'examples', 'clc', 'win32_smoke.seed');
   const rtPath = path.join(repoRoot, 'tools', 'clc', 'sl_win32_rt.c');
@@ -49,12 +51,13 @@ function main() {
   const qgcc = `"${String(gcc).replace(/"/g, '')}"`;
   execSync(`${qgcc} -O0 -I"${incPath}" -o "${exeFile}" "${cFile}" "${rtPath}" ${sfx}`, {
     stdio: 'inherit',
-    timeout: 120000
+    timeout: 120000,
+    env: gccEnv
   });
   execSync(`"${exeFile}"`, {
     stdio: 'inherit',
     timeout: 30000,
-    env: { ...process.env, SEED_WIN32_AUTOCLOSE: '1' }
+    env: { ...(gccEnv || process.env), SEED_WIN32_AUTOCLOSE: '1' }
   });
 
   try {

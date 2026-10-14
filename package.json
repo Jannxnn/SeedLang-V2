@@ -17,6 +17,8 @@
     "test": "node tests/test-suite.js",
     "verify:deliverable": "node tests/deliverables/test-stability-deliverable.js",
     "verify:clc-win32": "node tools/verify-clc-win32.js",
+    "verify:clc-ts": "node tools/clc-ts-acceptance.js",
+    "verify:clc-seed": "node tools/clc-seed-bootstrap.js",
     "verify:particle-bench-consistency": "node tools/verify-particle-bench-consistency.js",
     "compile:particle-bench-win32": "node tools/build-particle-bench-win32.js",
     "compile:game:dungeon-win32": "node dist/cli.js examples/clc/clc_reliability_dungeon_win32.seed --compile-c --subsystem windows -o dist/dungeon_win32.c",
@@ -45,7 +47,9 @@
     "bench:industry:vm": "node bench/industry/run.js vm",
     "bench:industry:multi": "node bench/industry/run.js multi",
     "bench:industry:interp": "node bench/industry/run.js interp",
-    "bench:runtime-compare": "node bench/runtime_ast_vs_vm.js"
+    "bench:runtime-compare": "node bench/runtime_ast_vs_vm.js",
+    "bench:model-paths": "node tools/bench-model-paths.js",
+    "diff:engines": "node tools/diff-engines.js"
   },
   "repository": {
     "type": "git",
@@ -57,6 +61,8 @@
   },
   "files": [
     "dist",
+    "src/runtime",
+    "tools/clc",
     "scripts/seedlang-init.js",
     "LICENSE",
     "README.md"

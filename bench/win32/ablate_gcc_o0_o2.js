@@ -9,7 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execSync } = require('child_process');
-const { resolveGcc, WIN_DEFAULT_GCC } = require('../../tools/resolve-gcc.js');
+const { resolveGcc, WIN_DEFAULT_GCC, isUsableGcc, envWithCompilerOnPath } = require('../../tools/resolve-gcc.js');
 
 const WIN32_DIR = __dirname;
 const ROOT_DIR = path.join(WIN32_DIR, '..', '..');
@@ -165,7 +165,7 @@ function getGcc() {
   let gcc = resolveGcc();
   if (gcc) gcc = gcc.replace(/^"|"$/g, '');
   if (!gcc) gcc = WIN_DEFAULT_GCC;
-  if (!fs.existsSync(gcc) && !/^(gcc|clang)$/i.test(path.basename(gcc))) return null;
+  if (!isUsableGcc(gcc)) return null;
   return gcc;
 }
 
@@ -175,9 +175,12 @@ function compileC(cPath, exePath, optLevel) {
   const qgcc = `"${String(gcc).replace(/"/g, '')}"`;
   const sfx = '-mwindows -municode -luser32 -lgdi32 -lcomdlg32 -lwinmm';
   try {
+    // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY；
+    // env：MSYS2 的 cc1 依赖编译器目录下的 DLL，该目录默认不在 PATH。
     execSync(`${qgcc} ${optLevel} -I"${INC_PATH}" -o "${exePath}" "${cPath}" "${RT_PATH}" ${sfx}`, {
-      stdio: 'pipe',
-      timeout: 120000
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120000,
+      env: envWithCompilerOnPath(gcc)
     });
     return null;
   } catch (e) {
@@ -212,10 +215,13 @@ function runOnce(seedPath, optLevel, mode) {
     return null;
   }
   try {
+    // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY；
+    // env：产物可能需要编译器目录下的运行时 DLL（libgcc 等）。
     execSync(`"${exePath}"`, {
       encoding: 'utf8',
       timeout: 60000,
-      env: { ...process.env, SEED_WIN32_AUTOCLOSE: '1' }
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...envWithCompilerOnPath(getGcc() || 'gcc'), SEED_WIN32_AUTOCLOSE: '1' }
     });
   } catch (_) {
     try {

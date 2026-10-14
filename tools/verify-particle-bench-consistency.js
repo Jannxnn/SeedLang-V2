@@ -16,7 +16,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { resolveGcc, WIN_DEFAULT_GCC } = require('./resolve-gcc.js');
+const { resolveGcc, WIN_DEFAULT_GCC, isUsableGcc, envWithCompilerOnPath } = require('./resolve-gcc.js');
 
 function quoteCmd(p) {
   const s = String(p).replace(/^"|"$/g, '');
@@ -38,13 +38,15 @@ function resolveGppDriver(gccPathUnquoted) {
 }
 
 function runCapture(exePath, env) {
+  // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
   const r = spawnSync(exePath, [], {
     encoding: 'utf8',
     env: { ...process.env, ...env },
     maxBuffer: 4 * 1024 * 1024,
     timeout: 120000,
     windowsHide: true,
-    shell: false
+    shell: false,
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   if (r.error) throw r.error;
   if (r.status !== 0) {
@@ -227,7 +229,7 @@ function main() {
   }
 
   function execSyncQuoted(cmd, cwd) {
-    require('child_process').execSync(cmd, { stdio: 'inherit', cwd, timeout: 300000, shell: true });
+    require('child_process').execSync(cmd, { stdio: 'inherit', cwd, timeout: 300000, shell: true, env: CC_ENV });
   }
 
   const repoRoot = path.join(__dirname, '..');
@@ -240,11 +242,14 @@ function main() {
   let gcc = resolveGcc();
   if (gcc) gcc = gcc.replace(/^"|"$/g, '');
   if (!gcc) gcc = WIN_DEFAULT_GCC;
-  const gccOk = fs.existsSync(gcc) || /^gcc|clang$/i.test(path.basename(gcc));
+  const gccOk = isUsableGcc(gcc);
   if (!gccOk) {
     console.error('verify:particle-bench-consistency: no gcc (set SEED_GCC / install MinGW)');
     process.exit(1);
   }
+
+  /** MSYS2 的 cc1 依赖编译器目录下的 DLL，该目录默认不在 PATH —— 不注入会静默失败。 */
+  const CC_ENV = envWithCompilerOnPath(gcc);
 
   const cc = quoteCmd(gcc);
   const cxx = resolveGppDriver(gcc);

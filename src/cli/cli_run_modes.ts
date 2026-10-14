@@ -49,8 +49,15 @@ export async function runFile(
         const vmPath = require('path').join(__dirname, '..', '..', 'src', 'runtime', 'vm.js');
         const { SeedLangVM } = require(vmPath);
         const vm = new SeedLangVM({ executionGuard: false });
-        vm.run(source);
+        result = vm.run(source);
         if (Array.isArray(vm.vm?.output)) vm.vm.output.forEach((line: string) => console.log(line));
+        // The bytecode VM reports failure as {success:false, error} rather than throwing, so a
+        // failing script must be turned into a non-zero exit here — otherwise scripts and CI
+        // cannot distinguish a clean run from a crashed one.
+        if (result && result.success === false) {
+          console.error(`\nRuntime Error: ${result.error}`);
+          process.exit(1);
+        }
         break;
       case 'web':
         console.log(`\n[Web Mode] Running: ${filePath}\n`);

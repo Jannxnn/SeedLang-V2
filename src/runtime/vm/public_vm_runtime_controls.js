@@ -1,5 +1,29 @@
 'use strict';
 
+/**
+ * Optional integration modules below live in the dev tree (src/types, src/safety, src/errors)
+ * and are NOT part of the compiled TypeScript output, so they can be absent — a published
+ * install ships only src/runtime, and a stripped checkout may drop them. Loading them is
+ * best-effort: a missing module must degrade the integration to null rather than break the VM.
+ * A null result is cached so a missing module is not re-required on every access.
+ */
+function optionalRequire(spec, load) {
+    try {
+        return load();
+    } catch (e) {
+        if (e && e.code !== 'MODULE_NOT_FOUND') {
+            console.warn(`[SeedLangVM] optional integration '${spec}' failed to load: ${e.message}`);
+        }
+        return null;
+    }
+}
+
+function optionalConstruct(owner, flag, spec, construct) {
+    if (owner[flag] !== null && owner[flag] !== undefined) return owner[flag];
+    owner[flag] = optionalRequire(spec, construct);
+    return owner[flag];
+}
+
 function setGraphicsHostOnVm(owner, host) {
     if (host !== null && host !== undefined && typeof host !== 'object') {
         throw new Error('setGraphicsHost(host) expects object or null');
@@ -9,27 +33,27 @@ function setGraphicsHostOnVm(owner, host) {
 }
 
 function getTypeCheckerForVm(owner) {
-    if (!owner._typeChecker && owner._typeCheckerEnabled) {
+    if (!owner._typeCheckerEnabled) return null;
+    return optionalConstruct(owner, '_typeChecker', 'types/type-checker', () => {
         const { TypeChecker } = require('../../types/type-checker.js');
-        owner._typeChecker = new TypeChecker();
-    }
-    return owner._typeChecker;
+        return new TypeChecker();
+    });
 }
 
 function getSafetyForVm(owner) {
-    if (!owner._safety && owner._safetyOpts) {
+    if (!owner._safetyOpts) return null;
+    return optionalConstruct(owner, '_safety', 'safety/runtime-safety', () => {
         const { RuntimeSafety } = require('../../safety/runtime-safety.js');
-        owner._safety = new RuntimeSafety(owner._safetyOpts);
-    }
-    return owner._safety;
+        return new RuntimeSafety(owner._safetyOpts);
+    });
 }
 
 function getErrorReporterForVm(owner) {
-    if (!owner._errorReporter && owner._errorReporterOpts) {
+    if (!owner._errorReporterOpts) return null;
+    return optionalConstruct(owner, '_errorReporter', 'errors/error-reporter', () => {
         const { ErrorReporter } = require('../../errors/error-reporter.js');
-        owner._errorReporter = new ErrorReporter(owner._errorReporterOpts);
-    }
-    return owner._errorReporter;
+        return new ErrorReporter(owner._errorReporterOpts);
+    });
 }
 
 function resetVmPublicState(owner, createReadOnlyGlobalsProxy) {

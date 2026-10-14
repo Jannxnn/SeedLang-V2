@@ -60,7 +60,8 @@ function main() {
             '--json-out', outPath
         ];
 
-        const proc = spawnSync('node', args, { cwd: root, encoding: 'utf8' });
+        // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
+        const proc = spawnSync('node', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
         if (proc.error) {
             console.error(`[game-ci] ${c} spawn error: ${proc.error.message}`);
             hasFailure = true;

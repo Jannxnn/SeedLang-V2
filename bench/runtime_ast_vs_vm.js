@@ -71,11 +71,13 @@ function mergeEnv(extra) {
 function runOnce(argv, envExtra, cwd) {
   const env = mergeEnv(envExtra);
   const t0 = Date.now();
+  // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
   const r = spawnSync(process.execPath, argv, {
     cwd,
     env,
     encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   const ms = Date.now() - t0;
   return { ms, status: r.status ?? 1, stderr: r.stderr || '' };

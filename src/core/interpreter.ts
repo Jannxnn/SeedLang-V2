@@ -1,5 +1,6 @@
 import { ProgramNode, StatementNode, ExpressionNode, DeclarationStatement, QuestionStatement, ActionStatement, NounReference, TextLiteral, NumberLiteral, BinaryExpression, CallExpression, GenericCallExpression, SuperCallExpression, BlockStatement, FunctionDef, ReturnStatement, IfStatement, WhileStatement, ForStatement, ForInStatement, ImportStatement, ExportStatement, ClassDef, ObjectLiteral, ArrayLiteral, MemberExpression, AssignmentExpression, LogicalExpression, ConditionalExpression, UnaryExpression, Identifier, TryStatement, ThrowStatement, AsyncFunctionDef, CoroutineDef, YieldStatement, YieldExpression, MacroCall, AwaitExpression, SwitchStatement, InterfaceDef, TypeAlias } from './ast';
 import { expandMacrosInProgram } from './macro_expand';
+import { blockingSleep } from './blocking_sleep';
 import { YieldSignal } from './coroutine';
 import {
   InterpreterJit,
@@ -773,8 +774,11 @@ export class Interpreter {
 
     this.globals.define('sleep', {
       type: 'function',
-      value: async (ms: SeedValue) => {
-        await new Promise(resolve => setTimeout(resolve, ms.value as number));
+      // 同步阻塞：AST 执行路径不会 await 内置返回的 Promise，原先的 async+setTimeout
+      // 写法会让 sleep(400) 实际只耗 ~7ms 就继续执行（静默失效）。
+      // 详见 src/core/blocking_sleep.ts 的说明。
+      value: (ms: SeedValue) => {
+        blockingSleep(ms.value as number);
         return { type: 'null', value: null };
       }
     });

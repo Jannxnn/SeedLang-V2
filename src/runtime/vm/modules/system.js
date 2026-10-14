@@ -93,7 +93,11 @@ function createSystemModules(vm, deps) {
             stringify: (args) => JSON.stringify(args[0]),
             parse: (args) => safeJsonParse(args[0])
         },
-        time: {
+        // 命名注意：不要叫 `time`。`time()` 是本语言文档化的**内置函数**（返回毫秒时间戳，
+        // 与 timestamp() 配套、与默认解释器一致）。这里若再导出一个名为 time 的模块，
+        // initGlobalsWithBuiltins 会因"模块后于内置合并"而用模块对象覆盖掉该函数，
+        // 导致 vm 下 time() 静默返回 null（曾把 11 秒的负载报成 1ms）。
+        datetime: {
             now: () => Date.now(),
             date: () => new Date().toLocaleDateString(),
             time: () => new Date().toLocaleTimeString()

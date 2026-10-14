@@ -23,7 +23,8 @@ function findGcc() {
     if (process.env.SEED_GCC) candidates.push(process.env.SEED_GCC);
     candidates.push('gcc', 'cc', 'C:\\msys64\\ucrt64\\bin\\gcc.exe', 'C:\\msys64\\mingw64\\bin\\gcc.exe');
     for (const c of candidates) {
-        try { execSync(`"${c}" --version`, { timeout: 5000, stdio: 'pipe' }); _gccPath = c; return c; } catch {}
+        // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
+        try { execSync(`"${c}" --version`, { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }); _gccPath = c; return c; } catch {}
     }
     _gccPath = '';
     return null;
@@ -34,18 +35,19 @@ function findGpp() {
     if (process.env.SEED_GPP) candidates.push(process.env.SEED_GPP);
     candidates.push('g++', 'c++', 'C:\\msys64\\ucrt64\\bin\\g++.exe', 'C:\\msys64\\mingw64\\bin\\g++.exe');
     for (const c of candidates) {
-        try { execSync(`"${c}" --version`, { timeout: 5000, stdio: 'pipe' }); return c; } catch {}
+        // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
+        try { execSync(`"${c}" --version`, { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }); return c; } catch {}
     }
     return null;
 }
 
 function findRustc() {
-    try { execSync('rustc --version', { timeout: 5000, stdio: 'pipe' }); return 'rustc'; } catch { return null; }
+    try { execSync('rustc --version', { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }); return 'rustc'; } catch { return null; }
 }
 
 function findPython() {
     for (const c of ['python3', 'python', 'py']) {
-        try { execSync(`"${c}" --version`, { timeout: 5000, stdio: 'pipe' }); return c; } catch {}
+        try { execSync(`"${c}" --version`, { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }); return c; } catch {}
     }
     return null;
 }
@@ -61,7 +63,7 @@ function getMsysEnv() {
 function run(cmd, cwd) {
     try {
         const start = process.hrtime.bigint();
-        const out = execSync(cmd, { cwd: cwd || BENCH_DIR, timeout: 120000, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], env: getMsysEnv() });
+        const out = execSync(cmd, { cwd: cwd || BENCH_DIR, timeout: 120000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: getMsysEnv() });
         const end = process.hrtime.bigint();
         const cleaned = out.replace(/^\[VM Mode\] Running:.*\n*/m, '').trim();
         return { ok: true, time: Number(end - start) / 1e9, output: cleaned };
