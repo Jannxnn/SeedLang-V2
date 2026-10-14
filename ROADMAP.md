@@ -53,6 +53,10 @@ SeedLang 是一个 **AI-first 编程语言**，目标是在保持 JavaScript 语
 - [x] 宏系统 `macro`（过程宏）
 - [x] `proc` 过程宏
 
+> 上面这份清单描述的是**语言本身**（AST 解释器 + JS 后端）的能力。
+> **C 后端（CLC）的覆盖度是另一回事**，单独见下方「CLC 待实现特性」表——
+> 例如 `class` 在解释器里完整可用，但在 CLC 里目前只有「构造 + 字段」跑得通。
+
 #### 编译后端
 - [x] JavaScript 编译器 (`compileToJS`)
   - 自动 memoization
@@ -126,9 +130,21 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 | P1 | `//` 单行注释 / `/* */` 多行注释 | ✅ 已支持（`tools/clc-bootstrap-acceptance.js` 的 `comment` 用例） |
 | P2 | `try/catch/throw` 错误处理 | 🟡 部分：**切片 1** 已可用 —— `throw expr` + `try { } catch(e) { }`（setjmp/longjmp 实现）；catch 绑定抛出值的**字符串形式**，未捕获时写 stderr + `exit(1)`（与解释器一致）；**不支持 `finally`**（解释器里 finally 块同样不执行）。验收：`npm run verify:clc-feature` |
 | P2 | `import/export` 模块系统 | ⬜ 计划中 |
-| P3 | `class` 类定义与继承 | 🟡 部分（种子里已有 `class` 关键字与 `parseClassDef`，未进验收） |
+| P3 | `class` 类定义与继承 | 🟡 部分：**只有「构造 + 字段」可用** —— `class C { init(a) { this.a = a } }` + `C(1)` + `c.a`（这正是 `examples/clc/*.seed` 的用法，已进验收）。**方法分派 / 继承 / `super` 均未实现**，且 `gCompileClass` 里那段方法机器是**从未跑通的草图**（方法闭包被生成在构造函数体内部、函数指针当 `SlValue` 传、运行时缺 `sl_v_call_method`）。验收：`npm run verify:clc-feature`（7 条探针标为已知缺口）；详见 `docs/CLC_CLASS_STATUS.md` |
 | P3 | `match` 模式匹配 | 🟡 部分：**切片 1** 已可用 —— 字面量模式（数字/字符串/布尔）+ 通配 `_`，含「无匹配项抛运行时错误」；范围 `1..10` / 守卫 `when` / 解构 / 或模式未实现。验收：`npm run verify:clc-feature` |
 | P3 | `generics` 泛型 | ⬜ 计划中 |
+
+> **已修复的 CLC 代码生成缺陷（2026-10-15）**：本轮修掉 4 条，均见 `docs/CLC_CODEGEN_FIXES.md`。
+>
+> 1. **§7 F** `m["k"] = v` 会把 map 变量误判成 int 数组（多键时静默给错值）；
+> 2. **§7 E** int 数组越界下标无边界检查（裸读堆，实测读出垃圾值）；
+> 3. **§7 G** `len(<map>)` 与解释器不一致（CLC 静默返回 0，现改为与解释器同样报错）；
+> 4. **§8 H** 编译器自身的全局量被函数局部量**遮蔽**（`gIntArrays` 推断结果被整份丢弃）；
+> 5. **§9 I** `&&` / `||` 不求值短路 —— 这是 G 变严格后**自举链 gen3 断裂**的直接原因。
+>
+> 自举三条路径现状：A `20/20`、B `12/12` + **逐字节不动点（gen4, C=210046）**、C `18/18`；冒烟 `10/10`。
+> 另修了测试框架的一个假失败：`compileToJS Output Test` 因默认 120 s 超时抖动（本身需 ~106–120 s），
+> 已显式放宽到 300 s（`tests/test-suite.js`）。
 
 > **已修复的解释器缺陷（2026-10-15）**：`return` / `break` / `continue` 写在 `try` 块内时，
 > 解释器曾把它们当成异常吞进 `catch`（例如 `fn f(x) { try { if x > 0 { throw "p" } return "ok" }

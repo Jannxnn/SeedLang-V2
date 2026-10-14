@@ -119,6 +119,26 @@ npm run build
 
 > **CLC 代码生成的已知缺陷与修复**：让 gcc 真正跑起来之后（本机曾是 `cc1.exe` 的 DLL 不在 PATH 上，表现为 gcc 静默失败），`tests/unit/test-compile-to-c.js` 暴露出一批类型推断缺陷——字符串赋值的悬垂指针/双重释放、构造器参数被推成整数、分支内首次赋值的局部变量被推成整数。均已定位并修复，实测记录（含 AST 字段名 `target`/`value` 等踩坑点）见 **[docs/CLC_CODEGEN_FIXES.md](docs/CLC_CODEGEN_FIXES.md)**；**自举链路的根因（字符串双重转义）亦已定位并修复**，三条重建路径（A/B/C）均可用且自举链收敛到逐字节不动点（见 [docs/BOOTSTRAP_STATUS.md](docs/BOOTSTRAP_STATUS.md) §0 / §1）。
 
+> **另修掉一个共享 C 运行时的静默错误**：`sl_v_set_index` 原先**只有 `SL_MAP` 分支**，
+> 于是数组的 `arr[i] = v` 被**静默丢弃**——`examples/clc/clc_reliability_dungeon.seed` 的末尾校验和
+> 因此恒为 `0`（解释器为 `969744249`）。已补上 `SL_ARR` 分支并与解释器对齐（越界写忽略）。
+> 详见 **[docs/CLC_CODEGEN_FIXES.md](docs/CLC_CODEGEN_FIXES.md) §6**；回归保护在 `npm run verify:clc-feature array`。
+
+> **`&&` / `||` 的短路求值已修复**：种子 CLC 原先把 `&&` / `||` 降成 `sl_v_and(l, r)` / `sl_v_or(l, r)`
+> —— 那是**函数调用**，C 语义下两个实参都会被求值，于是 `x != null && len(x.args) > 0` 在 `x` 为 `null`
+> 时仍会执行 `len(null)`。`len` 变严格（与解释器对齐）后，**编译器编译自己**就中断了
+> （自举链 gen3 报 `Runtime Error: len() requires array or string`）。现改用 C 自带的 `&&` / `||`
+> 承载短路语义，结果值与改动前一致。解释器与 TS CLC 本就短路，种子是唯一的例外。
+> 定位手法与残留分歧见 **[docs/CLC_CODEGEN_FIXES.md](docs/CLC_CODEGEN_FIXES.md) §9**；
+> 回归保护在 `npm run verify:clc-feature logic`。
+
+> **CLC 的 `class` 支持边界**：C 后端目前**只有「构造 + 字段」可用**
+> （`class C { init(a) { this.a = a } }` + `C(1)` + `c.a`，即 `examples/clc/*.seed` 的用法）；
+> **方法分派、继承、`super` 均未实现**。这与语言本身无关——解释器与 JS 后端里 `class` 是完整的；
+> 也与路径 C（TS CLC，`src/cli.ts` 用 struct + `_super` 模型）不同，那条路径的 `class` 是完整的。
+> 验收：`npm run verify:clc-feature`（class 组 8 条探针，其中 7 条标为**已知缺口**，
+> 缺口一旦被填上探针会打印 `FIXED?` 并让工具 FAIL）。详见 **[docs/CLC_CLASS_STATUS.md](docs/CLC_CLASS_STATUS.md)**。
+
 ### 热点优化（`src/jit`）说明
 
 该目录中的流水线在 **AST / 中间表示** 上做类型画像、常量折叠、SSA 等优化，并把热点结果缓存在 `Map` 中供解释执行路径使用；**不会**生成机器码，也**不使用** `new Function` / `eval` 执行编译产物。与常见引擎中的「CPU JIT」不是同一概念；更接近 **解释器上的分层优化**。若要和别人讨论「跑得快不快」，请明说用的是 **`--compile-c` + 本机编译器** 还是解释器，避免统称「这个语言 JIT」。

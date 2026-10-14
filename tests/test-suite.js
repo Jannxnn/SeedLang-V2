@@ -85,7 +85,7 @@ const allTestFiles = [
     { name: 'New Features Unit Test', file: 'unit/test-new-features.js', expected: 34, format: 'unit', tier: TIER_STANDARD },
     { name: 'Advanced Optimization Test', file: 'unit/test-advanced-optimizations.js', expected: 25, format: 'unit', tier: TIER_STANDARD },
     { name: 'Token Counter Test', file: 'unit/test-token-counter.js', expected: 17, format: 'unit', tier: TIER_QUICK },
-    { name: 'compileToJS Output Test', file: 'unit/test-compile-to-js.js', expected: 16, format: 'unit', tier: TIER_QUICK },
+    { name: 'compileToJS Output Test', file: 'unit/test-compile-to-js.js', expected: 16, format: 'unit', timeout: 300, tier: TIER_QUICK },
     { name: 'Stability Deliverable (Seed golden)', file: 'deliverables/test-stability-deliverable.js', expected: 2, format: 'unit', tier: TIER_QUICK },
     { name: 'CLC compileToC Test', file: 'unit/test-compile-to-c.js', expected: 113, format: 'unit', tier: TIER_FULL },
     { name: 'Document Consistency Test', file: 'integration/test-doc-consistency.js', expected: 0, isRequired: true, slow: true, tier: TIER_FULL },

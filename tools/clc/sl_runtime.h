@@ -280,6 +280,33 @@ static inline void sl_arr_set_i64(SlArray* a, int i, long long val) {
     a->i64[i] = val;
 }
 
+/* ---- i64 数组的**带边界检查**下标访问 ----
+ *
+ * int 数组快速路径原先生成裸的 `a.aval->i64[i]`（hoisted 时是 `a_d[i]`）：
+ * 下标越界时会**直接越界读写堆**，既不报错也不崩溃，只是静默给出错值。
+ * 实测（长度 3 的数组上 `a[5] = 9`）：写入越界，随后 `a[5]` 读到 `9`、
+ * `a[3]` 读到垃圾值 `24488662283321344`；而解释器对越界下标是
+ * 「**写入忽略**（不改长度）/ **读出 `null`**」。下面三个助手与解释器保持一致。
+ *
+ * 之所以越界下标值得单独处理：它不是"只有非法程序才会踩到"——
+ * `push(a, 1)` 这类写法会让 `a` 被登记为整数数组（见 clc_cli_full.seed 的
+ * `inferIntArraysFromStmts`），随后任何一次越界下标就会变成堆越界访问。
+ */
+static inline SlValue sl_arr_get_i64_checked(SlArray* a, long long i) {
+    if (a && i >= 0 && i < a->len) return sl_int(a->i64[i]);
+    return sl_null();
+}
+
+/* 整数上下文里的越界读：解释器给 `null`，`sl_to_int(null)` 是 0，这里直接给 0。 */
+static inline long long sl_arr_get_i64_raw(SlArray* a, long long i) {
+    if (a && i >= 0 && i < a->len) return a->i64[i];
+    return 0;
+}
+
+static inline void sl_arr_set_i64_checked(SlArray* a, long long i, long long v) {
+    if (a && i >= 0 && i < a->len) a->i64[i] = v;
+}
+
 static inline SlValue sl_arr_getval(SlArray* a, int i) {
     switch (a->encoding) {
         case SL_ENC_U8: return sl_int((long long)a->u8[i]);
@@ -2736,6 +2763,17 @@ static SlValue sl_v_len(SlValue a) {
     return sl_int(0);
 }
 
+/* 用户代码里的 `len(x)` —— 与解释器一致：**只接受数组或字符串**。
+   解释器对 `len(<map>)` 抛 `RuntimeError('len() requires array or string')`，
+   而 CLC 原先走 `sl_v_len` 静默返回 0（`for-in` 内部仍用 `sl_v_len`，不受影响）。 */
+static SlValue sl_rt_len(SlValue a) {
+    if (a.type == SL_ARR && a.aval) return sl_int(sl_arr_len(a.aval));
+    if (a.type == SL_STR && a.sval) return sl_int((long long)strlen(a.sval));
+    fprintf(stderr, "Runtime Error: len() requires array or string\n");
+    exit(1);
+    return sl_null();
+}
+
 static SlValue sl_v_push(SlValue arr, SlValue val) {
     if (arr.type == SL_ARR && arr.aval) sl_arr_push(arr.aval, val);
     return arr;
@@ -2756,6 +2794,16 @@ static SlValue sl_v_index(SlValue obj, SlValue key) {
 }
 
 static void sl_v_set_index(SlValue obj, SlValue key, SlValue val) {
+    /* 数组：`arr[i] = v`。
+       此前这里**只有 SL_MAP 分支**，对数组的索引赋值被**静默丢弃** ——
+       于是 `visit[i] = visit[i] + 1` 之类的写法编译后毫无效果，程序给出**静默错误结果**
+       （无报错、无警告；examples/clc/clc_reliability_dungeon.seed 的末尾校验和因此恒为 0）。
+       越界写与解释器保持一致：**忽略**（不改长度、不扩展）。 */
+    if (obj.type == SL_ARR && obj.aval) {
+        long long idx = sl_to_int(key);
+        if (idx >= 0 && idx < obj.aval->len) sl_arr_set(obj.aval, (int)idx, val);
+        return;
+    }
     if (obj.type == SL_MAP && obj.mval) {
         if (key.type == SL_STR && key.sval) { sl_map_set(obj.mval, key.sval, val); return; }
         char kbuf[32]; snprintf(kbuf, sizeof(kbuf), "%lld", sl_to_int(key));

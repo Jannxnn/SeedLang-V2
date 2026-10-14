@@ -215,3 +215,362 @@ node tests/test-suite.js --full
   当前三条重建路径（A/B/C）均可用并达到逐字节不动点，
   实测状态见 [BOOTSTRAP_STATUS.md](./BOOTSTRAP_STATUS.md) §0 / §1；
   根因细节见 [BOOTSTRAP_STRING_ESCAPE_ROOT_CAUSE.md](./BOOTSTRAP_STRING_ESCAPE_ROOT_CAUSE.md)。
+
+---
+
+## 6. 缺陷 D（共享 C 运行时）：数组的 `arr[i] = v` 被静默丢弃
+
+上面 §1–§3 都在 **代码生成**里；这一条在**共享的 C 运行时** `tools/clc/sl_runtime.h`，
+所以两条编译路径（自举链用的种子 CLC、以及 TS CLC）都会踩到。
+
+### 症状
+
+**数组的索引赋值完全没有效果，且没有任何报错或警告**：
+
+```seed
+visit = [0 0 0]
+visit[1] = visit[1] + 1
+visit[1] = visit[1] + 1
+print(visit[1])     # 解释器 2；CLC 编译后 0
+```
+
+这不是玩具场景。仓库自带的示例 `examples/clc/clc_reliability_dungeon.seed` 就用
+`visit[vi] = visit[vi] + 1` 统计访问次数，末尾把 `visit` 做哈希当校验和：
+
+```
+解释器   : 8 5 5 20 1 2 14 969744249
+CLC 编译 : 8 5 5 20 1 2 14 0          ← 前 7 行都对，校验和恒为 0
+```
+
+### 根因
+
+运行时 `sl_v_set_index` **只有 `SL_MAP` 分支，没有 `SL_ARR` 分支**，
+对数组的写入落进函数末尾直接返回：
+
+```c
+static void sl_v_set_index(SlValue obj, SlValue key, SlValue val) {
+    if (obj.type == SL_MAP && obj.mval) { ...; return; }
+    /* ← 数组没有分支：写操作被静默丢弃 */
+}
+```
+
+为什么一直没被发现：**常见的「int 数组」走的是另一条快速路径**（`gIntArrays` 推断命中时，
+代码生成直接写 `arr.aval->i64[i] = v`，不经过 `sl_v_set_index`）。只有当变量**没被推断成 int 数组**
+（例如 `visit`、以及示例里的 `grid`）时才会走到这条坏路径——而它们恰好不在自动比对语料的覆盖里。
+
+### 修复
+
+给 `sl_v_set_index` 补上 `SL_ARR` 分支，并**与解释器语义对齐**：
+越界写**忽略**（不改长度、不扩展），而不是报错。
+
+```c
+if (obj.type == SL_ARR && obj.aval) {
+    long long idx = sl_to_int(key);
+    if (idx >= 0 && idx < obj.aval->len) sl_arr_set(obj.aval, (int)idx, val);
+    return;
+}
+```
+
+（`sl_arr_set` 会按需把数组升级成 `SL_ENC_MIXED`，因此 `a[1] = "x"` 这类混合类型写入也能正确工作。）
+
+### 验证
+
+```bash
+npm run verify:clc-feature array     # 新增的 array 探针组（含本条的回归保护）
+```
+
+修复后 `examples/clc/clc_reliability_dungeon.seed` 的 8 行输出与解释器**完全一致**（含校验和 `969744249`）。
+改动在运行时头文件里，**不影响自举不动点**（不动点比对的是编译器生成的 `.c` 文本，不含被 `#include` 的头文件内容）。
+
+---
+
+## 7. 缺陷 E / F / G：int 数组快速路径的误分类与越界访问
+
+这三条同源于 **int 数组快速路径**（`gIntArrays` 推断 + 其代码生成），本轮**全部修复**。
+
+### F：`m["k"] = v` 让 map 变量被误判成 int 数组
+
+**症状**（静默错值）：
+
+```seed
+m = {}
+m["k"] = 7
+m["j"] = 3
+print(m["k"] + m["j"])     # 解释器 10；CLC 编译后 6
+```
+
+**根因**：`inferIntArraysFromStmts` 里，计算索引赋值被当成"这个变量是整数数组"的**正向证据**，
+而它只看**值**是不是整数，从不检查 `s.object` 到底是不是数组：
+
+```seed
+if s.type == "MemberAssignment" && s.computed {
+  if isIntExpr(s.value) {
+    setAdd(gIntArrays s.object.name)      // ← 只要值是整数就登记，map 也被登记了
+```
+
+于是 `m = {}` 之后 `m["k"] = 7` 把 **map 变量 `m`** 登记进 `gIntArrays`，代码生成随即写出
+
+```c
+m.aval->i64[sl_to_int(sl_str("k"))] = sl_to_int(sl_int(7));
+```
+
+—— 对 map 做**裸数组访问**（把 map 指针当数组指针用，且用 `atoll("k")` 当数组下标）。
+单键时读写恰好落在同一个错槽位（侥幸"对"），多键必然串到一起给错值。
+
+**修复**：数组身份只由**数组字面量**（`isIntArrayInit`）或 `push(x, <int>)` 确立；
+这条分支只保留**反证**（写入非整数 ⇒ 撤销整数数组身份）：
+
+```seed
+if !isIntExpr(s.value) {
+  setAdd(gNonIntArrays s.object.name)
+}
+```
+
+### E：int 数组的越界下标访问没有边界检查
+
+**症状**（静默的堆越界访问）：
+
+```seed
+a = []
+push(a 1)  push(a 2)  push(a 3)
+a[5] = 9
+print(len(a))   # 解释器 3
+print(a[5])     # 解释器 null；CLC 编译后 9
+print(a[3])     # 解释器 null；CLC 编译后 24488662283321344（垃圾值）
+```
+
+**根因**：代码生成直接写裸下标 —— `a.aval->i64[i] = v`（hoisted 时 `a_d[i] = v`）、
+`sl_int(a.aval->i64[i])`，**完全没有边界检查**。解释器对越界是
+「写入**忽略**（不改长度）/ 读出 `null`」。
+
+注意这条**不是"只有非法程序才会踩到"**：`push(a, 1)` 会把 `a` 登记进整数数组
+（`inferIntArraysFromStmts` 的 push 分支），随后任何一次越界下标就变成堆越界访问。
+
+**修复**：新增三个运行时助手（`tools/clc/sl_runtime.h`），三处下标访问全部改走它们：
+
+```c
+static inline SlValue   sl_arr_get_i64_checked(SlArray* a, long long i);  /* 越界 -> null */
+static inline long long sl_arr_get_i64_raw(SlArray* a, long long i);      /* 越界 -> 0（整数上下文） */
+static inline void      sl_arr_set_i64_checked(SlArray* a, long long i, long long v); /* 越界 -> 忽略 */
+```
+
+### G：`len(map)` 的处置与解释器不一致
+
+解释器对 `len(<map>)` 抛 `RuntimeError('len() requires array or string')`；
+CLC 走 `sl_v_len` 静默返回 `0`。
+
+**修复**：用户代码里的 `len(x)` 改走新的 `sl_rt_len`（非数组/非字符串时写 stderr
+`Runtime Error: len() requires array or string` 并 `exit(1)`）。
+`for-in` 内部仍用 `sl_v_len`，行为不变。
+
+### 验证
+
+```bash
+npm run verify:clc-feature array
+#   array 组 9/9 与解释器一致（含 array-index-oob-write / array-index-oob-after-push）
+```
+
+> 顺带记一条**不属于 CLC** 的差异：`m = map()` 之后 `m["k"] = 7` 再读 `m["k"]`，
+> 解释器返回 `null`（`map()` 返回的映射不支持这种下标写），而 `m = {}` 返回 `7`。
+> 解释器自身对这两种构造方式并不一致，排查 F 时需要注意别把它算成 CLC 的账。
+
+---
+
+## 8. 缺陷 H（自举特有）：编译器自身的全局变量被函数局部量遮蔽
+
+这一条比上面几条都更隐蔽，因为它不是"某个程序编译错了"，而是**编译器自己被编译错了**。
+
+### 症状
+
+`gIntArrays`（整数数组集合）在编译任何程序时都是**空的**，于是 i64 快速路径基本失效；
+`gTryCounter` 读到未初始化的局部值。表现是"性能不对 + 偶尔的怪异行为"，没有任何报错。
+
+### 根因
+
+`gCompileFunc` 在给函数生成局部变量声明时，要跳过**编译器自身的全局变量**，
+用的是一份**内联重复写了两遍**的名字白名单：
+
+```seed
+if k == "pTokens" || k == "pPos" || ... || k == "gIntVars" || ... { continue }
+```
+
+名单里**有** `gIntVars`，但**漏了** `gIntArrays` / `gNonIntArrays` / `gHoistedArrPtrs` /
+`gIntParamVars` / `gTryCounter`。于是编译出来的编译器源码里出现：
+
+```c
+SlValue inferIntTypes(SlValue ast) {
+  SlValue gIntArrays;        /* ← 局部量，遮蔽了文件级全局量 */
+  SlValue gNonIntArrays;
+  ...
+  gIntArrays = sl_v_set_new();   /* 写的是局部量，函数返回后丢弃 */
+```
+
+后果：`inferIntTypes` 的**全部**推断结果（数组字面量扫描、反证剔除、`gNonIntArrays` 撤销）
+被静默丢弃。i64 快速路径之所以还能"偶尔"生效，纯粹是因为
+`inferIntArraysFromStmts` 里那句 `setAdd(gIntArrays ...)` 恰好写到了**全局** ——
+那个函数没有对 `gIntArrays` 赋值，因而没有被声明局部量。
+
+> 这也是 §7 里 F/E 两条为何"看起来像边角缺陷"的原因：整个快速路径其实处在一种
+> **半死状态**，只有这一条偶然路径在给它供血。
+
+### 修复
+
+把名单抽成单个函数 `isCompilerGlobal(name)`（消除两处重复），补齐漏掉的 5 个名字，
+并给另外两个原本**完全没查白名单**的局部声明点也加上同样的检查：
+
+- `gCompileClass` 的构造函数局部量
+- `gCompileClass` 的方法局部量
+
+（`main` 的局部声明点本来就用 `!setHas(globalVars k)` 做了排除，无需改动。）
+
+### 生效时机（重要）
+
+这份修复写在 `clc_cli_full.seed` 里，但"是否声明局部量"这个判断是**编译种子的那个编译器**做的。
+因此：
+
+- 用**旧的签入编译器**（`selfhost/clc/clc_cli.exe`）编出的 stage1 **仍然带遮蔽**，修复不生效；
+- 从**下一代**开始（`npm run verify:clc-seed -- --chain 8` 的 gen3 起）遮蔽消失，
+  自举链会收敛到"无遮蔽"的那一版。
+
+### 验证
+
+```bash
+npm run verify:clc-seed -- --chain 8    # 自举链收敛 + 不动点 + 不动点编译器的行为验收
+```
+
+改动前后可用下面的方式自查（在 stage1.c 里找带缩进的同名声明）：
+
+```bash
+grep -n "^  SlValue gIntArrays;" stage1.c    # 修复生效后应为空
+```
+
+---
+
+## 9. 缺陷 I：`&&` / `||` 不求值短路（自举链断裂的直接原因）
+
+§7 的 G 把用户代码里的 `len(x)` 换成**与解释器一致的严格版** `sl_rt_len`
+（对非数组/非字符串报运行时错误）之后，路径 B 的自举链**当场断在 gen3**：
+
+```
+gen 2: C=205282  gcc=ok  fixed-point=no
+gen 3: 编译种子失败 -> ...g2.exe ...\g3.c
+Runtime Error: len() requires array or string
+```
+
+也就是说：**编译器编译自己**的时候，自己踩了一个 `len(<非数组>)`。
+
+### 定位手法（值得复用）
+
+难点在于"报错的是编译器自己"，而且生成的 C 里没有源码行号。做法是把 G 的改动临时
+换成一个**带诊断信息且不中断**的版本：
+
+```seed
+if name == "len" { return "sl_rt_len_dbg(" + cArgs[0] + ", \"" + escapeCStr(cArgs[0]) + "\")" }
+```
+
+```c
+/* sl_runtime.h：把**生成出来的实参表达式文本**一起带进去 */
+static SlValue sl_rt_len_dbg(SlValue a, const char* what) {
+    if (a.type == SL_ARR && a.aval) return sl_int(sl_arr_len(a.aval));
+    if (a.type == SL_STR && a.sval) return sl_int((long long)strlen(a.sval));
+    {   /* 记录到 dbg_len.log，并按旧语义返回 0 —— 不中断，一次运行收集全部站点 */
+        FILE* f = fopen("dbg_len.log", "a");
+        if (f) { fprintf(f, "type=%d what=%s\n", a.type, what); fclose(f); }
+    }
+    return sl_int(0);
+}
+```
+
+一次 `--chain 4 --keep` 就拿到了答案（日志去重后只有一条）：
+
+```
+type=0 what=sl_v_member(sl_v_member(stmt, "value"), "args")
+```
+
+`type=0` 是 `SL_NULL`，表达式就是 `stmt.value.args` —— 对应种子第 1744 行：
+
+```seed
+if setHas(gIntArrays stmt.name) && stmt.value.type == "Call" && stmt.value.callee.type == "Identifier" && stmt.value.callee.name == "withCapacity" && len(stmt.value.args) >= 1 {
+```
+
+### 根因
+
+`stmt.value` 不是 `Call` 节点时，`stmt.value.args` 就是 `null`。这条 `&&` 链本该由
+`stmt.value.type == "Call"` 把它挡在前面，但种子把逻辑运算符降成了**函数调用**：
+
+```seed
+/* gCExpr，BinaryExpr 分支 */
+if expr.op == "&&" || expr.op == "and" { return "sl_v_and(" + l + ", " + r + ")" }
+if expr.op == "||" || expr.op == "or"  { return "sl_v_or(" + l + ", " + r + ")" }
+```
+
+```c
+static SlValue sl_v_and(SlValue a, SlValue b) { return sl_bool(sl_to_bool(a) && sl_to_bool(b)); }
+```
+
+C 里函数实参**一定先求值**，所以 `len(stmt.value.args)` 每次都被执行。
+`sl_v_len` 时代 `len(null)` 静默返回 `0`，于是 `0 >= 1` 为假、整个条件为假 ——
+**结果碰巧正确**，所以这个缺陷长期不可见；一旦 `len` 变严格就立刻爆出来。
+
+解释器 `evaluateLogical` 是短路的，TS CLC 也是直接输出 C 的 `&&` / `||`（同样短路），
+**只有种子 CLC 是急切求值的** —— 也就是说这是种子与参考实现的一处真实分歧。
+
+### 修复
+
+改用 C 自带的 `&&` / `||` 来承载短路语义，两侧各 `sl_to_bool` 一次装箱：
+
+```seed
+if expr.op == "&&" || expr.op == "and" {
+  if lInt != null && rInt != null { return "sl_bool((" + lInt + ") && (" + rInt + "))" }
+  return "sl_bool(sl_to_bool(" + l + ") && sl_to_bool(" + r + "))"
+}
+if expr.op == "||" || expr.op == "or" {
+  if lInt != null && rInt != null { return "sl_bool((" + lInt + ") || (" + rInt + "))" }
+  return "sl_bool(sl_to_bool(" + l + ") || sl_to_bool(" + r + "))"
+}
+```
+
+三点保证：
+
+1. **右侧不再被无条件求值** —— 短路由 C 的 `&&` / `||` 提供；
+2. **结果值不变** —— 仍是 `sl_bool(...)`，与改动前的 `sl_v_and` / `sl_v_or` 完全一致；
+3. **每个操作数最多求值一次** —— 没有引入"为了取回左操作数而二次求值"的写法
+   （`(cond ? r : l)` 那类三元式会把 `l` 求值两次，副作用会翻倍，故未采用）。
+
+### 残留分歧（已登记，未修）
+
+解释器 `a && b` 返回的是**操作数本身**（JS 语义：左操作数为假时返回左操作数），
+而两套 CLC 都返回布尔：`x = 0 && 5` 解释器得 `0`，CLC 得 `false`。
+这只在逻辑表达式的**值**被直接使用时才可见（放进 `if` 条件里无差别）。
+两套 CLC 彼此一致，属独立缺口，见 `tools/clc-feature-probe.js` 的
+`logic` 组 `logic-value-is-operand`（标 `knownGap`）。
+
+### 验证
+
+```bash
+npm run verify:clc-seed -- --chain 8
+#   gen 4: C=210046  gcc=ok  fixed-point=YES
+#   [PASS] 行为一致（12/12）
+#   [PASS] 自举链不动点（含不动点编译器的行为验收）
+
+npm run verify:clc-feature logic
+#   logic 组 2/2 一致 + 1 条 knownGap
+```
+
+> 生成 C 的体积因此变大（`sl_v_and(a, b)` → `sl_bool(sl_to_bool(a) && sl_to_bool(b))`）：
+> 不动点从 `C=205282` 变为 `C=210046`。不动点本身是"自洽"的，数值变化不影响结论。
+
+## 10. 附带：测试框架超时导致的假失败
+
+`npm test` 曾稳定报 **16 tests failed**，但全部来自同一条
+`compileToJS Output Test: Timeout`：该用例要走完 `compileToJS` 的 16 项断言，
+本身耗时约 **106–120 s**，而 `tests/test-suite.js` 的**默认超时正好是 120 s**，
+机器一忙就翻车（单跑 `node tests/unit/test-compile-to-js.js` 是 16 passed）。
+
+已给该条目显式加 `timeout: 300`（与 `Published Package Usability` 同一处理方式）：
+
+```js
+{ name: 'compileToJS Output Test', file: 'unit/test-compile-to-js.js', expected: 16, format: 'unit', timeout: 300, tier: TIER_QUICK },
+```
+
+这不是"把失败藏起来"：该用例没有任何断言失败，只是默认超时对它偏紧。

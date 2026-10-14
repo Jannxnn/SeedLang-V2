@@ -1211,9 +1211,27 @@ fn inferIntArraysFromStmts(stmts: [any]) {
     }
     if s.type == "MemberAssignment" && s.computed {
       if s.object.type == "Identifier" {
-        if isIntExpr(s.value) {
-          setAdd(gIntArrays s.object.name)
-        } else {
+        /**
+         * **这里只产生"反证"，不再产生"正证"。**
+         *
+         * 原先的写法是「值是整数 ⇒ 这个变量是整数数组」：
+         *   `if isIntExpr(s.value) { setAdd(gIntArrays s.object.name) }`
+         * 它从不检查 `s.object` 到底是不是数组，于是
+         *   `m = {}`  `m["k"] = 7`
+         * 会把 **map 变量 `m` 判成整数数组**，生成
+         *   `m.aval->i64[sl_to_int(sl_str("k"))] = sl_to_int(sl_int(7));`
+         * —— 对 map 做裸数组访问（UB）。单键时读写恰好落在同一个错槽位（侥幸"对"），
+         * 多键必然串到一起给出错值（实测 `m["k"] + m["j"]` 得 6 而非 10）。
+         *
+         * 数组身份只由**数组字面量**（`isIntArrayInit`，见 `inferIntTypes` 的初始扫描）
+         * 或 `push(x, <int>)`（见下方 ExprStmt 分支）确立；本条只负责在写入非整数时**撤销**它。
+         * 撤销是必要的：`a = [1 2 3]` 之后 `a[1] = "x"`，i64 快路径存不下字符串。
+         *
+         * 代价：`a = makeArray()` + `a[0] = 1` 这类**没有数组字面量**的写法不再走 i64 快路径，
+         * 退回通用的 `sl_v_set_index`（已支持数组下标写，见 `tools/clc/sl_runtime.h`）——
+         * 牺牲一点性能换取正确性。
+         */
+        if !isIntExpr(s.value) {
           setAdd(gNonIntArrays s.object.name)
         }
       }
@@ -1271,14 +1289,17 @@ fn gCIntExpr(expr: any) {
   }
   if expr.type == "Member" && expr.computed {
     if expr.object.type == "Identifier" && setHas(gIntArrays expr.object.name) {
-      ap = arrPtr(expr.object.name)
+      /**
+       * 整数上下文里的 i64 数组读。
+       *
+       * 原先生成裸的 `ap->i64[i]`（hoisted 时 `ap[i]`）：**越界会读堆**，返回垃圾值；
+       * 解释器越界读给 `null`，在整数上下文里等价于 `0`。
+       * 统一走 `sl_arr_get_i64_raw`（见 tools/clc/sl_runtime.h）。
+       */
+      avalExpr = expr.object.name + ".aval"
       idx = gCIntExpr(expr.property)
-      if isArrHoisted(expr.object.name) {
-        if idx != null { return ap + "[" + idx + "]" }
-        return ap + "[sl_to_int(" + gCExpr(expr.property) + ")]"
-      }
-      if idx != null { return ap + "->i64[" + idx + "]" }
-      return ap + "->i64[sl_to_int(" + gCExpr(expr.property) + ")]"
+      if idx != null { return "sl_arr_get_i64_raw(" + avalExpr + ", " + idx + ")" }
+      return "sl_arr_get_i64_raw(" + avalExpr + ", sl_to_int(" + gCExpr(expr.property) + "))"
     }
   }
   return null
@@ -1341,13 +1362,28 @@ fn gCExpr(expr: any) {
       if lInt != null && rInt != null { return "sl_bool((" + lInt + ") >= (" + rInt + "))" }
       return "sl_v_ge(" + l + ", " + r + ")"
     }
+    /**
+     * **`&&` / `||` 必须短路求值。**
+     *
+     * 原先降成 `sl_v_and(l, r)` / `sl_v_or(l, r)` —— 那是**函数调用**，
+     * C 语义下两个实参都会被求值，右侧的副作用与运行时错误一概逃不掉：
+     *   `if x != null && len(x.args) > 0 { ... }`
+     * 在 `x == null` 时仍会执行 `len(null)`。`sl_v_len` 时代它静默返回 0，
+     * 换成与解释器一致的 `sl_rt_len`（对非数组/字符串报错）之后，
+     * **编译器编译自己**时就会命中 `len(null)` 而中断（自举链 gen3 失败）。
+     *
+     * 解释器（`evaluateLogical`）与 TS CLC（直接输出 C 的 `&&` / `||`）**都是短路的**，
+     * 所以这里改用 C 自带的 `&&` / `||` 承载短路语义，两侧各自 `sl_to_bool` 一次装箱：
+     * 结果值仍是 `sl_bool(...)`（与改动前的 `sl_v_and` / `sl_v_or` 完全一致），
+     * 只是右侧不再被无条件求值。
+     */
     if expr.op == "&&" || expr.op == "and" {
       if lInt != null && rInt != null { return "sl_bool((" + lInt + ") && (" + rInt + "))" }
-      return "sl_v_and(" + l + ", " + r + ")"
+      return "sl_bool(sl_to_bool(" + l + ") && sl_to_bool(" + r + "))"
     }
     if expr.op == "||" || expr.op == "or" {
       if lInt != null && rInt != null { return "sl_bool((" + lInt + ") || (" + rInt + "))" }
-      return "sl_v_or(" + l + ", " + r + ")"
+      return "sl_bool(sl_to_bool(" + l + ") || sl_to_bool(" + r + "))"
     }
     if expr.op == "<<" {
       if lInt != null && rInt != null { return "sl_int((" + lInt + ") << (" + rInt + "))" }
@@ -1415,14 +1451,11 @@ fn gCExpr(expr: any) {
     obj = gCExpr(expr.object)
     if expr.computed {
       if expr.object.type == "Identifier" && setHas(gIntArrays expr.object.name) {
-        ap = arrPtr(expr.object.name)
+        /* i64 数组读：越界返回 null（与解释器一致），不再裸读堆。 */
+        avalExpr = expr.object.name + ".aval"
         idx = gCIntExpr(expr.property)
-        if isArrHoisted(expr.object.name) {
-          if idx != null { return "sl_int(" + ap + "[" + idx + "])" }
-          return "sl_int(" + ap + "[sl_to_int(" + gCExpr(expr.property) + ")])"
-        }
-        if idx != null { return "sl_int(" + ap + "->i64[" + idx + "])" }
-        return "sl_int(" + ap + "->i64[sl_to_int(" + gCExpr(expr.property) + ")])"
+        if idx != null { return "sl_arr_get_i64_checked(" + avalExpr + ", " + idx + ")" }
+        return "sl_arr_get_i64_checked(" + avalExpr + ", sl_to_int(" + gCExpr(expr.property) + "))"
       }
       return "sl_v_index(" + obj + ", " + gCExpr(expr.property) + ")"
     }
@@ -1519,7 +1552,9 @@ fn gCCall(expr: any) {
       if len(cArgs) == 0 { return "sl_null()" }
       return "sl_v_print(" + cArgs[0] + ")"
     }
-    if name == "len" { return "sl_v_len(" + cArgs[0] + ")" }
+    /* 用户代码里的 `len(x)` 走 `sl_rt_len`：对非数组/非字符串**报运行时错误**，
+       与解释器一致。`for-in` 内部仍用 `sl_v_len`（不报错）。 */
+    if name == "len" { return "sl_rt_len(" + cArgs[0] + ")" }
     if name == "push" {
       if len(expr.args) >= 2 && expr.args[0].type == "Identifier" && setHas(gIntArrays expr.args[0].name) {
         ap = arrPtr(expr.args[0].name)
@@ -1731,25 +1766,24 @@ fn gCStmt(stmt: any indent) {
     val = gCExpr(stmt.value)
     if stmt.computed {
       if stmt.object.type == "Identifier" && setHas(gIntArrays stmt.object.name) {
-        ap = arrPtr(stmt.object.name)
+        /**
+         * i64 数组的 `a[i] = v`：统一走**带边界检查**的 `sl_arr_set_i64_checked`。
+         *
+         * 原先这里生成裸的 `a.aval->i64[i] = v`（hoisted 时 `a_d[i] = v`）——
+         * 下标越界时**直接越界写堆**，不报错、不崩溃，只静默给错值
+         * （实测长度 3 的数组上 `a[5] = 9`，随后 `a[5]` 读到 9、`a[3]` 读到垃圾值）。
+         * 解释器对越界写是**忽略**（不改长度），这里保持一致。
+         */
+        avalExpr = stmt.object.name + ".aval"
         ival = gCIntExpr(stmt.value)
         idx = gCIntExpr(stmt.property)
-        if isArrHoisted(stmt.object.name) {
-          if ival != null && idx != null {
-            return pad + ap + "[" + idx + "] = " + ival + ";\n"
-          }
-          if idx != null {
-            return pad + ap + "[" + idx + "] = sl_to_int(" + val + ");\n"
-          }
-          return pad + ap + "[sl_to_int(" + gCExpr(stmt.property) + ")] = sl_to_int(" + val + ");\n"
-        }
         if ival != null && idx != null {
-          return pad + ap + "->i64[" + idx + "] = " + ival + ";\n"
+          return pad + "sl_arr_set_i64_checked(" + avalExpr + ", " + idx + ", " + ival + ");\n"
         }
         if idx != null {
-          return pad + ap + "->i64[" + idx + "] = sl_to_int(" + val + ");\n"
+          return pad + "sl_arr_set_i64_checked(" + avalExpr + ", " + idx + ", sl_to_int(" + val + "));\n"
         }
-        return pad + ap + "->i64[sl_to_int(" + gCExpr(stmt.property) + ")] = sl_to_int(" + val + ");\n"
+        return pad + "sl_arr_set_i64_checked(" + avalExpr + ", sl_to_int(" + gCExpr(stmt.property) + "), sl_to_int(" + val + "));\n"
       }
       return pad + "sl_v_set_index(" + gCExpr(stmt.object) + ", " + gCExpr(stmt.property) + ", " + val + ");\n"
     }
@@ -2302,6 +2336,7 @@ fn gCompileClass(cNode: any) {
   }
 
   for k in setToArray(bodyVars) {
+    if isCompilerGlobal(k) { continue }
     if setHas(gIntVars k) {
       code = code + "  long long " + k + ";\n"
     } else {
@@ -2357,6 +2392,7 @@ fn gCompileClass(cNode: any) {
 
       mVarDecls = "  jmp_buf* _try_entry = sl_try_cur;\n"
       for k2 in setToArray(mLocalVars) {
+        if isCompilerGlobal(k2) { continue }
         if setHas(gIntVars k2) {
           mVarDecls = mVarDecls + "  long long " + k2 + ";\n"
         } else {
@@ -2383,6 +2419,42 @@ fn gCompileClass(cNode: any) {
   gParamVars = savedParamVars
 
   return code
+}
+
+/**
+ * **编译器自身的全局变量名单。**
+ *
+ * `gCompileFunc` 给函数生成局部变量声明时必须跳过这些名字，否则会在函数体内
+ * 重新声明一个**同名局部量**，把真正的全局量**遮蔽**掉。
+ *
+ * 这个坑此前真实存在且后果严重：`inferIntTypes` 里的 `gIntArrays = set()` /
+ * `gNonIntArrays = set()` 写到了局部量上，于是**整个「整数数组推断」的结果被静默丢弃**，
+ * 只剩 `inferIntArraysFromStmts` 里那句 `setAdd(gIntArrays ...)` 因为该函数没有局部声明
+ * 而意外写到全局 —— i64 快路径全靠这个巧合"偶尔"生效。
+ * `gTryCounter` 同理：`gCStmt` 里的自增读到的是未初始化的局部量。
+ *
+ * ⚠️ 这份名单原先**内联重复写了两遍**（漏一处就会重新引入本缺陷），且漏了
+ * `gIntArrays` / `gNonIntArrays` / `gHoistedArrPtrs` / `gIntParamVars` / `gTryCounter`。
+ * 现在统一走这个函数：新增顶层全局量，只需在这里加一行。
+ */
+fn isCompilerGlobal(name: any) {
+  if name == "pTokens" { return true }
+  if name == "pPos" { return true }
+  if name == "gKeywordsMap" { return true }
+  if name == "gFuncReturns" { return true }
+  if name == "gUserFuncs" { return true }
+  if name == "gDeclaredVars" { return true }
+  if name == "gMemoFuncs" { return true }
+  if name == "gIntVars" { return true }
+  if name == "gLetVars" { return true }
+  if name == "gParamVars" { return true }
+  if name == "gIntParamVars" { return true }
+  if name == "gHoistedArrPtrs" { return true }
+  if name == "gGlobalVars" { return true }
+  if name == "gIntArrays" { return true }
+  if name == "gNonIntArrays" { return true }
+  if name == "gTryCounter" { return true }
+  return false
 }
 
 fn gCompileFunc(funcNode: any) {
@@ -2416,7 +2488,7 @@ fn gCompileFunc(funcNode: any) {
   localVars = set()
   gCollectVars(body localVars)
   for k in setToArray(localVars) {
-    if k == "pTokens" || k == "pPos" || k == "gKeywordsMap" || k == "gFuncReturns" || k == "gUserFuncs" || k == "gDeclaredVars" || k == "gMemoFuncs" || k == "gIntVars" || k == "gLetVars" || k == "gParamVars" || k == "gGlobalVars" {
+    if isCompilerGlobal(k) {
       continue
     }
     setAdd(gDeclaredVars k)
@@ -2424,7 +2496,7 @@ fn gCompileFunc(funcNode: any) {
 
   varDecls = "  jmp_buf* _try_entry = sl_try_cur;\n"
   for k in setToArray(localVars) {
-    if k == "pTokens" || k == "pPos" || k == "gKeywordsMap" || k == "gFuncReturns" || k == "gUserFuncs" || k == "gDeclaredVars" || k == "gMemoFuncs" || k == "gIntVars" || k == "gLetVars" || k == "gParamVars" || k == "gGlobalVars" {
+    if isCompilerGlobal(k) {
       continue
     }
     if setHas(gIntVars k) {
@@ -2495,7 +2567,11 @@ fn compileToC(source subsystem) {
     if stmt.type == "ClassDef" {
       setAdd(gUserFuncs stmt.name)
       push(funcNames stmt.name)
-      mapSet(funcArities stmt.name 0)
+      ctorArity = 0
+      for m in stmt.body {
+        if m.name == "init" { ctorArity = len(m.params) }
+      }
+      mapSet(funcArities stmt.name ctorArity)
     }
   }
 

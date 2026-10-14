@@ -12,6 +12,13 @@
  *   3) 解释器（node dist/cli.js）跑同一探针，作为**语义基准**
  *   4) 两边 stdout 归一化后逐字节比对（`expectError` 的探针改为比对退出码与 stderr）
  *
+ * 探针的三种「不通过」：
+ *   - 普通失败          -> FAIL，计入退出码
+ *   - `knownDivergence` -> 已知分歧（通常是解释器自身的缺陷），只报告不计 FAIL
+ *   - `knownGap`        -> 已知缺口（编译器侧尚未实现），只报告不计 FAIL；
+ *                          一旦它开始与解释器一致，会打印 FIXED? 并让工具 FAIL，
+ *                          提醒把该标记摘掉、恢复成真正的断言
+ *
  * 用法：
  *   node tools/clc-feature-probe.js              # 全部探针
  *   node tools/clc-feature-probe.js match        # 只跑某一组
@@ -142,6 +149,133 @@ const PROBES = {
       src: 'throw "unhandled-boom"',
     },
   ],
+  // class：种子里 gCompileClass 早已存在但从未进过验收（状态未知）。
+  // 这组探针的作用就是「摸清」：把支持度切成 构造/字段/方法/继承/super 几档，
+  // 跑一遍就知道是「能用」还是「半成品」。
+  class: [
+    {
+      name: 'class-ctor-field',
+      src: 'class Box {\n  init(v) {\n    this.v = v\n  }\n}\nb = Box(7)\nprint(b.v)',
+    },
+    // ---- 以下 7 条为「已知缺口」：种子 CLC 的 gCompileClass 只有「构造 + 字段」跑得通，
+    //      方法分派与继承/super 是**从未实现的草图**（详见 docs/CLC_CLASS_STATUS.md）。
+    //      缺口一旦被填上，探针会打印 FIXED? 并让整个工具 FAIL —— 提醒移除这里的 knownGap。
+    {
+      name: 'class-method-call',
+      knownGap: '方法分派未实现：sl_v_call_method 在运行时不存在，且方法闭包被生成在构造函数体内部',
+      src: 'class Point {\n  init(x y) {\n    this.x = x\n    this.y = y\n  }\n  sumSquare() {\n    return this.x * this.x + this.y * this.y\n  }\n}\np = Point(3 4)\nprint(p.sumSquare())',
+    },
+    {
+      name: 'class-multi-instance',
+      knownGap: '同上（方法分派未实现）',
+      src: 'class Counter {\n  init(v) { this.v = v }\n  inc() { this.v = this.v + 1 return this.v }\n}\na = Counter(0)\nb = Counter(10)\na.inc()\na.inc()\nb.inc()\nprint(a.v * 100 + b.v)',
+    },
+    {
+      name: 'class-method-args',
+      knownGap: '同上（方法分派未实现）',
+      src: 'class Adder {\n  init(base) { this.base = base }\n  add(n) { return this.base + n }\n}\na = Adder(10)\nprint(a.add(5))',
+    },
+    {
+      name: 'class-method-calls-method',
+      knownGap: '同上（方法分派未实现，this.m() 亦需分派）',
+      src: 'class Acc {\n  init() { this.v = 1 }\n  one() { return this.v }\n  two() { return this.one() + this.one() }\n}\na = Acc()\nprint(a.two())',
+    },
+    {
+      name: 'class-extends-inherit',
+      knownGap: '继承未实现：构造函数只造出一个未合并的 __super 局部量，父类方法不会进入子类方法表',
+      src: 'class Animal {\n  init(n) { this.n = n }\n  speak() { return this.n + " sound" }\n}\nclass Dog extends Animal {\n  init(n) { this.n = n }\n}\nd = Dog("Rex")\nprint(d.speak())',
+    },
+    {
+      name: 'class-extends-super',
+      knownGap: 'super() 未实现：gCExpr 里没有 super 节点处理（只生成了一个从不被调用的 Name_super 函数）',
+      src: 'class Animal {\n  init(n) { this.n = n }\n  name() { return this.n }\n}\nclass Dog extends Animal {\n  init(n) { super(n) }\n}\nd = Dog("Rex")\nprint(d.name())',
+    },
+    {
+      name: 'class-super-method',
+      knownGap: 'super.method() 未实现（同上）',
+      src: 'class Animal {\n  init(n) { this.n = n }\n  speak() { return "animal " + this.n }\n}\nclass Dog extends Animal {\n  init(n) { this.n = n }\n  speak() { return super.speak() + " woof" }\n}\nd = Dog("Rex")\nprint(d.speak())',
+    },
+  ],
+  // 数组/映射的索引赋值。
+  // 背景：运行时 `sl_v_set_index` 曾**只有 SL_MAP 分支**，对数组的 `arr[i] = v` 被静默丢弃，
+  // 导致 examples/clc/clc_reliability_dungeon.seed 的末尾校验和恒为 0（现已修复）。
+  // 这组探针给该修复上回归保护，并如实记录尚未修的边界情形。
+  array: [
+    {
+      name: 'array-index-write',
+      src: 'a = [1 2 3]\na[0] = 10\na[2] = 30\nprint(a[0])\nprint(a[1])\nprint(a[2])\nprint(len(a))',
+    },
+    {
+      name: 'array-index-write-in-loop',
+      src: 'visit = [0 0 0 0]\ni = 0\nwhile i < 4 {\n  vi = i\n  visit[vi] = visit[vi] + 1\n  i = i + 1\n}\nk = 0\nj = 0\nwhile j < 4 {\n  k = k * 31 + visit[j]\n  j = j + 1\n}\nprint(k)',
+    },
+    {
+      name: 'array-index-mixed-type',
+      src: 'a = [1 2 3]\na[1] = "x"\nprint(a[1])\nprint(a[0] + a[2])',
+    },
+    {
+      name: 'map-member-write',
+      src: 'm = {}\nm.k = 7\nm.j = 3\nprint(m.k + m.j)',
+    },
+    {
+      // 曾是一个静默错值缺陷：`m["k"] = v` 这种**计算索引**赋值会让编译器把 map 变量
+      // 误判成 int 数组（旧规则只看「值是整数」，不检查 x 是不是数组），生成
+      // `m.aval->i64[sl_to_int(sl_str("k"))] = ...` —— 对 map 做裸数组访问。
+      // 单键时读写恰好落在同一个错槽位（侥幸"对"），多键必然串到一起给错值（得 6 而非 10）。
+      name: 'map-index-write-two-keys',
+      src: 'm = {}\nm["k"] = 7\nm["j"] = 3\nprint(m["k"] + m["j"])',
+    },
+    {
+      // 曾不一致：解释器对 `len(map)` 抛运行时错误，CLC 静默返回 0。现在两边都报错。
+      name: 'len-on-map-error',
+      expectError: 'len\\(\\) requires array or string',
+      src: 'm = {}\nm["k"] = 1\nprint(len(m))',
+    },
+    {
+      name: 'array-index-write-then-read-fn',
+      src: 'fn bump(arr i) {\n  arr[i] = arr[i] + 5\n  return arr[i]\n}\na = [1 2 3]\nprint(bump(a 1))\nprint(a[1])',
+    },
+    {
+      // 曾是一个静默的**堆越界访问**：int 数组快速路径生成裸的 `a.aval->i64[i] = v`。
+      // 解释器对越界是「写入忽略（长度不变）/ 读出 null」；现在 CLC 走带边界检查的
+      // `sl_arr_set_i64_checked` / `sl_arr_get_i64_checked`，与解释器一致。
+      name: 'array-index-oob-write',
+      src: 'a = [1 2 3]\na[5] = 9\nprint(len(a))\nprint(a[5])\nprint(a[3])',
+    },
+    {
+      // 同一缺陷的"活的"触发路径：`push(a, 1)` 会把 `a` 登记进整数数组，
+      // 之后任何一次越界下标都会变成堆越界访问（原先实测读到 9 与垃圾值）。
+      name: 'array-index-oob-after-push',
+      src: 'a = []\npush(a 1)\npush(a 2)\npush(a 3)\na[5] = 9\nprint(len(a))\nprint(a[5])\nprint(a[3])',
+    },
+  ],
+  // 逻辑运算符 `&&` / `||`：**短路求值**。
+  //
+  // 背景：种子 CLC 曾把 `&&` / `||` 降成 `sl_v_and(l, r)` / `sl_v_or(l, r)` —— 那是函数调用，
+  // C 语义下两个实参都会被求值，右侧的副作用和运行时错误一概逃不掉：
+  //   `if x != null && len(x.args) > 0 { ... }`
+  // 在 `x == null` 时仍会执行 `len(null)`。`sl_v_len` 时代它静默返回 0（侥幸不炸），
+  // 换成与解释器一致的严格 `sl_rt_len` 之后，**编译器编译自己**就会中断
+  // （自举链 gen3 报 `Runtime Error: len() requires array or string`）。
+  // 现已改用 C 自带的 `&&` / `||` 承载短路语义（解释器 `evaluateLogical` 与 TS CLC 本就短路）。
+  logic: [
+    {
+      name: 'logic-shortcircuit-and',
+      src: 'x = null\nok = x != null && len(x) > 0\nprint(ok)',
+    },
+    {
+      name: 'logic-shortcircuit-or',
+      src: 'fn boom() {\n  return len({})\n}\nok = true || boom()\nprint(ok)',
+    },
+    {
+      // 仍未对齐的一条：解释器 `evaluateLogical` 返回**操作数本身**（JS 语义），
+      // 而两套 CLC（种子 + TS CLC）都返回布尔。只有逻辑表达式的**值**被直接使用时才可见
+      // （放在 `if` 条件里无差别，因为两边都按真值判断）。属独立缺口，本次未动。
+      name: 'logic-value-is-operand',
+      knownGap: '解释器 `0 && 5` 返回操作数 0，CLC 返回布尔 false；两套 CLC 彼此一致，但与解释器不一致',
+      src: 'x = 0 && 5\nprint(x)',
+    },
+  ],
 };
 
 function fail(msg) { console.error(`[FATAL] ${msg}`); process.exit(2); }
@@ -181,9 +315,11 @@ function main() {
   console.log(`stage1 : 构建成功  C=${fs.statSync(stage1C).size} bytes  exe=${fs.statSync(stage1Exe).size} bytes\n`);
 
   // ---- 2) 逐组跑探针
-  let total = 0, pass = 0, diverged = 0;
+  let total = 0, pass = 0, diverged = 0, gapCount = 0;
   const failures = [];
   const divergences = [];
+  const gaps = [];
+  const staleGaps = [];
 
   for (const [group, probes] of Object.entries(PROBES)) {
     if (ONLY && ONLY !== group) continue;
@@ -232,6 +368,24 @@ function main() {
         divergences.push({ name: p.name, why: p.knownDivergence, c: cRes, i: iRes });
         continue;
       }
+      if (p.knownGap) {
+        // 已知缺口（编译器侧尚未实现）：不计 FAIL，只如实记录。
+        // 但若它**开始与解释器一致**，说明缺口已被填上 —— 打印 FIXED? 并让整个工具 FAIL，
+        // 以提醒把这条探针的 knownGap 标记摘掉，恢复成真正的断言。
+        const matched = cRes.fail === null && iRes.fail === null && cRes.out === iRes.out;
+        if (matched) {
+          staleGaps.push({ name: p.name, why: p.knownGap });
+          console.log(pad(p.name, 24) + pad('ok', 12) + pad('ok', 12) + 'FIXED?');
+        } else {
+          gapCount++;
+          gaps.push({ name: p.name, why: p.knownGap, c: cRes, i: iRes });
+          console.log(pad(p.name, 24)
+            + pad(cRes.fail ? `FAIL(${cRes.fail})` : 'ok', 12)
+            + pad(iRes.fail ? `FAIL(${iRes.fail})` : 'ok', 12)
+            + 'GAP');
+        }
+        continue;
+      }
       if (p.expectError) {
         const pat = p.expectError === true ? /No matching pattern found/ : new RegExp(p.expectError);
         const cErr = cRes.fail === null && cRes.code !== 0 && pat.test(cRes.errOut || '');
@@ -262,12 +416,26 @@ function main() {
     console.log(`      compiled : ${JSON.stringify(String(d.c.errOut || d.c.out || '').slice(0, 200))}`);
     console.log(`      interp   : ${JSON.stringify(String(d.i.errOut || d.i.out || '').slice(0, 200))}`);
   }
+  if (gaps.length > 0) {
+    console.log(`  --- 已知缺口（编译器未实现，不计 FAIL）---`);
+    for (const g of gaps) {
+      console.log(`  [GAP] ${g.name} —— ${g.why}`);
+    }
+  }
+  if (staleGaps.length > 0) {
+    console.log(`  --- 已填上的缺口（标记过时，请移除探针里的 knownGap）---`);
+    for (const s of staleGaps) {
+      console.log(`  [FIXED?] ${s.name} —— 原本标记为缺口：${s.why}`);
+    }
+  }
 
   if (!KEEP) { try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* 清理失败不影响结论 */ } }
 
-  const ok = total > 0 && pass + diverged === total;
+  const ok = total > 0 && pass + diverged + gapCount === total && staleGaps.length === 0;
   console.log(`\n[${ok ? 'PASS' : 'FAIL'}] 探针 ${pass}/${total} 与解释器语义一致`
-    + (diverged > 0 ? `（另有 ${diverged} 条已知分歧，见上）` : ''));
+    + (diverged > 0 ? `（另有 ${diverged} 条已知分歧，见上）` : '')
+    + (gapCount > 0 ? `（另有 ${gapCount} 条已知缺口，见上）` : '')
+    + (staleGaps.length > 0 ? `（有 ${staleGaps.length} 条缺口已被填上，需更新探针标记）` : ''));
   process.exit(ok ? 0 : 1);
 }
 
