@@ -670,3 +670,33 @@ SEED_CLC_BOOTSTRAP_STRICT=1 node tests/bootstrap/test-clc-bootstrap.js
 > **教训**：本项目里凡是"静默返回 / 静默跳过"的地方，都要顺手确认它**没有在掩盖问题**。
 > `sl_v_len` 静默返回 0 掩盖了 §9；定点项的 SKIP 掩盖了 stage0 漂移。
 > 判断自举是否真的健康，请用 `SEED_CLC_BOOTSTRAP_STRICT=1`。
+
+---
+
+## 12. `class` 的代码生成：从「从未跑通的草图」到完整可用
+
+严格说这一节不是"缺陷修复"而是**功能补齐**，但它改动的是同一处代码生成
+（`gCompileClass`）与同一份共享运行时（`tools/clc/sl_runtime.h`），
+所以在这里留一条索引。完整设计、逐条探针结果、与解释器的一处已知分歧
+（三层 `super` 解释器栈溢出）都在 **[docs/CLC_CLASS_STATUS.md](CLC_CLASS_STATUS.md)**。
+
+一句话概括改动：
+
+| 层 | 改动 |
+|---|---|
+| 运行时 | 新增可调用值变体 `SL_FN` + `sl_fn` / `sl_v_has_method` / `sl_v_call_method` / `sl_v_call_fn` / `sl_rt_no_super` |
+| 代码生成 | 方法（含 `init`）编成统一签名的独立函数 `sl_v_meth_<Cls>_<m>(__self, _args, _argc)`；新增方法表安装器 `sl_v_class_meth_<Cls>` 与构造期 init 运行器 `sl_v_class_init_<Cls>`；`super` 在编译期沿继承链解析到具体类 |
+| 内置名撞车 | `a.add(5)` 这类"用户方法名 = 内置方法名"降级成 `sl_v_has_method(...) ? sl_v_call_method(...) : <内置>`（类实例是 `SL_MAP`、Set 是 `SL_PTR`，运行时分得开） |
+| 前向声明 | 类没写 `init` 时，构造函数形参要**沿用父类的** —— 否则声明 `SlValue Dog(void)` 与定义 `SlValue Dog(SlValue n)` 冲突（`conflicting types for 'Dog'`） |
+
+验收（2026-10-15）：
+
+```
+npm run verify:clc-feature class    # 12 条：11 PASS + 1 已知分歧
+npm run verify:clc-feature          # 40 条：38 PASS + 1 已知分歧 + 1 已知缺口
+```
+
+> 改动 `sl_runtime.h` 不影响自举不动点（头文件不参与 `.c` 文本比对）；
+> 改动 `gCompileClass` 的代码生成也不影响 —— 编译器自身源码里**没有 class 定义**，
+> 所以它编译自己时 `gCompileClass` 根本不执行。实测重建 stage0 后
+> `boot1.c ≡ boot2.c ≡ boot3.c` 逐字节相同。

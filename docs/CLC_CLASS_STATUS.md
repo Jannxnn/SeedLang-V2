@@ -1,179 +1,230 @@
 # CLC 的 `class` 支持现状
 
-> 结论先行：**CLC 的 `class` 目前只有「构造 + 字段」跑得通；方法分派、继承、`super` 全部未实现。**
-> 种子里的那段方法机器（`gCompileClass` 的 closure 部分）是一份**从未跑通的草图**。
+> 结论先行：**CLC 的 `class` 现已完整可用** —— 构造、字段、方法分派、`extends` 继承、
+> `super(...)` 构造转发、`super.m()` 父方法调用全部实现，并与 AST 解释器语义对齐。
 >
 > 最后核实：2026-10-15（种子 `selfhost/clc/clc_cli_full.seed`）。
-> 验收入口：`npm run verify:clc-feature`（class 组 8 条探针）。
+> 验收入口：`npm run verify:clc-feature class`（class 组 12 条探针，11 PASS + 1 已知分歧）。
 
 ---
 
-## 1. 为什么写这份文档
+## 1. 设计总览（种子 CLC 的 map 动态模型）
 
-`ROADMAP.md` 里 `class` 一栏此前写的是「种子里已有 `class` 关键字与 `parseClassDef`，未进验收」——
-**未进验收**等于状态未知。本次给 `tools/clc-feature-probe.js` 补上 class 探针组后，
-实测结果是「几乎全军覆没」，而且失败原因不是边角缺陷，是**架构缺口**。
+种子 CLC 走的是**动态 map 模型**，与 TS CLC（路径 C）的 struct + `_super` 静态模型是两套设计：
 
-同时，`src/cli.ts`（TS 版 CLC，路径 C）里 `class` 是**完整可用**的。
-两条编译路径对 `class` 的实现是**两套完全不同的设计**，这一点此前没有文档记录，很容易误判。
+| | 种子 CLC（`selfhost/clc/clc_cli_full.seed`） | TS CLC（`src/cli.ts`） |
+|---|---|---|
+| 实例表示 | `SlValue`（`SL_MAP`），动态 | `typedef struct { …; Parent _super; }`，静态 |
+| 构造 | `SlValue ClassName(params)` | `void sl_ClassName_new_into(Cls* self, ...)` |
+| 方法 | 存进 map，`sl_v_call_method` 动态分派 | 直接编成 `sl_ClassName_method(self, ...)` |
+| 字段访问 | `sl_v_member(obj, "x")` 运行时查表 | `self->x` / `self->_super.x` 静态解析 |
+| 继承 / super | 方法表浅拷贝 + 编译期解析目标 | `analyzeClassDef` + `_super` + `sl_<Parent>_new_into` |
+| 状态 | **完整** | 完整 |
 
 ---
 
-## 2. 实测结果（探针逐条）
+## 2. 生成代码的形态
+
+以 `class Animal { init(n) {...} name() {...} }` / `class Dog extends Animal { init(n) { super(n) } }` 为例：
+
+```c
+/* 每个方法（含 init）都是一个统一签名的独立函数，放在构造函数之前 */
+SlValue sl_v_meth_Animal_init(SlValue __self, SlValue* _args, int _argc) { … }
+SlValue sl_v_meth_Animal_name(SlValue __self, SlValue* _args, int _argc) { … }
+
+/* 方法表安装器：先装父类的，再装自己的（同名覆盖） */
+static void sl_v_class_meth_Animal(SlValue __self) {
+  sl_v_mapSet(__self, sl_str("name"), sl_fn(sl_v_meth_Animal_name));
+}
+
+/* 构造期 init 运行器：自己有 init 只跑自己的；没有则原样转发给父类 */
+SlValue sl_v_class_init_Animal(SlValue __self, SlValue* _args, int _argc) {
+  (void)sl_v_meth_Animal_init(__self, _args, _argc);
+  return sl_null();
+}
+
+SlValue Animal(SlValue n) {
+  SlValue __self = sl_v_map_new();
+  sl_v_class_meth_Animal(__self);
+  SlValue _ctor_args[1];
+  _ctor_args[0] = n;
+  (void)sl_v_class_init_Animal(__self, _ctor_args, 1);
+  return __self;
+}
+
+/* ---- Dog ---- */
+SlValue sl_v_meth_Dog_init(SlValue __self, SlValue* _args, int _argc) {
+  SlValue n = _args[0];
+  sl_v_call_fn(sl_v_class_init_Animal, __self, 1, n);   /* ← super(n) */
+}
+
+static void sl_v_class_meth_Dog(SlValue __self) {
+  sl_v_class_meth_Animal(__self);                        /* ← 继承父类方法表 */
+}
+
+SlValue sl_v_class_init_Dog(SlValue __self, SlValue* _args, int _argc) {
+  (void)sl_v_meth_Dog_init(__self, _args, _argc);
+  return sl_null();
+}
+
+SlValue Dog(SlValue n) { … }
+```
+
+三块机器的分工：
+
+1. **`sl_v_meth_<Cls>_<m>(__self, _args, _argc)`** —— 方法体。统一签名是为了动态分派
+   （调用方只知道"名字 + 实参个数"）。`init` 也走这条线（`sl_v_meth_<Cls>_init`），
+   只是**不进方法表**，这样 `super(...)` 能像调普通方法一样直接调到父类那份 `init`。
+2. **`sl_v_class_meth_<Cls>(__self)`** —— 方法表安装器。先递归装父类的，再装自己的，
+   子类同名方法自然覆盖父类（与解释器"子类 properties 覆盖父类"一致）。
+3. **`sl_v_class_init_<Cls>(__self, _args, _argc)`** —— 构造期 init 运行器。
+   自己有 `init` 只跑自己的（父类的 `init` 只有显式 `super(...)` 才跑）；
+   自己没有则把实参**原样转发**给父类，继续向上找最近的定义者。
+
+---
+
+## 3. 运行时新增（`tools/clc/sl_runtime.h`）
+
+| 名字 | 作用 |
+|---|---|
+| `SL_FN`（`#define SL_FN 8`） | `SlValue` 的「可调用值」变体。实例是 map，"方法表"就是 map 里以 `sl_fn(...)` 存的条目 |
+| `SlMethodFn` / `sl_fn(f)` | 方法函数指针类型与装箱构造 |
+| `sl_v_has_method(obj, name)` | 接收者是不是**类实例且带同名用户方法**。用于解决"用户方法名与内置方法名撞车" |
+| `sl_v_call_method(obj, name, argc, ...)` | `obj.m(args...)` 动态分派 |
+| `sl_v_call_fn(fn, self, argc, ...)` | **按函数指针直接调用**，供 `super(...)` / `super.m(...)` 绕过实例自己的方法表 |
+| `sl_rt_no_super(what)` | 编译期没解析出 super 目标时的运行时兜底（stderr + exit） |
+
+`sl_v_has_method` 的判据：**类实例是 `SL_MAP`，Set 是 `SL_PTR`，数组是 `SL_ARR`** ——
+所以"是类实例"可以纯靠类型区分，不需要额外的标记位。
+
+---
+
+## 4. 方法名与内置方法名撞车（`methodFirst`）
+
+`a.add(5)` 里的 `add` 既可能是 Set 的 `add`，也可能是用户类 `Adder` 的 `add`。
+代码生成期不知道接收者类型，运行时分得开 —— 于是容易撞名的内置方法降级成：
+
+```c
+sl_v_has_method(a, "add") ? sl_v_call_method(a, sl_str("add"), 1, sl_int(5)) : sl_v_setAdd(a, sl_int(5))
+```
+
+覆盖名单：`add` / `toArray` / `set` / `get` / `has` / `size` / `keys` / `values` / `join` / `includes`。
+
+两点设计约束：
+
+- **只在接收者是标识符时才包这层**（`methodFirst` 里 `if node.type != "Identifier" { return builtinExpr }`）。
+  标识符求值无副作用，出现两次绝对安全；复杂接收者（`f().add(1)`）维持原行为，
+  免得引入"求值次数与解释器不一致"的新分歧。
+- 用 C 三元式而不是"先算内置再覆盖"：三元式**只求值被选中的那一支**，
+  不会白跑内置、也不会重复求值实参。
+
+副作用安全：`sl_v_has_method` 对非 `SL_MAP` 一律返回 0，对普通 map（键存的是非 `SL_FN` 值）也返回 0。
+
+---
+
+## 5. `super` 的编译期解析
+
+解释器 `evaluateSuperCall` 的口径：从**实例的 superClass** 出发沿继承链向上，
+找**第一个**定义了该方法（`init` 也算）的类，用同一个 `this` 调它。
+
+C 里没有反射，所以生成期把"哪个类的哪个方法"解析成具体函数名。
+种子里维护四张编译期表：
+
+| 表 | 内容 |
+|---|---|
+| `gClassSuper` | 类名 → 父类名 |
+| `gClassOwnMethods` | 类名 → 该类**自己声明**的方法名数组（不含继承、不含 init） |
+| `gClassOwnInit` | 类名 → 是否自己声明了 init |
+| `gClassCtorParams` | 类名 → 构造函数形参名数组（自己没 init 时沿用父类的） |
+
+`resolveMethodOwner(cls, m)` / `resolveInitOwner(cls)` 沿 `gClassSuper` 向上找拥有者。
+解析成功则生成 `sl_v_call_fn(sl_v_meth_<Owner>_<m>, __self, …)`；
+解析失败（整条链都没有）则生成 `sl_rt_no_super("m")`。
+
+**编译期还要正确处理构造函数的有效形参表**：类没写 `init` 时要沿用父类的形参 ——
+否则前向声明会按"自己的 init 有几个参数"发出 `SlValue Dog(void)`，
+而类体里因为继承了父类 init 定义成 `SlValue Dog(SlValue n)`，gcc 报
+`conflicting types for 'Dog'`。
+
+---
+
+## 6. 验收结果（class 组 12 条）
 
 `npm run verify:clc-feature class`，编译器为**由种子重建出的 stage1**，语义基准为 AST 解释器：
 
 | 探针 | 覆盖点 | 结果 |
 |------|--------|------|
 | `class-ctor-field` | `init` 构造 + 字段读写 | ✅ YES |
-| `class-method-call` | `p.m()` 方法调用 | ⬜ GAP |
-| `class-multi-instance` | 多实例 + 方法改字段 | ⬜ GAP |
-| `class-method-args` | 带参方法 | ⬜ GAP |
-| `class-method-calls-method` | `this.m()` 方法内调方法 | ⬜ GAP |
-| `class-extends-inherit` | `extends` 继承父类方法 | ⬜ GAP |
-| `class-extends-super` | `super(...)` 调父构造 | ⬜ GAP |
-| `class-super-method` | `super.m()` 调父方法 | ⬜ GAP |
+| `class-method-call` | `p.m()` 方法调用 | ✅ YES |
+| `class-multi-instance` | 多实例 + 方法改字段 | ✅ YES |
+| `class-method-args` | 带参方法（且方法名与内置 `add` 撞车） | ✅ YES |
+| `class-method-calls-method` | `this.m()` 方法内调方法 | ✅ YES |
+| `class-extends-inherit` | `extends` 继承父类方法 | ✅ YES |
+| `class-extends-super` | `super(...)` 调父构造 | ✅ YES |
+| `class-super-method` | `super.m()` 调父方法 | ✅ YES |
+| `class-inherit-init` | 子类不写 init，继承父类 init（含形参表） | ✅ YES |
+| `class-deep-inherit` | 三层继承，底层方法可达 | ✅ YES |
+| `class-deep-super` | 三层 `super` 链 | ⚠️ DIVERGE（见 §7） |
+| `class-override-super` | 同名覆盖 + `super` 取父类那一份 | ✅ YES |
 
-`GAP` = 已知缺口：不计 FAIL，但会被如实列出；**一旦某个缺口被填上，探针会打印 `FIXED?` 并让整个工具 FAIL**，
-提醒把 `knownGap` 标记摘掉、恢复成真正的断言。
-
----
-
-## 3. 已修复：构造函数 arity 与前置声明不一致
-
-**现象**：连 `class Box { init(v) { this.v = v } }` 都在 gcc 阶段就挂：
-
-```
-error: conflicting types for 'Box'; have 'SlValue(SlValue)'
-note: previous declaration of 'Box' with type 'SlValue(void)'
-```
-
-**根因**：编译主流程在给顶层名字生成**前置声明**时，把 `ClassDef` 的 arity 硬编码成 0：
-
-```seed
-if stmt.type == "ClassDef" {
-  setAdd(gUserFuncs stmt.name)
-  push(funcNames stmt.name)
-  mapSet(funcArities stmt.name 0)     // ← 不管 init 有几个参数，都当 0
-}
-```
-
-而 `gCompileClass` 是按 `init` 的形参生成定义的，于是声明 `Box(void)` 与定义 `Box(SlValue v)` 冲突。
-
-**修复**：按 `init` 的形参个数登记 arity。
-
-```seed
-if stmt.type == "ClassDef" {
-  setAdd(gUserFuncs stmt.name)
-  push(funcNames stmt.name)
-  ctorArity = 0
-  for m in stmt.body {
-    if m.name == "init" { ctorArity = len(m.params) }
-  }
-  mapSet(funcArities stmt.name ctorArity)
-}
-```
-
-修复后 `class-ctor-field` 通过，也覆盖了 `examples/clc/clc_reliability_dungeon.seed`、
-`examples/clc/raiden_win32.seed` 里 `class` 的真实用法（两者都只用了 `init` + 字段，没有方法调用）。
+全量特性探针 `npm run verify:clc-feature`（match / try / class / array / logic 五组共 40 条）：
+**38 PASS + 1 已知分歧 + 1 已知缺口**。三条自举路径同时回归：
+路径 A 20/20（生成 C 逐字节相同）、路径 B 13/13 + 不动点 gen4、路径 C 18/18；`npm test` 1392/1392。
 
 ---
 
-## 4. 未实现：方法分派 / 继承 / super（三个独立缺陷）
+## 7. 已知分歧：解释器的三层 `super` 栈溢出
 
-以 `class Point { init(x y) {...}  sumSquare() {...} }` + `p.sumSquare()` 为例，
-重建编译器生成的 C 是这样的：
+`class-deep-super` 在解释器侧**栈溢出**（`Maximum call stack size exceeded`），CLC 侧给出正确结果。
 
-```c
-SlValue Point(SlValue x, SlValue y) {
-  SlValue __self = sl_v_map_new();
-  sl_v_mapSet(__self, sl_str("sumSquare"), sl_v_closure_Point_sumSquare);  // ② ③
-  sl_v_set_member(__self, "x", x);
-  sl_v_set_member(__self, "y", y);
-SlValue sl_v_closure_Point_sumSquare(SlValue __self) {                      // ①
-  jmp_buf* _try_entry = sl_try_cur;
-  return sl_v_add(...);
-}
+**根因（解释器的缺陷）**：`evaluateSuperCall` 用 `thisValue.superClass` 决定从哪一级开始找，
+而 `thisValue` 是**实例**，它的 `superClass` 恒等于实例所属类的直接父类 —— 不随"当前正在执行哪个类的方法"变化。
 
-  return __self;
-}
+于是三层继承时：`C.init` 里的 `super()` → 找到 `B.init`；进入 `B.init` 后，实例的 `superClass` 仍是 `B`，
+`super()` 又解析回 `B.init` → 无限递归。
 
-int main(int argc, char** argv) {
-  p = Point(sl_int(3), sl_int(4));
-  sl_v_print(sl_v_call_method(p, sl_str("sumSquare")));                      // ③
-}
-```
+JS 语义（以及本 CLC 的实现）是按**方法所属的类**解析：`C.init` 的 `super()` → `B.init`，
+`B.init` 的 `super()` → `A.init`。探针里标了 `knownDivergence`，不计 PASS/FAIL，只如实报告两边输出。
+
+> 这个缺陷属于**解释器**，不影响 CLC 的正确性；是否修解释器另议（改动面在 `src/core/interpreter.ts`）。
+
+---
+
+## 8. 历史记录：修复前的三个独立缺陷
+
+修复前 class 只有「构造 + 字段」跑得通，方法分派 / 继承 / `super` 是三个独立缺口：
 
 ### ① 方法闭包被生成在构造函数体**内部**
 
-`gCompileClass` 先拼构造函数（`header + "{"` … `return __self; }`），
-方法闭包的代码被**追加在中间**，于是落进了构造函数体内。
-C 不允许嵌套函数定义；而且第 ② 行在闭包定义之前就引用了它。
+`gCompileClass` 先拼构造函数（`header + "{"` … `return __self; }`），方法闭包的代码被**追加在中间**，
+于是落进了构造函数体内。C 不允许嵌套函数定义；而且方法表登记在闭包定义之前就引用了它。
 
 ### ② 函数指针被当作 `SlValue` 传
 
-`sl_v_mapSet(__self, sl_str("name"), sl_v_closure_Point_name)` 把一个**函数指针**
-塞进只接受 `SlValue`（结构体）的位置。运行时没有「可调用值」这一变体。
+`sl_v_mapSet(__self, sl_str("name"), sl_v_closure_Point_name)` 把一个**函数指针**塞进只接受
+`SlValue`（结构体）的位置。运行时没有「可调用值」这一变体（即现在的 `SL_FN`）。
 
 ### ③ 运行时缺 `sl_v_call_method`
 
-`obj.m(args)` 被降级成 `sl_v_call_method(obj, "m", args...)`，
-但 `sl_v_call_method` 在 `tools/clc/sl_runtime.h` 里**根本不存在**
-（全仓库只有种子在引用它）。即使前两个问题修好，这里也只会得到一个链接错误。
+`obj.m(args)` 被降级成 `sl_v_call_method(obj, "m", args...)`，但它在 `sl_runtime.h` 里**根本不存在**，
+即使前两个问题修好也只会得到链接错误。
 
-### 继承 / super 另外的问题
+### 继承 / super
 
 - `extends` 只生成了一个 `SlValue Name_super(SlValue __self)`，**从不被任何地方调用**；
 - 构造函数里那句 `SlValue __super = Super();` 造出的父实例**从未合并进 `__self`**，
-  所以父类方法不会进入子类的方法表；
-- `gCExpr` 里**没有 `super` 节点处理**（全种子搜 `super` 只有上面那一处），
-  所以 `super(n)` / `super.m()` 无从降级。
+  父类方法不会进入子类的方法表；
+- `gCExpr` 里**没有 `super` 节点处理**，`super(n)` / `super.m()` 无从降级。
 
 ---
 
-## 5. 与 TS CLC（路径 C）的差异 —— 两套设计
-
-| | 种子 CLC（`selfhost/clc/clc_cli_full.seed`） | TS CLC（`src/cli.ts`） |
-|---|---|---|
-| 实例表示 | `SlValue`（map），动态 | `typedef struct { …; Parent _super; }`，静态 |
-| 构造 | `SlValue ClassName(params)` | `void sl_ClassName_new_into(Cls* self, ...)` |
-| 方法 | 存进 map，靠 `sl_v_call_method` 动态分派（**未实现**） | 直接编成 `sl_ClassName_method(self, ...)` |
-| 字段访问 | `sl_v_member(obj, "x")` 运行时查表 | `self->x` / `self->_super.x` 静态解析 |
-| 继承 / super | **未实现** | 已实现（`analyzeClassDef` + `_super` + `sl_<Parent>_new_into`） |
-| 状态 | 构造 + 字段可用 | 完整 |
-
-**含义**：`class` 的 C 后端能力，取决于你用哪条路径。路径 C（`npm run verify:clc-ts`）的 class 是完整的；
-自举链（路径 A/B，用的是种子 CLC）的 class 只有构造 + 字段。
-
----
-
-## 6. 后续如果要补方法分派
-
-种子用的是 **map 动态模型**，要补齐需要一个「可调用值」方案，大致三件事：
-
-1. **运行时**：给 `SlValue` 加一个函数指针变体（如 `SL_FN`），并实现
-   `sl_v_call_method(obj, name, n, args...)` —— 从 map 里取出该变体并调用。
-2. **代码生成**：把每个方法编成一个统一签名的包装函数
-   （如 `SlValue sl_v_meth_<Cls>_<m>(SlValue* args, int n)`），并把**实参个数**也传进
-   `sl_v_call_method`（当前代码生成没有传个数，动态分派无从知道要取几个参数）。
-3. **修正结构**：把方法闭包**移到构造函数之外**（顶层），并让方法表登记发生在定义之后。
-
-继承与 `super` 则要额外决定：是继续沿用 map 模型（把父类方法表**浅拷贝进**子类表），
-还是把 TS CLC 的 struct + `_super` 模型移植进种子（改动更大，但两路径可归一）。
-
-**注意**：改动 `sl_runtime.h` **不影响自举不动点** —— 不动点比对的是编译器生成的 `.c` 文本，
-而运行时头文件是被 `#include` 的同一份文件，不参与比对。改动 `gCompileClass` 的代码生成则会影响，
-必须重跑 `npm run verify:clc-seed -- --chain 8` 确认不动点仍然成立。
-
----
-
-## 7. 复现
+## 9. 复现
 
 ```bash
 # 只跑 class 组（会先用种子重建出 stage1，再逐条编译/运行/比对解释器）
 npm run verify:clc-feature class
 
-# 全部特性组（match / try / class）
+# 全部特性组（match / try / class / array / logic）
 npm run verify:clc-feature
 
 # 保留工作目录，便于查看生成的 C
@@ -188,3 +239,7 @@ npm run verify:clc-ts                               # 路径 C
 > Windows 上注意：`C:\msys64\ucrt64\bin` 不在系统 PATH，直接调 `gcc` 会**静默失败**。
 > 上面的 npm 脚本内部已通过 `tools/resolve-gcc.js` 处理；手工调用时需先
 > `export PATH="/c/msys64/ucrt64/bin:$PATH"`。
+
+**注意**：改动 `sl_runtime.h` **不影响自举不动点** —— 不动点比对的是编译器生成的 `.c` 文本，
+而运行时头文件是被 `#include` 的同一份文件，不参与比对。改动 `gCompileClass` 的代码生成则会影响，
+必须重跑 `npm run verify:clc-seed -- --chain 8` 确认不动点仍然成立。

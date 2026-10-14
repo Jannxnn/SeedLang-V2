@@ -132,12 +132,15 @@ npm run build
 > 定位手法与残留分歧见 **[docs/CLC_CODEGEN_FIXES.md](docs/CLC_CODEGEN_FIXES.md) §9**；
 > 回归保护在 `npm run verify:clc-feature logic`。
 
-> **CLC 的 `class` 支持边界**：C 后端目前**只有「构造 + 字段」可用**
-> （`class C { init(a) { this.a = a } }` + `C(1)` + `c.a`，即 `examples/clc/*.seed` 的用法）；
-> **方法分派、继承、`super` 均未实现**。这与语言本身无关——解释器与 JS 后端里 `class` 是完整的；
-> 也与路径 C（TS CLC，`src/cli.ts` 用 struct + `_super` 模型）不同，那条路径的 `class` 是完整的。
-> 验收：`npm run verify:clc-feature`（class 组 8 条探针，其中 7 条标为**已知缺口**，
-> 缺口一旦被填上探针会打印 `FIXED?` 并让工具 FAIL）。详见 **[docs/CLC_CLASS_STATUS.md](docs/CLC_CLASS_STATUS.md)**。
+> **CLC 的 `class` 现已完整可用**：C 后端支持构造（`init`）、字段、**方法分派**、`extends` **继承**、
+> `super(...)` 构造转发、`super.m()` 父方法调用，语义与解释器对齐。
+> 种子走的是**动态 map 模型**（实例是 map，方法表就是 map 里以 `sl_fn(...)` 存的条目，
+> `sl_v_call_method` 运行时按名分派；`super` 则在编译期沿继承链解析到具体类），
+> 与路径 C（TS CLC，`src/cli.ts` 用 struct + `_super` 静态模型）是两套设计，但都完整。
+> 方法名与内置方法名撞车（如 `a.add(5)`）由运行时 `sl_v_has_method` 区分——
+> **类实例是 `SL_MAP`，Set 是 `SL_PTR`**，不需要额外标记位。
+> 验收：`npm run verify:clc-feature class`（12 条探针，11 PASS + 1 已知分歧）。
+> 详见 **[docs/CLC_CLASS_STATUS.md](docs/CLC_CLASS_STATUS.md)**。
 
 ### 热点优化（`src/jit`）说明
 

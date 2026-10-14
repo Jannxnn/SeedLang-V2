@@ -939,6 +939,26 @@ gTryCounter = 0
  */
 gNonIntArrays = set()
 
+/**
+ * **class 元信息表**（编译期用，供继承与 `super` 解析）。
+ *
+ * - `gClassSuper`       : 类名 -> 父类名（只有 `extends` 过的类才有条目）
+ * - `gClassOwnMethods`  : 类名 -> 该类**自己声明**的方法名数组（不含继承、不含 init）
+ * - `gClassOwnInit`     : 类名 -> 是否自己声明了 init
+ * - `gClassCtorParams`  : 类名 -> 构造函数形参名数组（自己没 init 时沿用父类的）
+ *
+ * 之所以在编译期就要这些：`super.m()` 必须落到"父类那一份实现"上，而
+ * `super(...)` 要落到"继承链上最近的 init"上。解释器在运行期沿 superClass 查，
+ * C 里没有反射，只能在生成期把目标解析成具体函数名。
+ */
+gClassSuper = map()
+gClassOwnMethods = map()
+gClassOwnInit = map()
+gClassCtorParams = map()
+/* 当前正在编译的类 / 它的父类（gCCall、gCExpr 里处理 super 时读）。 */
+gCurClassName = null
+gCurSuperName = null
+
 fn arrPtr(name) {
   if setHas(gIntArrays name) {
     hoisted = mapGet(gHoistedArrPtrs name)
@@ -1319,6 +1339,8 @@ fn gCExpr(expr: any) {
   if expr.type == "NullLiteral" { return "sl_null()" }
   if expr.type == "ThisExpr" { return "__self" }
   if expr.type == "Identifier" {
+    /* `super.field` 读的是实例上的字段（父类 init 把字段写在同一个 __self 上）。 */
+    if expr.name == "super" { return "__self" }
     if setHas(gParamVars expr.name) { return expr.name }
     if setHas(gIntVars expr.name) { return "sl_int(" + expr.name + ")" }
     return expr.name
@@ -1540,9 +1562,54 @@ fn gWin32Call(prop cArgs) {
   return "sl_null()"
 }
 
+/**
+ * **同名冲突时，让"用户类方法"优先于内置方法。**
+ *
+ * `a.add(5)` 既可能是 Set 的 `add`，也可能是用户类 `Adder` 的 `add` ——
+ * 代码生成期不知道接收者类型，于是推迟到运行时判定：类实例是 `SL_MAP`、
+ * Set 是 `SL_PTR`，`sl_v_has_method` 一测便知。命中就动态分派，否则退回内置降级。
+ *
+ * ⚠️ 只在接收者是**标识符**时才包这层。这样表达式里出现两次是**绝对安全**的
+ * （标识符求值无副作用）；复杂接收者（如 `f().add(1)`）维持原行为，
+ * 免得引入"求值次数与解释器不一致"的新分歧。
+ *
+ * 用 C 的三元式而不是"先算内置再覆盖"：三元式**只求值被选中的那一支**，
+ * 不会白跑内置、也不会重复求值实参。
+ */
+fn methodFirst(node: any obj: any prop: any builtinExpr: any mArgs: any) {
+  if node.type != "Identifier" { return builtinExpr }
+  suffix = ""
+  for a in mArgs {
+    suffix = suffix + ", " + a
+  }
+  return "sl_v_has_method(" + obj + ", \"" + prop + "\") ? sl_v_call_method(" + obj + ", sl_str(\"" + prop + "\"), " + toString(len(mArgs)) + suffix + ") : " + builtinExpr
+}
+
 fn gCCall(expr: any) {
   if expr.callee.type == "Identifier" {
     name = expr.callee.name
+
+    /**
+     * `super(...)` —— 父类构造转发。
+     *
+     * 解释器口径：从实例的 superClass 起向上找最近的 `init` 并用同一个 `this` 调它。
+     * 这里在编译期解析出拥有者，直接按函数指针调用（`sl_v_call_fn`），
+     * 顺带把 `__self` 绑成当前实例 —— 父类 `init` 里写的 `this.x = …` 就落在同一张表上。
+     */
+    if name == "super" {
+      if gCurSuperName == null {
+        print("Error: super used outside of a class")
+        exit(1)
+      }
+      cArgs0 = []
+      for a in expr.args { push(cArgs0 gCExpr(a)) }
+      owner = resolveInitOwner(gCurSuperName)
+      if owner == null { return "sl_rt_no_super(\"init\")" }
+      suffix0 = ""
+      for a in cArgs0 { suffix0 = suffix0 + ", " + a }
+      return "sl_v_call_fn(sl_v_class_init_" + owner + ", __self, " + toString(len(cArgs0)) + suffix0 + ")"
+    }
+
     cArgs = []
     for a in expr.args {
       push(cArgs gCExpr(a))
@@ -1622,6 +1689,29 @@ fn gCCall(expr: any) {
       }
       return gWin32Call(expr.callee.property mArgs)
     }
+
+    /**
+     * `super.m(...)` —— 显式调用**父类那一份**方法实现。
+     *
+     * 必须绕开实例自己的方法表：子类通常把同名方法覆盖了，查表只会又查回子类。
+     * 编译期沿 `superClass` 链解析出"哪个类定义的 m"，按函数指针直接调，
+     * 并把 `__self` 绑成当前实例（解释器 `evaluateSuperCall` 的语义）。
+     */
+    if expr.callee.object.type == "Identifier" && expr.callee.object.name == "super" {
+      if gCurSuperName == null {
+        print("Error: super used outside of a class")
+        exit(1)
+      }
+      sArgs = []
+      for a in expr.args { push(sArgs gCExpr(a)) }
+      sProp = expr.callee.property
+      owner2 = resolveMethodOwner(gCurSuperName sProp)
+      if owner2 == null { return "sl_rt_no_super(\"" + sProp + "\")" }
+      suffix2 = ""
+      for a in sArgs { suffix2 = suffix2 + ", " + a }
+      return "sl_v_call_fn(sl_v_meth_" + owner2 + "_" + sProp + ", __self, " + toString(len(sArgs)) + suffix2 + ")"
+    }
+
     obj = gCExpr(expr.callee.object)
     prop = expr.callee.property
     mArgs = []
@@ -1638,17 +1728,26 @@ fn gCCall(expr: any) {
       }
       return "sl_v_push(" + obj + ", " + mArgs[0] + ")"
     }
+    /**
+     * 以下都是**内置方法名**，但它们同样可能被用户类当作方法名。
+     * `methodFirst(...)` 会在接收者是类实例且确实带同名方法时优先走
+     * `sl_v_call_method`，否则原样退回内置表达式。
+     *
+     * 只有 `add`/`toArray`/`set`/`get`/`has`/`size`/`keys`/`values`/`join`/`includes`
+     * 这些**容易被撞名**的走这层；`length` 是属性读取、`push` 有整数数组快速路径，
+     * 暂不介入，维持既有语义。
+     */
     if prop == "length" { return "sl_v_len(" + obj + ")" }
-    if prop == "set" { return "sl_v_mapSet(" + obj + ", " + mArgs[0] + ", " + mArgs[1] + ")" }
-    if prop == "get" { return "sl_v_mapGet(" + obj + ", " + mArgs[0] + ")" }
-    if prop == "has" { return "sl_v_mapHas(" + obj + ", " + mArgs[0] + ")" }
-    if prop == "keys" { return "sl_v_mapKeys(" + obj + ")" }
-    if prop == "values" { return "sl_v_mapValues(" + obj + ")" }
-    if prop == "size" { return "sl_v_mapSize(" + obj + ")" }
-    if prop == "add" { return "sl_v_setAdd(" + obj + ", " + mArgs[0] + ")" }
-    if prop == "toArray" { return "sl_v_setToArray(" + obj + ")" }
-    if prop == "join" { return "sl_v_join(" + obj + ", " + mArgs[0] + ")" }
-    if prop == "includes" { return "sl_v_includes(" + obj + ", " + mArgs[0] + ")" }
+    if prop == "set" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapSet(" + obj + ", " + mArgs[0] + ", " + mArgs[1] + ")", mArgs) }
+    if prop == "get" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapGet(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "has" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapHas(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "keys" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapKeys(" + obj + ")", mArgs) }
+    if prop == "values" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapValues(" + obj + ")", mArgs) }
+    if prop == "size" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapSize(" + obj + ")", mArgs) }
+    if prop == "add" { return methodFirst(expr.callee.object, obj, prop, "sl_v_setAdd(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "toArray" { return methodFirst(expr.callee.object, obj, prop, "sl_v_setToArray(" + obj + ")", mArgs) }
+    if prop == "join" { return methodFirst(expr.callee.object, obj, prop, "sl_v_join(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "includes" { return methodFirst(expr.callee.object, obj, prop, "sl_v_includes(" + obj + ", " + mArgs[0] + ")", mArgs) }
     if prop == "charAt" { return "sl_v_charAt(" + obj + ", " + mArgs[0] + ")" }
     if prop == "substring" { return "sl_v_substring(" + obj + ", " + mArgs[0] + ", " + mArgs[1] + ")" }
     if prop == "split" { return "sl_v_split(" + obj + ", " + mArgs[0] + ")" }
@@ -1656,15 +1755,17 @@ fn gCCall(expr: any) {
     if prop == "lower" { return "sl_v_lower(" + obj + ")" }
     if prop == "trim" { return "sl_v_trim(" + obj + ")" }
 
-    allArgsStr = obj
-    for a in mArgs {
-      allArgsStr = allArgsStr + ", " + a
-    }
+    /**
+     * 走到这里说明 `obj.prop(...)` 不是内置方法 —— 按**用户类方法**做动态分派。
+     *
+     * 必须把**实参个数**一起传下去：C 的变参函数自己数不出有几个实参，
+     * 而 `sl_v_call_method` 要按个数把它们打包成 `_args[]` 交给统一签名的方法。
+     */
     suffix = ""
-    if len(mArgs) > 0 {
-      suffix = ", " + join(mArgs ", ")
+    for a in mArgs {
+      suffix = suffix + ", " + a
     }
-    return "sl_v_call_method(" + obj + ", sl_str(\"" + prop + "\")" + suffix + ")"
+    return "sl_v_call_method(" + obj + ", sl_str(\"" + prop + "\"), " + toString(len(mArgs)) + suffix + ")"
   }
 
   return "sl_null()"
@@ -2281,8 +2382,43 @@ fn genMemoWrapper(funcNode: any) {
   return implCode + wrapperCode
 }
 
+/**
+ * `super(...)` / `super.m(...)` 的**编译期目标解析**。
+ *
+ * 解释器口径（`evaluateSuperCall`）：从**实例的 superClass** 出发沿继承链向上，
+ * 找**第一个**定义了该方法（`init` 也算）的类，用同一个 `this` 调它。
+ * 这里在编译期做同样的事，把"哪个类的哪个方法"解析成一个具体函数名，
+ * 生成期直接 `sl_v_call_fn(sl_v_meth_<Owner>_<m>, __self, ...)` —— 绕开实例自己的
+ * 方法表，否则子类覆盖了同名方法时 `super.m()` 会又查回子类自己。
+ *
+ * 返回 `null` 表示整条链上都没有。
+ */
+fn resolveMethodOwner(cls: any meth: any) {
+  cur = cls
+  while cur != null {
+    ms = mapGet(gClassOwnMethods cur)
+    if ms != null {
+      for m in ms {
+        if m == meth { return cur }
+      }
+    }
+    cur = mapGet(gClassSuper cur)
+  }
+  return null
+}
+
+fn resolveInitOwner(cls: any) {
+  cur = cls
+  while cur != null {
+    if mapGet(gClassOwnInit cur) { return cur }
+    cur = mapGet(gClassSuper cur)
+  }
+  return null
+}
+
 fn gCompileClass(cNode: any) {
   name = cNode.name
+  superName = cNode.superClass
   code = ""
   savedDeclared = set()
   for k in setToArray(gDeclaredVars) { setAdd(savedDeclared k) }
@@ -2291,33 +2427,33 @@ fn gCompileClass(cNode: any) {
   gParamVars = set()
   setAdd(gParamVars "__self")
 
-  if cNode.superClass != null {
-    code = code + "SlValue " + name + "_super(SlValue __self) {\n"
-    code = code + "  return " + cNode.superClass + "();\n"
-    code = code + "}\n\n"
-  }
-
-  bodyVars = set()
+  /* ---- 登记类元信息：继承/super 的解析全靠这几张表 ---- */
+  if superName != null { mapSet(gClassSuper name superName) }
+  ownMethods = []
+  hasInit = false
   for m in cNode.body {
-    savedP = gParamVars
-    gParamVars = set()
-    setAdd(gParamVars "__self")
-    for p in m.params {
-      setAdd(gParamVars p)
-    }
-    gCollectVars(m.body bodyVars)
-    gParamVars = savedP
+    if m.name == "init" { hasInit = true } else { push(ownMethods m.name) }
   }
-  for k in setToArray(bodyVars) {
-    setAdd(gDeclaredVars k)
-  }
+  mapSet(gClassOwnMethods name ownMethods)
+  mapSet(gClassOwnInit name hasInit)
 
+  /**
+   * 构造函数形参：自己有 `init` 就用它自己的；否则**沿用父类的**。
+   *
+   * 这是对齐解释器：`evaluateCall` 在类实例化时从 `callee.properties` 里取 `init`，
+   * 而子类的 properties 已经拷进了父类的 `init`，所以 `class Dog extends Animal {}`
+   * 配 `Dog("Rex")` 会跑 `Animal` 的 `init`。C 侧要能编过 `Dog("Rex")`，
+   * 形参表就必须和父类一致。
+   */
   constructorParams = []
   for m in cNode.body {
-    if m.name == "init" {
-      constructorParams = m.params
-    }
+    if m.name == "init" { constructorParams = m.params }
   }
+  if len(constructorParams) == 0 && superName != null {
+    parentParams = mapGet(gClassCtorParams superName)
+    if parentParams != null { constructorParams = parentParams }
+  }
+  mapSet(gClassCtorParams name constructorParams)
 
   paramDecls = []
   for p in constructorParams {
@@ -2328,93 +2464,133 @@ fn gCompileClass(cNode: any) {
     header = "SlValue " + name + "(void)"
   }
 
+  /**
+   * **方法（含 `init`）统一编译成独立函数，放在构造函数之前。**
+   *
+   * 统一签名 `(SlValue __self, SlValue* _args, int _argc)`：动态分派时调用方
+   * 只知道"名字 + 实参个数"，所以形参在函数体开头从 `_args` 绑回原名。
+   *
+   * `init` 也走这条线（函数名 `sl_v_meth_<Cls>_init`），只是**不进方法表** ——
+   * 这样 `super(...)` 能像调普通方法一样直接调到父类那份 `init`。
+   */
+  savedCurName = gCurClassName
+  savedCurSuper = gCurSuperName
+  gCurClassName = name
+  gCurSuperName = superName
+
+  methodsCode = ""
+  for m in cNode.body {
+    mHeader = "SlValue sl_v_meth_" + name + "_" + m.name + "(SlValue __self, SlValue* _args, int _argc)"
+
+    savedP3 = gParamVars
+    savedD3 = gDeclaredVars
+    gParamVars = set()
+    gDeclaredVars = set()
+    setAdd(gParamVars "__self")
+    for p in m.params {
+      setAdd(gParamVars p)
+      setAdd(gDeclaredVars p)
+    }
+
+    mLocalVars = set()
+    gCollectVars(m.body mLocalVars)
+    for k2 in setToArray(mLocalVars) {
+      setAdd(gDeclaredVars k2)
+    }
+
+    mVarDecls = "  (void)_argc;\n"
+    if len(m.params) == 0 { mVarDecls = mVarDecls + "  (void)_args;\n" }
+    mVarDecls = mVarDecls + "  jmp_buf* _try_entry = sl_try_cur;\n"
+    pi = 0
+    for p in m.params {
+      mVarDecls = mVarDecls + "  SlValue " + p + " = _args[" + toString(pi) + "];\n"
+      pi = pi + 1
+    }
+    for k2 in setToArray(mLocalVars) {
+      if isCompilerGlobal(k2) { continue }
+      if setHas(gIntVars k2) {
+        mVarDecls = mVarDecls + "  long long " + k2 + ";\n"
+      } else {
+        mVarDecls = mVarDecls + "  SlValue " + k2 + ";\n"
+      }
+    }
+
+    mBodyCode = ""
+    for s in m.body {
+      mBodyCode = mBodyCode + gCStmt(s 1)
+    }
+
+    methodsCode = methodsCode + mHeader + " {\n" + mVarDecls + mBodyCode + "}\n\n"
+
+    gParamVars = savedP3
+    gDeclaredVars = savedD3
+  }
+  code = code + methodsCode
+
+  /**
+   * **方法表安装器** `sl_v_class_meth_<Cls>(__self)`。
+   *
+   * 先递归安装父类的（父类安装器内部又会往上递归），再装自己的 ——
+   * 子类同名方法自然**覆盖**父类，与解释器"子类 properties 覆盖父类"一致。
+   *
+   * 之所以要单独的安装器、而不是在构造函数里直接写 mapSet：`super.m()` 需要
+   * 区分"这个方法是哪个类定义的"，安装器把"每个类自己声明了哪些方法"固化下来。
+   */
+  methBody = ""
+  if superName != null {
+    methBody = methBody + "  sl_v_class_meth_" + superName + "(__self);\n"
+  }
+  for m in cNode.body {
+    if m.name != "init" {
+      methBody = methBody + "  sl_v_mapSet(__self, sl_str(\"" + m.name + "\"), sl_fn(sl_v_meth_" + name + "_" + m.name + "));\n"
+    }
+  }
+  if methBody == "" { methBody = "  (void)__self;\n" }
+  code = code + "static void sl_v_class_meth_" + name + "(SlValue __self) {\n" + methBody + "}\n\n"
+
+  /**
+   * **构造期 init 运行器** `sl_v_class_init_<Cls>(__self, _args, _argc)`。
+   *
+   * - 自己声明了 `init` → 只跑自己的（父类的 `init` 只有显式 `super(...)` 才会跑）。
+   * - 自己没声明 → 把实参**原样转发**给父类，继续向上找最近的定义者。
+   *
+   * 这两条与解释器 `evaluateCall`（取 properties 里的 `init`，继承来的也算）
+   * 以及"子类有 init 就不自动跑父类 init"完全一致。
+   */
+  initBody = ""
+  if hasInit {
+    initBody = "  (void)sl_v_meth_" + name + "_init(__self, _args, _argc);\n"
+  } else if superName != null {
+    initBody = "  (void)sl_v_class_init_" + superName + "(__self, _args, _argc);\n"
+  } else {
+    initBody = "  (void)__self; (void)_args; (void)_argc;\n"
+  }
+  /* 返回 SlValue（而不是 void）是为了能被 `sl_v_call_fn` 当 `SlMethodFn` 调 ——
+     `super(...)` 走的就是这条路径。返回值本身没有意义（解释器同样忽略 init 的返回值）。 */
+  code = code + "SlValue sl_v_class_init_" + name + "(SlValue __self, SlValue* _args, int _argc) {\n" + initBody + "  return sl_null();\n}\n\n"
+
   code = code + header + " {\n"
   code = code + "  SlValue __self = sl_v_map_new();\n"
+  code = code + "  sl_v_class_meth_" + name + "(__self);\n"
 
-  if cNode.superClass != null {
-    code = code + "  SlValue __super = " + cNode.superClass + "();\n"
-  }
-
-  for k in setToArray(bodyVars) {
-    if isCompilerGlobal(k) { continue }
-    if setHas(gIntVars k) {
-      code = code + "  long long " + k + ";\n"
-    } else {
-      code = code + "  SlValue " + k + ";\n"
+  ctorN = len(constructorParams)
+  if ctorN == 0 {
+    code = code + "  (void)sl_v_class_init_" + name + "(__self, NULL, 0);\n"
+  } else {
+    code = code + "  SlValue _ctor_args[" + toString(ctorN) + "];\n"
+    pi = 0
+    for p in constructorParams {
+      code = code + "  _ctor_args[" + toString(pi) + "] = " + p + ";\n"
+      pi = pi + 1
     }
-  }
-
-  for m in cNode.body {
-    if m.name != "init" {
-      code = code + "  sl_v_mapSet(__self, sl_str(\"" + m.name + "\"), sl_v_closure_" + name + "_" + m.name + ");\n"
-    }
-  }
-
-  for m in cNode.body {
-    if m.name == "init" {
-      savedP2 = gParamVars
-      gParamVars = set()
-      setAdd(gParamVars "__self")
-      for p in m.params {
-        setAdd(gParamVars p)
-      }
-      for s in m.body {
-        code = code + gCStmt(s 1)
-      }
-      gParamVars = savedP2
-    }
-  }
-
-  for m in cNode.body {
-    if m.name != "init" {
-      mParamDecls = []
-      push(mParamDecls "SlValue __self")
-      for p in m.params {
-        push(mParamDecls "SlValue " + p)
-      }
-      mHeader = "SlValue sl_v_closure_" + name + "_" + m.name + "(" + join(mParamDecls ", ") + ")"
-
-      savedP3 = gParamVars
-      savedD3 = gDeclaredVars
-      gParamVars = set()
-      gDeclaredVars = set()
-      setAdd(gParamVars "__self")
-      for p in m.params {
-        setAdd(gParamVars p)
-        setAdd(gDeclaredVars p)
-      }
-
-      mLocalVars = set()
-      gCollectVars(m.body mLocalVars)
-      for k2 in setToArray(mLocalVars) {
-        setAdd(gDeclaredVars k2)
-      }
-
-      mVarDecls = "  jmp_buf* _try_entry = sl_try_cur;\n"
-      for k2 in setToArray(mLocalVars) {
-        if isCompilerGlobal(k2) { continue }
-        if setHas(gIntVars k2) {
-          mVarDecls = mVarDecls + "  long long " + k2 + ";\n"
-        } else {
-          mVarDecls = mVarDecls + "  SlValue " + k2 + ";\n"
-        }
-      }
-
-      mBodyCode = ""
-      for s in m.body {
-        mBodyCode = mBodyCode + gCStmt(s 1)
-      }
-
-      code = code + mHeader + " {\n" + mVarDecls + mBodyCode + "}\n\n"
-
-      gParamVars = savedP3
-      gDeclaredVars = savedD3
-    }
+    code = code + "  (void)sl_v_class_init_" + name + "(__self, _ctor_args, " + toString(ctorN) + ");\n"
   }
 
   code = code + "  return __self;\n"
   code = code + "}\n\n"
 
+  gCurClassName = savedCurName
+  gCurSuperName = savedCurSuper
   gDeclaredVars = savedDeclared
   gParamVars = savedParamVars
 
@@ -2454,6 +2630,12 @@ fn isCompilerGlobal(name: any) {
   if name == "gIntArrays" { return true }
   if name == "gNonIntArrays" { return true }
   if name == "gTryCounter" { return true }
+  if name == "gClassSuper" { return true }
+  if name == "gClassOwnMethods" { return true }
+  if name == "gClassOwnInit" { return true }
+  if name == "gClassCtorParams" { return true }
+  if name == "gCurClassName" { return true }
+  if name == "gCurSuperName" { return true }
   return false
 }
 
@@ -2567,11 +2749,25 @@ fn compileToC(source subsystem) {
     if stmt.type == "ClassDef" {
       setAdd(gUserFuncs stmt.name)
       push(funcNames stmt.name)
-      ctorArity = 0
+      /**
+       * 构造函数的**有效**形参表：自己有 init 用自己的；否则沿用父类的。
+       *
+       * 这里必须和 `gCompileClass` 用同一套规则 —— 前向声明先于类体生成，
+       * 若此处按"自己的 init 有几个参数"声明成 `SlValue Dog(void)`，
+       * 而类体里因为继承了父类 init 定义成 `SlValue Dog(SlValue n)`，
+       * gcc 就会报 `conflicting types for 'Dog'`。
+       */
+      ownParams = []
+      hasOwnInit = false
       for m in stmt.body {
-        if m.name == "init" { ctorArity = len(m.params) }
+        if m.name == "init" { ownParams = m.params  hasOwnInit = true }
       }
-      mapSet(funcArities stmt.name ctorArity)
+      if !hasOwnInit && stmt.superClass != null {
+        parentParams0 = mapGet(gClassCtorParams stmt.superClass)
+        if parentParams0 != null { ownParams = parentParams0 }
+      }
+      mapSet(gClassCtorParams stmt.name ownParams)
+      mapSet(funcArities stmt.name len(ownParams))
     }
   }
 

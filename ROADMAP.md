@@ -55,7 +55,7 @@ SeedLang 是一个 **AI-first 编程语言**，目标是在保持 JavaScript 语
 
 > 上面这份清单描述的是**语言本身**（AST 解释器 + JS 后端）的能力。
 > **C 后端（CLC）的覆盖度是另一回事**，单独见下方「CLC 待实现特性」表——
-> 例如 `class` 在解释器里完整可用，但在 CLC 里目前只有「构造 + 字段」跑得通。
+> `class` 已补齐（含继承与 `super`），但 `generics` / `import` 等在 CLC 里仍未实现。
 
 #### 编译后端
 - [x] JavaScript 编译器 (`compileToJS`)
@@ -130,7 +130,7 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 | P1 | `//` 单行注释 / `/* */` 多行注释 | ✅ 已支持（`tools/clc-bootstrap-acceptance.js` 的 `comment` 用例） |
 | P2 | `try/catch/throw` 错误处理 | 🟡 部分：**切片 1** 已可用 —— `throw expr` + `try { } catch(e) { }`（setjmp/longjmp 实现）；catch 绑定抛出值的**字符串形式**，未捕获时写 stderr + `exit(1)`（与解释器一致）；**不支持 `finally`**（解释器里 finally 块同样不执行）。验收：`npm run verify:clc-feature` |
 | P2 | `import/export` 模块系统 | ⬜ 计划中 |
-| P3 | `class` 类定义与继承 | 🟡 部分：**只有「构造 + 字段」可用** —— `class C { init(a) { this.a = a } }` + `C(1)` + `c.a`（这正是 `examples/clc/*.seed` 的用法，已进验收）。**方法分派 / 继承 / `super` 均未实现**，且 `gCompileClass` 里那段方法机器是**从未跑通的草图**（方法闭包被生成在构造函数体内部、函数指针当 `SlValue` 传、运行时缺 `sl_v_call_method`）。验收：`npm run verify:clc-feature`（7 条探针标为已知缺口）；详见 `docs/CLC_CLASS_STATUS.md` |
+| P3 | `class` 类定义与继承 | ✅ **已支持** —— 构造（`init`）、字段、**方法分派**、`extends` **继承**、`super(...)` 构造转发、`super.m()` 父方法调用全部可用，并与解释器语义对齐。种子走动态 map 模型（方法表存进实例 map，`sl_v_call_method` 分派；`super` 在编译期解析到具体类）。验收：`npm run verify:clc-feature class`（12 条探针，11 PASS + 1 已知分歧）；详见 `docs/CLC_CLASS_STATUS.md` |
 | P3 | `match` 模式匹配 | 🟡 部分：**切片 1** 已可用 —— 字面量模式（数字/字符串/布尔）+ 通配 `_`，含「无匹配项抛运行时错误」；范围 `1..10` / 守卫 `when` / 解构 / 或模式未实现。验收：`npm run verify:clc-feature` |
 | P3 | `generics` 泛型 | ⬜ 计划中 |
 

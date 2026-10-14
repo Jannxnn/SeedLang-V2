@@ -157,43 +157,58 @@ const PROBES = {
       name: 'class-ctor-field',
       src: 'class Box {\n  init(v) {\n    this.v = v\n  }\n}\nb = Box(7)\nprint(b.v)',
     },
-    // ---- 以下 7 条为「已知缺口」：种子 CLC 的 gCompileClass 只有「构造 + 字段」跑得通，
-    //      方法分派与继承/super 是**从未实现的草图**（详见 docs/CLC_CLASS_STATUS.md）。
+    // ---- 构造/字段/方法分派已实现；继承与 super 仍是「已知缺口」
+    //      （详见 docs/CLC_CLASS_STATUS.md）。
     //      缺口一旦被填上，探针会打印 FIXED? 并让整个工具 FAIL —— 提醒移除这里的 knownGap。
     {
       name: 'class-method-call',
-      knownGap: '方法分派未实现：sl_v_call_method 在运行时不存在，且方法闭包被生成在构造函数体内部',
       src: 'class Point {\n  init(x y) {\n    this.x = x\n    this.y = y\n  }\n  sumSquare() {\n    return this.x * this.x + this.y * this.y\n  }\n}\np = Point(3 4)\nprint(p.sumSquare())',
     },
     {
       name: 'class-multi-instance',
-      knownGap: '同上（方法分派未实现）',
       src: 'class Counter {\n  init(v) { this.v = v }\n  inc() { this.v = this.v + 1 return this.v }\n}\na = Counter(0)\nb = Counter(10)\na.inc()\na.inc()\nb.inc()\nprint(a.v * 100 + b.v)',
     },
     {
       name: 'class-method-args',
-      knownGap: '同上（方法分派未实现）',
       src: 'class Adder {\n  init(base) { this.base = base }\n  add(n) { return this.base + n }\n}\na = Adder(10)\nprint(a.add(5))',
     },
     {
       name: 'class-method-calls-method',
-      knownGap: '同上（方法分派未实现，this.m() 亦需分派）',
       src: 'class Acc {\n  init() { this.v = 1 }\n  one() { return this.v }\n  two() { return this.one() + this.one() }\n}\na = Acc()\nprint(a.two())',
     },
     {
       name: 'class-extends-inherit',
-      knownGap: '继承未实现：构造函数只造出一个未合并的 __super 局部量，父类方法不会进入子类方法表',
       src: 'class Animal {\n  init(n) { this.n = n }\n  speak() { return this.n + " sound" }\n}\nclass Dog extends Animal {\n  init(n) { this.n = n }\n}\nd = Dog("Rex")\nprint(d.speak())',
     },
     {
       name: 'class-extends-super',
-      knownGap: 'super() 未实现：gCExpr 里没有 super 节点处理（只生成了一个从不被调用的 Name_super 函数）',
       src: 'class Animal {\n  init(n) { this.n = n }\n  name() { return this.n }\n}\nclass Dog extends Animal {\n  init(n) { super(n) }\n}\nd = Dog("Rex")\nprint(d.name())',
     },
     {
       name: 'class-super-method',
-      knownGap: 'super.method() 未实现（同上）',
       src: 'class Animal {\n  init(n) { this.n = n }\n  speak() { return "animal " + this.n }\n}\nclass Dog extends Animal {\n  init(n) { this.n = n }\n  speak() { return super.speak() + " woof" }\n}\nd = Dog("Rex")\nprint(d.speak())',
+    },
+    // 子类不写 init：应继承父类 init（形参表也一并沿用）。
+    {
+      name: 'class-inherit-init',
+      src: 'class Animal {\n  init(n) { this.n = n }\n  name() { return this.n }\n}\nclass Dog extends Animal {\n  bark() { return "woof " + this.n }\n}\nd = Dog("Rex")\nprint(d.name())\nprint(d.bark())',
+    },
+    // 三层继承：C 直接拿到 A 的方法，中间层 B 只加自己的方法。
+    {
+      name: 'class-deep-inherit',
+      src: 'class A {\n  init(v) { this.v = v }\n  base() { return this.v }\n}\nclass B extends A {\n  mid() { return this.base() * 2 }\n}\nclass C extends B {\n  top() { return this.mid() + 1 }\n}\nc = C(5)\nprint(c.base())\nprint(c.mid())\nprint(c.top())',
+    },
+    // 三层 super：C.speak 调 B.speak，B.speak 调 A.speak。
+    // ⚠️ 解释器在此**栈溢出**（见 knownDivergence），CLC 给出的是 JS 语义下的正确结果。
+    {
+      name: 'class-deep-super',
+      knownDivergence: '解释器的 super 解析按「实例的 superClass」而不是「方法所属的类」：三层 super() 时 B.init 里的 super() 又解析回 B.init，无限递归栈溢出。CLC 按方法所属类解析（C→B→A），结果正确。',
+      src: 'class A {\n  init() { this.s = "A" }\n  speak() { return this.s }\n}\nclass B extends A {\n  init() { super() this.s = this.s + "B" }\n  speak() { return super.speak() + "B" }\n}\nclass C extends B {\n  init() { super() this.s = this.s + "C" }\n  speak() { return super.speak() + "C" }\n}\nc = C()\nprint(c.s)\nprint(c.speak())',
+    },
+    // 覆盖 + 父类字段：子类同名方法覆盖父类，super 仍能取到父类那一份。
+    {
+      name: 'class-override-super',
+      src: 'class Base {\n  init() { this.n = 1 }\n  val() { return this.n }\n}\nclass Derived extends Base {\n  init() { super() this.n = 10 }\n  val() { return super.val() + 100 }\n}\nd = Derived()\nprint(d.val())',
     },
   ],
   // 数组/映射的索引赋值。

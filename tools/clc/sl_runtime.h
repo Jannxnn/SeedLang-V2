@@ -11,6 +11,7 @@
 #include <math.h>
 #include <time.h>
 #include <setjmp.h>
+#include <stdarg.h>
 #include <sys/stat.h>
 
 #define SL_NULL 0
@@ -21,6 +22,8 @@
 #define SL_MAP 5
 #define SL_BOOL 6
 #define SL_PTR 7
+/* 可调用值（方法）。实例是 map，"方法表"就是往 map 里存 `sl_fn(...)`。 */
+#define SL_FN 8
 
 typedef struct {
     int type;
@@ -34,6 +37,15 @@ typedef struct {
     };
 } SlValue;
 
+/**
+ * **方法的统一签名。**
+ *
+ * 动态分派时调用方只知道"名字 + 实参个数"，C 没有反射，所以所有方法都编成
+ * 同一个签名：`__self` 是接收者，实参打包成 `_args[0..argc-1]`。
+ * 形参在方法体开头用 `SlValue <p> = _args[i];` 绑定回原名。
+ */
+typedef SlValue (*SlMethodFn)(SlValue self, SlValue* args, int argc);
+
 static inline SlValue sl_null() { SlValue v; v.type = SL_NULL; v.ival = 0; return v; }
 static inline SlValue sl_int(long long i) { SlValue v; v.type = SL_INT; v.ival = i; return v; }
 static inline SlValue sl_dbl(double d) { SlValue v; v.type = SL_DBL; v.dval = d; return v; }
@@ -42,6 +54,7 @@ static inline SlValue sl_box_arr(struct SlArray_s* a) { SlValue v; v.type = SL_A
 static inline SlValue sl_map(struct SlMap_s* m) { SlValue v; v.type = SL_MAP; v.mval = m; return v; }
 static inline SlValue sl_bool(long long b) { SlValue v; v.type = SL_BOOL; v.ival = b ? 1 : 0; return v; }
 static inline SlValue sl_ptr(void* p) { SlValue v; v.type = SL_PTR; v.pval = p; return v; }
+static inline SlValue sl_fn(SlMethodFn f) { SlValue v; v.type = SL_FN; v.pval = (void*)f; return v; }
 
 static inline long long sl_to_int(SlValue v) {
     if (v.type == SL_INT || v.type == SL_BOOL) return v.ival;
@@ -91,6 +104,7 @@ static inline const char* sl_to_str(SlValue v) {
         snprintf(b, 64, "%g", v.dval);
         return b;
     }
+    if (v.type == SL_FN) return "<function>";
     return NULL;
 }
 static inline long long sl_to_bool(SlValue v) {
@@ -2828,6 +2842,82 @@ static void sl_v_set_member(SlValue obj, const char* prop, SlValue val) {
     if (obj.type == SL_MAP && obj.mval) {
         sl_map_set(obj.mval, prop, val);
     }
+}
+
+/**
+ * 接收者是不是**类实例且带同名用户方法**？
+ *
+ * 用来解决"用户方法名与内置方法名撞车"：`a.add(5)` 既可能是 Set 的 `add`，
+ * 也可能是用户类 `Adder` 的 `add`。代码生成期不知道接收者类型，但运行时分得开 ——
+ * **类实例是 `SL_MAP`，Set 是 `SL_PTR`**，所以推迟到这里判定：
+ * 是类实例且表里有同名 `SL_FN` 条目 → 走动态分派；否则退回内置降级。
+ */
+static inline int sl_v_has_method(SlValue obj, const char* name) {
+    if (obj.type != SL_MAP || !obj.mval) return 0;
+    SlValue fn = sl_map_get(obj.mval, name, sl_null());
+    return fn.type == SL_FN && fn.pval != NULL;
+}
+
+/**
+ * `obj.m(args...)` —— **动态方法分派**。
+ *
+ * 实例是 map，"方法表"就是 map 里以 `sl_fn(...)` 存的条目。调用方会把**实参个数**
+ * 一起传进来（生成的 C 形如 `sl_v_call_method(obj, sl_str("m"), N, a1, a2)`），
+ * 运行时按 `SlMethodFn` 的统一签名调用，并把 `__self` 绑定为 `obj`。
+ *
+ * 之所以要传个数：C 没有反射，变参函数拿不到"到底有几个实参"，
+ * 而方法实现需要按个数把它们打包成 `_args[]`。
+ *
+ * 找不到方法时与解释器一致：写 stderr + `exit(1)`。
+ */
+static SlValue sl_v_call_method(SlValue obj, SlValue name, int argc, ...) {
+    SlValue fn = sl_null();
+    if (obj.type == SL_MAP && obj.mval) fn = sl_map_get(obj.mval, sl_to_str(name), sl_null());
+    if (fn.type != SL_FN || !fn.pval) {
+        const char* nm = sl_to_str(name);
+        fprintf(stderr, "Runtime Error: %s is not a method\n", nm ? nm : "?");
+        exit(1);
+    }
+    SlValue* args = NULL;
+    if (argc > 0) args = (SlValue*)malloc(sizeof(SlValue) * (size_t)argc);
+    va_list ap;
+    va_start(ap, argc);
+    for (int i = 0; i < argc; i++) args[i] = va_arg(ap, SlValue);
+    va_end(ap);
+    SlValue r = ((SlMethodFn)fn.pval)(obj, args, argc);
+    if (args) free(args);
+    return r;
+}
+
+/**
+ * **按函数指针直接调用**（不做方法表查找）—— `super(...)` / `super.m(...)` 用。
+ *
+ * 为什么不能复用 `sl_v_call_method`：`super.m()` 必须**绕过**实例自己的方法表，
+ * 直接落到父类那一份实现上（子类往往把同名方法覆盖了，查表只会又查到子类）。
+ * 所以代码生成期就把"哪个类的哪个方法"解析成具体函数名传进来。
+ *
+ * 调用方同样要显式传实参个数（C 变参拿不到个数）。
+ */
+static SlValue sl_v_call_fn(SlMethodFn fn, SlValue self, int argc, ...) {
+    SlValue* args = NULL;
+    if (argc > 0) args = (SlValue*)malloc(sizeof(SlValue) * (size_t)argc);
+    va_list ap;
+    va_start(ap, argc);
+    for (int i = 0; i < argc; i++) args[i] = va_arg(ap, SlValue);
+    va_end(ap);
+    SlValue r = fn(self, args, argc);
+    if (args) free(args);
+    return r;
+}
+
+/**
+ * 编译期没能解析出 `super` 目标时的运行时兜底（与解释器口径一致：stderr + exit）。
+ * 正常情况下代码生成期就会解析成功，这里只是防御。
+ */
+static SlValue sl_rt_no_super(const char* what) {
+    fprintf(stderr, "Runtime Error: No super method '%s' found\n", what ? what : "?");
+    exit(1);
+    return sl_null();
 }
 
 static SlValue sl_v_print(SlValue a) {
