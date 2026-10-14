@@ -371,6 +371,7 @@ npm run compile
 ```bash
 node tests/test-suite.js      # 全量测试
 npm run test:bootstrap          # 自举烟测（若触及 selfhost）
+npm run verify:clc-feature      # CLC 新特性探针：重建编译器 vs 解释器语义（若给 CLC 加了语言特性）
 node bench/run.js               # 本地墙钟对照（读法见上文；非标准测评）
 ```
 

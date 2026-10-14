@@ -211,6 +211,9 @@ fn tokenize(source) {
       if i + 1 < srcLen && charAt(source i + 1) == "=" {
         push(tokens { type: "EQ" value: "==" }) i = i + 2 continue
       }
+      if i + 1 < srcLen && charAt(source i + 1) == ">" {
+        push(tokens { type: "ARROW" value: "=>" }) i = i + 2 continue
+      }
       push(tokens { type: "ASSIGN" value: "=" }) i = i + 1 continue
     }
     if c == "+" {
@@ -315,6 +318,7 @@ fn initKeywords() {
   mapSet(gKeywordsMap "break" "BREAK")
   mapSet(gKeywordsMap "continue" "CONTINUE")
   mapSet(gKeywordsMap "let" "LET")
+  mapSet(gKeywordsMap "match" "MATCH")
   mapSet(gKeywordsMap "class" "CLASS")
   mapSet(gKeywordsMap "this" "THIS")
   mapSet(gKeywordsMap "true" "TRUE")
@@ -734,9 +738,59 @@ fn parseCall() {
   return nExpr
 }
 
+// ---------------------------------------------------------------- match 表达式
+// 切片 1：模式限**字面量**（数字/字符串/布尔）与通配 `_`；主体限**简单表达式**
+// （标识符或字面量）—— 这样生成的三元链对主体重复求值是安全的（无副作用）。
+// 未覆盖（有意留待后续切片）：范围模式 `1..10`、守卫 `when`、解构、或模式、类型模式。
+fn isSimpleMatchSubject(e) {
+  if e.type == "Identifier" { return true }
+  if e.type == "NumberLiteral" { return true }
+  if e.type == "StringLiteral" { return true }
+  if e.type == "BoolLiteral" { return true }
+  if e.type == "NullLiteral" { return true }
+  return false
+}
+
+fn parseMatchPattern() {
+  t = pPeek()
+  if t.type == "NUMBER" { pAdvance() return { kind: "number" value: t.value } }
+  if t.type == "STRING" { pAdvance() return { kind: "string" value: t.value } }
+  if t.type == "TRUE" { pAdvance() return { kind: "bool" value: "true" } }
+  if t.type == "FALSE" { pAdvance() return { kind: "bool" value: "false" } }
+  if t.type == "IDENT" && t.value == "_" { pAdvance() return { kind: "wildcard" value: "_" } }
+  // 不支持的模式（范围 / 守卫 / 解构 / 或模式 / 负数——解释器同样拒绝负数模式）：
+  // 直接报错退出，**不要**静默降级成通配，否则会生成"能编过但语义错误"的代码。
+  print("Parse error: unsupported match pattern " + t.type + " (" + t.value + ")")
+  exit(1)
+  return { kind: "wildcard" value: "_" }
+}
+
+fn parseMatchExpr() {
+  subj = parsePrimary()
+  if isSimpleMatchSubject(subj) {
+  } else {
+    print("Parse error: match subject must be an identifier or literal")
+    exit(1)
+  }
+  pExpect("LBRACE")
+  cases = []
+  while pPeek().type != "RBRACE" && pPeek().type != "EOF" {
+    pat = parseMatchPattern()
+    pExpect("ARROW")
+    body = parseExpr()
+    push(cases { pattern: pat body: body })
+  }
+  pExpect("RBRACE")
+  return { type: "Match" subject: subj cases: cases }
+}
+
 fn parsePrimary() {
   t = pPeek()
 
+  if t.type == "MATCH" {
+    pAdvance()
+    return parseMatchExpr()
+  }
   if t.type == "NUMBER" {
     pAdvance()
     return { type: "NumberLiteral" value: t.value }
@@ -1332,6 +1386,42 @@ fn gCExpr(expr: any) {
     prop = expr.property
     return "sl_v_member(" + obj + ", \"" + prop + "\")"
   }
+  // match 表达式 -> 嵌套三元链。主体已在解析期限定为标识符/字面量，故重复求值安全。
+  if expr.type == "Match" {
+    subj = gCExpr(expr.subject)
+    chain = "sl_rt_no_match()"
+    i = len(expr.cases) - 1
+    while i >= 0 {
+      c = expr.cases[i]
+      pat = c.pattern
+      body = "(" + gCExpr(c.body) + ")"
+      if pat.kind == "wildcard" {
+        chain = body
+      } else {
+        cond = "sl_v_eq(" + subj + ", sl_null())"
+        if pat.kind == "number" {
+          if includes(pat.value ".") {
+            cond = "sl_v_eq(" + subj + ", sl_dbl(" + pat.value + "))"
+          } else {
+            cond = "sl_v_eq(" + subj + ", sl_int(" + pat.value + "))"
+          }
+        } else if pat.kind == "string" {
+          cond = "sl_v_eq(" + subj + ", sl_str(\"" + escapeCStr(pat.value) + "\"))"
+        } else if pat.kind == "bool" {
+          if pat.value == "true" {
+            cond = "sl_v_eq(" + subj + ", sl_bool(1))"
+          } else {
+            cond = "sl_v_eq(" + subj + ", sl_bool(0))"
+          }
+        }
+        // 三元运算符的条件必须是**标量**，而 sl_v_eq 返回 SlValue 结构体 —— 与 if 条件
+        // 的既有写法一致，统一用 sl_to_bool(...) 取值。
+        chain = "(sl_to_bool(" + cond + ") ? " + body + " : " + chain + ")"
+      }
+      i = i - 1
+    }
+    return chain
+  }
   return "sl_null()"
 }
 
@@ -1839,6 +1929,12 @@ fn gCollectVars(stmts: [any] vars: set) {
 // ============================================================
 
 fn hasSideEffectCall(expr: any) {
+  if expr.type == "Match" {
+    for c in expr.cases {
+      if hasSideEffectCall(c.body) { return true }
+    }
+    return false
+  }
   if expr.type != "Call" { return false }
   if expr.callee.type != "Identifier" { return false }
   name = expr.callee.name
@@ -1924,6 +2020,12 @@ fn hasCallTo(expr: any funcName) {
   if expr.type == "ObjectLiteral" {
     for p in expr.properties {
       if hasCallTo(p.value funcName) { return true }
+    }
+    return false
+  }
+  if expr.type == "Match" {
+    for c in expr.cases {
+      if hasCallTo(c.body funcName) { return true }
     }
     return false
   }

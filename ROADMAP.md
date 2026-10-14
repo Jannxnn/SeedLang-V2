@@ -123,11 +123,11 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 
 | 优先级 | 特性 | 状态 |
 |--------|------|------|
-| P1 | `//` 单行注释 / `/* */` 多行注释 | ⬜ 待实现 |
+| P1 | `//` 单行注释 / `/* */` 多行注释 | ✅ 已支持（`tools/clc-bootstrap-acceptance.js` 的 `comment` 用例） |
 | P2 | `try/catch/throw` 错误处理 | ⬜ 计划中 |
 | P2 | `import/export` 模块系统 | ⬜ 计划中 |
-| P3 | `class` 类定义与继承 | ⬜ 计划中 |
-| P3 | `match` 模式匹配 | ⬜ 计划中 |
+| P3 | `class` 类定义与继承 | 🟡 部分（种子里已有 `class` 关键字与 `parseClassDef`，未进验收） |
+| P3 | `match` 模式匹配 | 🟡 部分：**切片 1** 已可用 —— 字面量模式（数字/字符串/布尔）+ 通配 `_`，含「无匹配项抛运行时错误」；范围 `1..10` / 守卫 `when` / 解构 / 或模式未实现。验收：`npm run verify:clc-feature` |
 | P3 | `generics` 泛型 | ⬜ 计划中 |
 
 ---

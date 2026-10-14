@@ -19,6 +19,7 @@
     "verify:clc-win32": "node tools/verify-clc-win32.js",
     "verify:clc-ts": "node tools/clc-ts-acceptance.js",
     "verify:clc-seed": "node tools/clc-seed-bootstrap.js",
+    "verify:clc-feature": "node tools/clc-feature-probe.js",
     "verify:particle-bench-consistency": "node tools/verify-particle-bench-consistency.js",
     "compile:particle-bench-win32": "node tools/build-particle-bench-win32.js",
     "compile:game:dungeon-win32": "node dist/cli.js examples/clc/clc_reliability_dungeon_win32.seed --compile-c --subsystem windows -o dist/dungeon_win32.c",

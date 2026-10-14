@@ -2793,6 +2793,14 @@ static SlValue sl_v_print(SlValue a) {
     return sl_null();
 }
 
+/* match 表达式无匹配项时的运行时错误（与解释器一致：写 stderr + 非零退出）。
+   由 CLC 为「没有通配 `_` 的 match」生成兜底分支；无参数，避免在生成代码里内嵌引号。 */
+static SlValue sl_rt_no_match(void) {
+    fprintf(stderr, "Runtime Error: No matching pattern found\n");
+    exit(1);
+    return sl_null();
+}
+
 static SlValue sl_v_mapSet(SlValue m, SlValue k, SlValue v) {
     if (m.type == SL_MAP && m.mval && k.type == SL_STR && k.sval) {
         sl_map_set(m.mval, k.sval, v);
