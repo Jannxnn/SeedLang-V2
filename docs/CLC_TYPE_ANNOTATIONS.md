@@ -3137,3 +3137,75 @@ implicit declaration of function 'setDelete'; did you mean 'sl_set_delete'?
 `tests/seed/scenarios` 现在是 **113 / 215** 能被 gcc 构建（上一轮 97 → 本轮 113）。
 仍未做的按错误频次排列见 §46.9：递归用户函数缺前向声明、内置方法分支实参不足时
 拼出 `undefined`、闭包内使用 `this`（`self` 不在 `_ctx` 里）、以及若干未实现的语言内置。
+
+## 48. 第 46 轮：**"只有成员访问证据"的形参必须标注** —— import 内联打通的最后一根稻草
+
+本节补一条**必须记住的标注规则**，它直接决定路径 C 能不能用。
+
+### 48.1 现象
+
+实现 CLC 的 `import`（编译期内联）后，路径 C **18/18 全挂**。
+但失败点不在 gcc：TS CLC 能生成 C、gcc 也能构建出可执行文件，
+**是产物一启动就段错误**（连 `print("hello")` 都编不出来）。
+
+### 48.2 规则
+
+`selfhost/clc/clc_cli_full.seed` 里这个函数**三个形参都没标注**：
+
+```seed
+fn expandImports(impProgram impBase impSeen) {
+  …
+  for impStmt in impProgram.body { … }     // 唯一的"用法"是成员访问
+}
+```
+
+TS CLC 的形参推断只认**用法证据**：
+- 字符串内置函数的第 1 实参（`charAt`/`substring`/…）
+- `len` / `push` / `map` / `filter` 的第 1 实参
+- 形参被赋成字符串 / 数组 / 对象字面量
+- 调用点的实参类型（含"跟随被调函数同位置形参"）
+
+**成员访问（`x.body`）不在其中** —— 与 §12.2 的结论一致：
+"按名字的类型集合不参与成员访问的降级决策"。
+
+于是三个形参全落默认 `long long` → `exprType(impProgram)` 不是 `SlMap*` →
+`for … in <成员访问>` 的降级（`iterIsMember`）走了**非 SlMap 那一侧**：
+
+```c
+SlArray* _fit_impStmt = sl_to_int(sl_map_get(sl_impProgram, "body", sl_int(0)));  /* 数组值当整数读 */
+for (int _i = 0; _i < sl_arr_len(_fit_impStmt); _i++) { … }                       /* 垃圾指针取长度 */
+```
+
+→ 段错误。
+
+### 48.3 规则（写进肌肉记忆）
+
+> **凡是形参的"用法"只有成员访问（或压根没有用法），就必须显式标注。**
+> 传 map / array / set / 字符串的形参一律写 `: any` / `: array` / `: set` / `: string`。
+
+修法即 `fn expandImports(impProgram: any impBase: string impSeen: set)`。
+标注对路径 A/B 无影响（`tools/strip-type-annotations.js` 擦掉后生成的 C 逐字节不变，
+路径 B 不动点仍 **C=235710**）。
+
+### 48.4 二分手法（可复用）
+
+给候选函数**逐个/分组加标注**，每次跑「TS CLC 编种子 → gcc → 运行 hello」：
+
+| 变体 | 结果 |
+|---|---|
+| 无标注 | 段错误 139 |
+| 标注前 4 个（parseImportStmt / parseExportStmt / importDirOf / importJoin） | 仍 139 |
+| 标注后 3 个（importDropLast / importNormalize / importResolve） | 仍 139 |
+| **只标注 `expandImports`** | **通过** |
+
+⚠️ **不要用"删函数"来二分** —— `parseStatement` / `compileToC` 里有调用点，
+删掉会留悬空调用、gcc 报未定义符号，把结论带偏。
+
+### 48.5 另一个坑：`sl_to_int(...)` 读容器
+
+`sl_to_int(sl_map_get(m, "body", …))` 这种"把数组/映射值当整数读"的生成代码，
+**gcc 在带 relax 标志时零报错**（`-Wno-int-conversion` 等），
+所以它只能靠**运行**发现。这与 §46.7 / §47.4 的"先怀疑超时"是同一类教训：
+**判据要选对**——这里必须看"产物能不能跑"，不能看报错数。
+
+（缺陷本体与回归见 [CLC_CODEGEN_FIXES.md](./CLC_CODEGEN_FIXES.md) §15。）

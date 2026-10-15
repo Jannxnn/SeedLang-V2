@@ -149,3 +149,52 @@ fn take() { t = tokens[i] ... return t }
 - `selfhost/clc/clc_cli_full.seed`：**未改动**。
 - 签入的 `selfhost/clc/clc_cli.exe`：**未改动**，仍是唯一可用的编译器（路径 A）。
 - 路径 B（由 `clc.seed` 重建）与路径 C（TS CLC 编全量 seed）：**均仍不可用**。
+
+> ⚠️ **上面这条结论已过期，见 §6。** 本节其余内容保留为当时的实测记录。
+
+## 6. 后续更新（2026-10-15）：路径 B / C 均已打通，本文的"架构性障碍"结论被推翻
+
+**结论先行**：三条自举路径现在**全部可用**（见 [BOOTSTRAP_STATUS.md](./BOOTSTRAP_STATUS.md) §1）：
+
+| 路径 | 现状 |
+|---|---|
+| A（签入 exe） | 20/20，生成 C 逐字节相同 |
+| B（`clc.seed` 重建） | 13/13 + 自举链第 4 代**逐字节不动点** |
+| C（TS CLC 直编全量 seed） | 18/18 + 7/7 仅 C 可用的 `range` 用例 |
+
+### 6.1 关键更正：路径 C 的最后一根稻草不是"缺不动点求解"，而是**缺类型标注**
+
+本文 §3 断言"再补一条规则不会收敛、必须上约束求解"。这个判断对**当时的失败形态**成立，
+但对最终打通路径 C 而言是**过度归因**：真正卡住的是一条**具体的、可局部修掉的**缺陷 ——
+
+> `selfhost/clc/clc_cli_full.seed` 里 `expandImports(impProgram impBase impSeen)`
+> **没有任何类型标注**。TS CLC 的形参推断只认"用法证据"（字符串内置首参、
+> `push/len/map/filter` 首参、赋值字面量、调用点实参），**成员访问（`impProgram.body`）
+> 不算证据** → 三个形参全落默认 `long long` → `for impStmt in impProgram.body` 的降级
+> 走错分支，生成 `sl_to_int(sl_map_get(impProgram,"body",…))`（把**数组值当整数读**）
+> 再接 `sl_arr_len(垃圾)` → **产物一启动就段错误**。
+
+修法就是把形参标上类型（`impProgram: any impBase: string impSeen: set`），**不需要**本文 §4
+提议的 400–700 行约束求解重构。
+
+**方法论教训**：本文用"gcc 报错总数"当收敛指标，而该指标在不同错误类别之间搬家时会失真
+（§2 已观察到 1254 → 1538 的净增）。**"错误总数不降"不等于"补规则没用"** ——
+本次真正的判据是**可执行文件能否跑起来**（段错误 vs 正常输出），而不是报错计数。
+
+### 6.2 同时修掉的第二个既有缺陷（TS CLC 代码生成）
+
+`src/cli.ts` 的 while 循环 StringBuilder 优化里，`\bsl_<v>\b → _sb_<v>.data` 是**无差别**替换：
+循环体里 `seg = ""` 被改写成 `_sb_seg.data = strdup("")` 却**不重置 `.len`**，
+后续 `sl_sb_append` 从**错误偏移**写入 → 静默错值。
+- 最小复现：`fn tail(s){ seg=""; while(i<n){ c=charAt(s i); if(c=="/"){seg=""} else {seg=seg+c} }; return seg }`
+  → `tail("ab/cd")` 返回**空串**（应为 `cd`）。
+- 它让 CLC 的编译期 import 内联在路径 C 下永远失败（种子里的 `importNormalize` 正是这种写法）。
+- 该缺陷在 `HEAD` 就存在，非本次引入；修法是这类循环**放弃该优化**、回退朴素 `sl_strcat_inplace`。
+
+### 6.3 现在还要不要做 §4 的约束求解？
+
+**需要重新评估，不再是"不做路径 C 就不可用"的阻塞项。** 支持做的理由仍在
+（类型信息散落在十几条互为前提的 pass 里，见 §3），但它的收益应重新按
+[CLC_CONSTRAINT_SOLVER_STATUS.md](./CLC_CONSTRAINT_SOLVER_STATUS.md) 的实测口径衡量 ——
+那里记录了解算器已实现但**默认关闭**（接进 codegen 会推高 bootstrap 报错数）。
+

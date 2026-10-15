@@ -900,3 +900,131 @@ npm run verify:clc-feature          # 50 条：50/50 与解释器一致
 （`n => ...` 把主体绑到 `n`）。注意解释器的 **guard 在绑定环境建立之前求值**
 （`evaluateMatch` 里 guard 求值早于 `define`），所以即使将来支持绑定，
 guard 里也看不到绑定变量 —— 与解释器保持一致。
+
+## 15. 缺陷 J / K：形参缺类型标注导致的段错误；StringBuilder 重赋值不重置 `.len`
+
+本节两个缺陷都是在实现 CLC 的 `import`（编译期内联）时暴露出来的，
+一个是**种子侧**（缺标注），一个是 **TS CLC 代码生成侧**（既有缺陷）。
+
+### 15.1 缺陷 J：种子形参缺类型标注 → TS CLC 产物**一启动就段错误**
+
+**症状**：路径 C（`npm run verify:clc-ts`）**18/18 全挂**，但**不是**在 gcc 处挂 ——
+TS CLC 能生成 C、gcc 也能构建出 `stage_c.exe`，问题出在该可执行文件**运行时**：
+连 `print("hello")` 都编不出来（段错误，exit 139）。
+
+**误导性线索**：不带 `-Wno-int-conversion` 等 relax 标志直接跑 gcc，会看到
+**214 个** int→指针转换错误。验收工具带了 relax 标志，所以它看到的不是这些错误。
+（交接笔记曾把这个现象描述为"214 个 gcc 类型推断错误"——描述没错，但**归因错了**。）
+
+**根因**：`selfhost/clc/clc_cli_full.seed` 里
+
+```seed
+fn expandImports(impProgram impBase impSeen) { … for impStmt in impProgram.body { … } }
+```
+
+**三个形参都没有类型标注**。TS CLC 的形参推断只认**用法证据**
+（字符串内置函数首参、`len`/`push`/`map`/`filter` 首参、赋值字面量、调用点实参），
+**成员访问（`impProgram.body`）不算证据** → 形参全落默认 `long long`。
+于是 `exprType(impProgram)` 不是 `SlMap*`，`for … in <成员访问>` 的降级
+（`src/cli.ts` 的 `iterIsMember` 分支）走了**非 SlMap 那一侧**，生成：
+
+```c
+SlArray* _fit_impStmt = sl_to_int(sl_map_get(sl_impProgram, "body", sl_int(0)));  /* 把数组值当整数读 */
+for (int _i = 0; _i < sl_arr_len(_fit_impStmt); _i++) { … }                       /* 对垃圾指针取长度 */
+```
+
+`sl_to_int` 拿到的是数组的 `SlValue`，转出来的整数是垃圾 → `sl_arr_len(垃圾)` 解引用 → 段错误。
+
+**修法**：给形参补类型标注（`skipTypeAnnotation` 认得任意单个类型名）：
+
+```seed
+fn expandImports(impProgram: any impBase: string impSeen: set) { … }
+```
+
+同批的 `importResolve(impBase: string impRaw: string)` 也补了 ——
+它的 `impRaw` 同样被误推成 `long long`，只是靠 64 位指针恰好能 round-trip 才没炸。
+
+**二分过程（可复用）**：给 8 个 import 函数**逐个/分组加标注**再跑「TS CLC 编译种子 →
+gcc → 运行 hello」：
+
+| 变体 | 结果 |
+|---|---|
+| 原样（无标注） | 段错误 139 |
+| 标注 {parseImportStmt, parseExportStmt, importDirOf, importJoin} | 仍 139 |
+| 标注 {importDropLast, importNormalize, importResolve} | 仍 139 |
+| **标注 {expandImports}** | **通过** |
+| 标注全部 8 个 | 通过 |
+
+⚠️ **不要用"删函数"来二分**：`parseStatement` 调 `parseImportStmt`、
+`compileToC` 调 `expandImports`，删掉会留下悬空调用、让 gcc 报未定义符号，
+结论会被污染。**按"给子集加标注"二分才干净。**
+
+**对路径 A/B 无影响**：`tools/strip-type-annotations.js` 会把标注擦掉
+（只在原位置留一个空格），擦除后生成的 C 逐字节不变 → 路径 B 不动点仍 **C=235710**。
+
+**教训**：**给 `clc_cli_full.seed` 加函数时，形参标注本身就是正确性的一部分。**
+传 map / array / set / 字符串的形参一律要写 `: any` / `: array` / `: set` / `: string`，
+不能指望"用法推断"——它看不见成员访问。
+
+### 15.2 缺陷 K：StringBuilder 优化在"整体重赋值"时不重置 `.len`（既有缺陷）
+
+**症状**：while 循环里对"被 StringBuilder 跟踪的字符串变量"做**整体重赋值**后，
+结果**静默错误**。
+
+**最小复现**（SeedLang → TS CLC → gcc → 运行）：
+
+```seed
+fn tail(s) {
+  seg = ""
+  i = 0
+  n = len(s)
+  while i < n {
+    c = charAt(s i)
+    if c == "/" { seg = "" } else { seg = seg + c }   // 整体重赋值
+    i = i + 1
+  }
+  return seg
+}
+print(tail("ab/cd"))   // 期望 cd，实际得到空串
+```
+
+**根因**：`src/cli.ts` 的 StringBuilder 改写里
+
+```js
+sbBody = sbBody.replace(new RegExp(`\\bsl_${v}\\b`, 'g'), `_sb_${v}.data`);
+```
+
+是**无差别**替换，于是 `seg = ""`（不是 append，是整体赋值）被改写成
+`_sb_seg.data = strdup("")` —— **`.data` 换了，但 `.len` 仍停留在旧值**。
+之后 `sl_sb_append` 用 `sb->len` 当写入偏移，从**错误的位置**写：
+轻则结果错，重则堆越界。
+
+**影响面**：CLC 的**编译期 import 内联在 TS CLC 产物下永远失败** ——
+种子里的 `importNormalize` 正是这种写法（`impSeg = ""`），
+于是 `importResolve` 返回空路径，报 `Import error: module not found: `（路径为空白）。
+路径 A/B 不受影响（种子自己的编译器没有这个优化）。
+
+**该缺陷在 `HEAD` 就存在**，不是本次引入 —— 只是之前没有代码走到这条路径。
+
+**修法**：这类循环**放弃该优化**、回退朴素 `sl_strcat_inplace` 代码生成
+（在 `strBufVars.size > 0` 分支里加一条 `sbVarReassigned` 检查，
+与既有的"循环体含嵌套循环则放弃"同一位置）：
+
+```js
+const sbVarReassigned = [...strBufVars].some((v) =>
+  new RegExp(`\\bsl_${v}\\s*=\\s*(?!sl_strcat_inplace)`).test(bodyCode));
+if (sbVarReassigned) return `${pad}while (${cond}) {\n${bodyCode}\n${pad}}`;
+```
+
+回归：`tests/unit/test-compile-to-c.js` 的
+`while-loop string reset (StringBuilder opt must resync length)`。
+
+### 15.3 验收
+
+路径 A **20/20**；路径 B **13/13 + 不动点 gen4（C=235710）**；路径 C **18/18 + 7/7**；
+探针 **56/56**（import 组 6/6）；`npm test` **1392/1392**；
+`tests/unit/test-compile-to-c.js` **114 passed / 0 failed / 1 skipped**（115 条）。
+
+⚠️ 注意 `npm test` 是 **Standard 模式**，**不跑 TIER_FULL 的 `test-compile-to-c.js`** ——
+改了这个文件要单独 `node tests/unit/test-compile-to-c.js`，
+并同步 `tests/test-suite.js` 里的 `expected`（当前 115）。
