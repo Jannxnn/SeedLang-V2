@@ -522,6 +522,19 @@ export function compileToC(source: string, options: any = {}): string {
   const generatedWrappers = new Set<string>();
   const capturedTopVars = new Set<string>();
   const arrayElementTypes = new Map<string, string>();
+  /**
+   * 映射变量的**值类型**（`m[k] = v` 里 v 的类型）。
+   *
+   * 为什么需要：读取路径 `m[k]` 以前**无条件**生成
+   * `sl_to_int(sl_map_get(m, k, sl_int(0)))` —— 于是当值是字符串/数组/映射时，
+   * 整条读取都被当整数处理。实测 `cache[key].timestamp`（值是映射）生成
+   * `sl_map_get(sl_to_int(sl_map_get(...)), "timestamp", …)`，
+   * 对一个映射调 `sl_to_int`，gcc 报 `makes pointer from integer`。
+   * 这是**静默错值**类缺陷（值本身合法时也照样给错），比编译失败更危险。
+   *
+   * 对应 `arrayElementTypes`，填充点见分析阶段的索引赋值分支。
+   */
+  const mapValueTypes = new Map<string, string>();
   /** Top-level locals assigned from `arr[i]` where elements are class pointers (e.g. `mob = mobs[mi]`). */
   const topLocalClassPtrTypes = new Map<string, string>();
   const forInIterVars = new Set<string>();
@@ -1148,6 +1161,16 @@ export function compileToC(source: string, options: any = {}): string {
               }
             }
           }
+          /**
+           * 映射索引读取 `m[k]` —— 返回登记的值类型。
+           *
+           * 没有这条时一律落到下面的 `long long`，于是读取路径生成
+           * `sl_to_int(sl_map_get(...))`，把**字符串/数组/映射值全当整数**。
+           * 实测 `cache[key].timestamp` 生成 `sl_map_get(sl_to_int(sl_map_get(...)), …)`。
+           */
+          if (expr.object?.type === 'Identifier' && mapValueTypes.has(expr.object.name)) {
+            return mapValueTypes.get(expr.object.name)!;
+          }
           return 'long long';
         }
         const objName = expr.object?.name
@@ -1592,6 +1615,16 @@ export function compileToC(source: string, options: any = {}): string {
    */
   const memberAssignedParams = new Set<string>();
   let memberAssignedParamsScanned = false;
+  /**
+   * 顶层 `name = <字面量>` 推出的类型（`char*` / `long long` / `SlArray*` / `SlMap*`）。
+   *
+   * 为什么需要：`exprType(name)` 对**顶层变量**在类的调用点推断那一刻还给不出答案
+   * —— 顶层变量的类型要晚得多才登记（`stringVars` 的填充点在本函数之后很远）。
+   * 于是 `a = A(s)`（`s = "dog"`）拿不到"这是字符串"的证据，形参会退回 `long long`
+   * 而调用处给的是 `char*`。这里自己扫一遍字面量赋值当证据
+   * —— 与 `registerArrayLiteralElemTypes` 同一手法。
+   */
+  const topLevelLiteralTypes = new Map<string, string>();
   /** 全程序范围内 `this.<字段>` 是否出现过算术/逻辑用法（一次扫描，全局复用）。 */
   const fieldNumericAnywhere = new Set<string>();
   let fieldNumericAnywhereScanned = false;
@@ -1797,24 +1830,27 @@ export function compileToC(source: string, options: any = {}): string {
           setType(lhs.name, 'char*');
           return;
         }
-        // 情形 2：this.<field> = name —— 参数被存进对象字段。
-        // 字段类型无法静态得知时，按"该参数/该字段是否被当作数值使用"来区分：
-        // 都没有数值用法时按字符串处理。典型写法
-        //   class Animal { init(name) { this.name = name } }
-        //   d = Dog("Rex" "Lab")
-        // 里 name 就是字符串，此前被误推成 long long，导致 sl_Animal_new 签名
-        // 与调用处不匹配（gcc: makes integer from pointer without a cast）。
-        // 反例（必须保持 long long）：
-        //   class Point { init(x y) { this.x = x ... } sumSquare() { return this.x * this.x ... } }
-        // 这里 this.x / this.y 参与乘法，字段是数值，参数也必须留 long long。
-        if (isParam(rhs) && lhs.type === 'Member' && isInt(rhs.name)) {
-          const field = typeof lhs.property === 'string' ? lhs.property : '';
-          if (memberAssignedParams.has(rhs.name)
-              && !numericUse.has(rhs.name)
-              && !(field && fieldNumericAnywhere.has(field))) {
-            setType(rhs.name, 'char*');
-          }
-        }
+        /**
+         * 情形 2（**已移除**）：`this.<field> = name` —— 曾经在这里把参数推成 `char*`
+         * （"字段最常见的用途就是存字符串"）。
+         *
+         * 为什么要移除：**它会让形参与字段的类型打架**。字段类型来自 `exprType`
+         * （对未知名默认 `long long`），而这条规则只改形参 —— 于是
+         *   class C { init(v) { this.v = v } }
+         * 生成 `typedef struct { long long v; } SlC;` 配 `SlC* sl_C_new(char* sl_v)`，
+         * `self->v = sl_v;` 直接编不过（gcc: assignment to 'long long int' from 'char *'）。
+         * 原来的"数值用法"护栏只认**算术**，认不出 `print(c.v)` 这种
+         * "非字符串也非数值"的用法，所以这个形状一直没被挡住。
+         *
+         * 现在**构造/调用点成为唯一权威**：`inferClassParamTypesFromExpr` /
+         * `inferFunctionParamTypesFromCalls` 在拿到**确实的类型**时会**同时**写回
+         * 字段与形参。真正"字段存字符串"的写法（`A("cat")`、`A(strVar)`）由那条路
+         * 覆盖（`exprType` 对它们给的是 `char*`，属于"确实拿到了类型"）；
+         * 剩下真正**无从判断**的情形，字段与形参一起保持 `long long` —— 至少**一致**，
+         * 生成的 C 能编过，而不是一边 `long long` 一边 `char*` 直接编译失败。
+         *
+         * 复现与根因见 docs/CLC_CLASS_STATUS.md §8。
+         */
       });
     }
 
@@ -2166,7 +2202,20 @@ export function compileToC(source: string, options: any = {}): string {
       if (node.type === 'Member' && node.computed) {
         const obj = node.object;
         if (obj && obj.type === 'Identifier' && !isTopLevelCapturedName(obj.name)) {
-          setType(obj.name, 'SlArray*');
+          /**
+           * 计算成员访问 `obj[k]` 把 obj 当数组 —— 但**不能覆盖已知的映射**。
+           *
+           * `cache = {}` 已经在 Assignment 分支里被登记为 `SlMap*`
+           * （`localObjects.add`），这里若无条件 `setType('SlArray*')`，
+           * 就会把「用 `{}` 初始化出来的映射变量」声明成数组：
+           *   `SlArray* sl_cache = 0;`
+           *   `sl_cache = ({ SlMap* _obj_1 = sl_map_new(4); … });`
+           * → gcc `assignment to 'SlArray *' from incompatible pointer type 'SlMap *'`。
+           *
+           * 实测这是「指针类型不匹配」类里 19 个文件的唯一原因
+           * （`tests/seed/scenarios/scn_advanced_memoization.seed` 的 `cache[key]`）。
+           */
+          if (!localObjects.has(obj.name)) setType(obj.name, 'SlArray*');
         }
       }
       /**
@@ -2402,6 +2451,17 @@ export function compileToC(source: string, options: any = {}): string {
       if (node.type === 'Assignment' || node.type === 'Assign') {
         const t = node.target || node.left;
         const v = node.value || node.right;
+        /**
+         * `m[k] = v` → 登记映射的**值类型**（对应数组侧的 `arrayElementTypes`）。
+         * 只登记 Identifier 形态的目标；闭包字段（`_c->m`）等形态暂不覆盖。
+         */
+        if (t?.type === 'Member' && t.computed && t.object?.type === 'Identifier') {
+          const vt = localExprType(v);
+          const cur = mapValueTypes.get(t.object.name);
+          if (cur === undefined || (cur === 'long long' && vt !== 'long long')) {
+            mapValueTypes.set(t.object.name, vt);
+          }
+        }
         if (t?.type === 'ArrayLiteral') {
           const elements = t.elements || [];
           const valType = localExprType(v);
@@ -3496,6 +3556,23 @@ export function compileToC(source: string, options: any = {}): string {
   }
 
   function inferClassParamTypesFromCalls(stmts: any[]) {
+    // 先建"顶层字面量赋值"的类型表（只填一次）。
+    if (topLevelLiteralTypes.size === 0) {
+      for (const s0 of stmts) {
+        const st = s0?.type === 'Action' ? s0.target : s0;
+        if (!st || (st.type !== 'Assignment' && st.type !== 'Assign')) continue;
+        const t = st.target || st.left;
+        const v = st.value || st.right;
+        if (!t || t.type !== 'Identifier' || typeof t.name !== 'string' || !v) continue;
+        if (topLevelLiteralTypes.has(t.name)) continue;
+        if (v.type === 'StringLiteral' || v.type === 'TextLiteral') topLevelLiteralTypes.set(t.name, 'char*');
+        else if (v.type === 'ArrayLiteral') topLevelLiteralTypes.set(t.name, 'SlArray*');
+        else if (v.type === 'ObjectLiteral' || v.type === 'Object') topLevelLiteralTypes.set(t.name, 'SlMap*');
+        else if (v.type === 'NumberLiteral' || v.type === 'Number') {
+          topLevelLiteralTypes.set(t.name, String(v.value ?? '').includes('.') ? 'double' : 'long long');
+        }
+      }
+    }
     for (const stmt of stmts) {
       const unwrapped = stmt.type === 'Action' ? stmt.target : stmt;
       if (!unwrapped) continue;
@@ -3549,24 +3626,34 @@ export function compileToC(source: string, options: any = {}): string {
              */
             const a = args[i];
             const numericLiteral = !!a && (a.type === 'NumberLiteral' || a.type === 'Number');
-            if (argType === 'long long' && !numericLiteral) continue;
+            /**
+             * `exprType` 对**顶层变量**此时还给不出答案，所以再查"顶层字面量赋值"表
+             * （`a = A(s)` 里 `s = "dog"` → `char*`）。两条证据都拿不到才放弃 ——
+             * 放弃时字段与形参**一起**保持默认 `long long`：至少**一致**、生成的 C 能编过，
+             * 而不是一边 `long long` 一边 `char*` 直接编译失败。
+             */
+            const litType = (a && a.type === 'Identifier' && typeof a.name === 'string')
+              ? topLevelLiteralTypes.get(a.name)
+              : undefined;
+            if (argType === 'long long' && !numericLiteral && !litType) continue;
+            const effType = (argType === 'long long' && litType) ? litType : argType;
             const paramName = initInfo.params[i];
             const propType = cls.properties.get(paramName);
             if (propType === 'long long') {
-              cls.properties.set(paramName, argType);
+              cls.properties.set(paramName, effType);
             }
             const pts = funcParamTypes.get(`${calleeName}_init`);
-            if (pts && i < pts.length && pts[i] !== argType) pts[i] = argType;
+            if (pts && i < pts.length && pts[i] !== effType) pts[i] = effType;
             if (cls.superClass) {
               let ancestorName: string | undefined = cls.superClass;
               while (ancestorName) {
                 const ancestorCls = classDefs.get(ancestorName);
                 if (ancestorCls && ancestorCls.properties.get(paramName) === 'long long') {
-                  ancestorCls.properties.set(paramName, argType);
+                  ancestorCls.properties.set(paramName, effType);
                 }
                 // 父类的 init 形参同样要跟着改 —— 子类不写 init 时会转发给父类。
                 const apts = funcParamTypes.get(`${ancestorName}_init`);
-                if (apts && i < apts.length && apts[i] !== argType) apts[i] = argType;
+                if (apts && i < apts.length && apts[i] !== effType) apts[i] = effType;
                 ancestorName = ancestorCls?.superClass;
               }
             }
@@ -3809,6 +3896,16 @@ export function compileToC(source: string, options: any = {}): string {
     }
     if (!changed && round > 0) break;
   }
+
+  /**
+   * **再跑一次**类的构造调用点推断。
+   *
+   * 上面那次（`inferClassParamTypesFromCalls`）跑得**太早**：那时顶层全局的类型
+   * （`s = "dog"` 之类）还没被登记，`exprType(s)` 会给默认的 `long long`，
+   * 于是"用字符串变量构造"的情形拿不到证据、形参退回 `long long`，与调用处不匹配。
+   * 定点迭代之后类型信息才齐，所以这里补跑一次。
+   */
+  inferClassParamTypesFromCalls(program.statements);
 
   /**
    * 阶段一：采纳求解器的**形参类型**结论。
@@ -4987,7 +5084,21 @@ export function compileToC(source: string, options: any = {}): string {
              */
             const keyT = exprType(expr.property);
             const keyExpr = keyT === 'char*' ? prop : `sl_str_from_int(${prop})`;
-            return `sl_to_int(sl_map_get(${obj}, ${keyExpr}, sl_int(0)))`;
+            /**
+             * 按**值类型**解箱，而不是无条件 `sl_to_int(...)`。
+             *
+             * 原实现写死 `sl_to_int(sl_map_get(...))`，于是映射里存的是字符串/数组/映射时，
+             * 整条读取都被当整数。实测 `cache[key].timestamp`（值是映射）生成
+             * `sl_map_get(sl_to_int(sl_map_get(...)), "timestamp", …)`。
+             * 值类型来自 `mapValueTypes`（见 `exprType` 的 computed Member 分支）。
+             */
+            const mvT = exprType(expr);
+            const getExpr = `sl_map_get(${obj}, ${keyExpr}, sl_null())`;
+            if (mvT === 'char*') return `(${getExpr}).sval`;
+            if (mvT === 'SlArray*') return `(${getExpr}).aval`;
+            if (mvT === 'SlMap*') return `(${getExpr}).mval`;
+            if (mvT === 'double') return `(${getExpr}).dval`;
+            return `sl_to_int(${getExpr})`;
           }
           return `sl_arr_get((SlArray*)${obj}, ${prop})`;
         }
