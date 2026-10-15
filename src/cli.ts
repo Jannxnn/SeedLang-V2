@@ -2201,6 +2201,25 @@ export function compileToC(source: string, options: any = {}): string {
       }
       if (node.type === 'Member' && node.computed) {
         const obj = node.object;
+        /**
+         * `p[i][j]` —— **双重下标是「p 的元素是数组」的正面证据**。
+         *
+         * 二维数组参数（`fn f(grid)` + `grid[i][j]`）此前推不出元素类型，
+         * `grid[0]` 就落到整数访问器 `sl_arr_get`，于是 `len(grid[0])` 生成
+         * `sl_arr_len(<long long>)` → `makes pointer from integer`。
+         * 实测 7 个文件卡在这一条（`scn_bfs_problems` / `scn_peak_finding` / …）。
+         *
+         * 用「用法证据」而不是「从调用点传播」：调用点传播要建全程序的调用图，
+         * 而 `p[i][j]` 是函数体内**自足**的证据，成本低得多。
+         */
+        if (obj && obj.type === 'Member' && obj.computed) {
+          const root = obj.object;
+          if (root?.type === 'Identifier' && !isTopLevelCapturedName(root.name)) {
+            const cur = arrayElementTypes.get(root.name);
+            if (cur === undefined || cur === 'long long') arrayElementTypes.set(root.name, 'SlArray*');
+            if (!arrayVars.has(root.name)) setType(root.name, 'SlArray*');
+          }
+        }
         if (obj && obj.type === 'Identifier' && !isTopLevelCapturedName(obj.name)) {
           /**
            * 计算成员访问 `obj[k]` 把 obj 当数组 —— 但**不能覆盖已知的映射**。
