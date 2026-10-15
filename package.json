@@ -23,6 +23,7 @@
     "verify:particle-bench-consistency": "node tools/verify-particle-bench-consistency.js",
     "compile:particle-bench-win32": "node tools/build-particle-bench-win32.js",
     "compile:game:dungeon-win32": "node dist/cli.js examples/clc/clc_reliability_dungeon_win32.seed --compile-c --subsystem windows -o dist/dungeon_win32.c",
+    "compile:uninstall-browser": "node dist/cli.js examples/clc/uninstall_browser.seed --compile-c --subsystem windows -o dist/uninstall_browser.c",
     "dev:game:dungeon-win32": "node tools/watch-dungeon-win32.js",
     "compile:bench-clc": "node tools/compile-bench-clc.js",
     "bench:clc:ci": "node bench/clc-ci-gate.js",
@@ -50,7 +51,9 @@
     "bench:industry:interp": "node bench/industry/run.js interp",
     "bench:runtime-compare": "node bench/runtime_ast_vs_vm.js",
     "bench:model-paths": "node tools/bench-model-paths.js",
-    "diff:engines": "node tools/diff-engines.js"
+    "diff:engines": "node tools/diff-engines.js",
+    "diff:engines:clc": "node tools/diff-engines.js --clc",
+    "probe:interp-builtins": "node tools/probe-interp-builtins.js"
   },
   "repository": {
     "type": "git",
