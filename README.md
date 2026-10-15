@@ -149,6 +149,14 @@ npm run build
 > 验收：`npm run verify:clc-feature class`（12 条探针**全部 PASS**）。
 > 详见 **[docs/CLC_CLASS_STATUS.md](docs/CLC_CLASS_STATUS.md)**。
 
+> **CLC 的 `match` 已支持范围 / 或模式 / 守卫**：除原有的字面量模式（数字/字符串/布尔）
+> 与通配 `_` 外，现在可用 **范围 `1..10`**（**含两端**）、**或模式 `1 | 3 | 5`**、
+> **守卫 `<pattern> if <cond>`**（守卫不成立时继续看后面的 case，不是直接兜底）。
+> 范围模式带**类型门槛** —— 只对数字生效，字符串 `"5"` 不会落进 `1..10`（与解释器一致）。
+> **未实现**：解构（数组/对象）、类型模式、标识符绑定。
+> 验收：`npm run verify:clc-feature match`（15 条探针）；实现细节见
+> **[docs/CLC_CODEGEN_FIXES.md](docs/CLC_CODEGEN_FIXES.md) §14**。
+
 ### 热点优化（`src/jit`）说明
 
 该目录中的流水线在 **AST / 中间表示** 上做类型画像、常量折叠、SSA 等优化，并把热点结果缓存在 `Map` 中供解释执行路径使用；**不会**生成机器码，也**不使用** `new Function` / `eval` 执行编译产物。与常见引擎中的「CPU JIT」不是同一概念；更接近 **解释器上的分层优化**。若要和别人讨论「跑得快不快」，请明说用的是 **`--compile-c` + 本机编译器** 还是解释器，避免统称「这个语言 JIT」。

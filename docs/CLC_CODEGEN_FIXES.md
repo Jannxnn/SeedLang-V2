@@ -815,3 +815,88 @@ node dist/cli.js <三层 super 用例>     # 输出 ABC / ABCBC（与 CLC 一致
 npm run verify:clc-feature class      # 12/12 一致（class-deep-super 已从 knownDivergence 转正）
 npm test                              # 1392/1392
 ```
+
+## 14. `match` 的模式补齐：范围 / 或模式 / 守卫
+
+与 §12 同类：不是"缺陷修复"而是**功能补齐**，但改的是同一批文件
+（种子 `clc_cli_full.seed` + 共享运行时 `sl_runtime.h`），所以在这里留一条索引。
+
+切片 1（此前）只有**字面量模式**（数字/字符串/布尔）+ 通配 `_`。
+本次补上三种，全部与解释器语义对齐：
+
+| 模式 | 语法 | 编译成 |
+|---|---|---|
+| 范围 | `1..10` | `sl_v_in_range(subj, sl_int(1), sl_int(10))` |
+| 或 | `1 \| 3 \| 5` | `sl_v_or(cond1, sl_v_or(cond2, cond3))` |
+| 守卫 | `<pattern> if <cond>` | `sl_v_and(<patternCond>, <cond>)` |
+
+### 四个改动点
+
+**① 词法器：`..` 与小数点的歧义**
+
+`1..10` 原先会被数字扫描吃成 `NUMBER "1."` + `DOT` + `NUMBER 10`。数字扫描改成
+**只有 `.` 后面紧跟数字才算小数**：
+
+```seed
+if i < srcLen && charAt(source i) == "." && i + 1 < srcLen && isDigit(charAt(source i + 1)) {
+```
+
+同时新增 `..` → `RANGE` token（放在 `.` → `DOT` 之前）。
+
+**② 解析器：拆成两层**
+
+`parseMatchPattern`（或模式，最低优先级）→ `parseMatchPrimaryPattern`（范围/字面量/通配）。
+与解释器的 `parseOrPattern` / `parsePrimaryPattern` 一一对应。范围只在 **NUMBER 之后**
+才尝试（解释器亦然），所以 `"a".."z"` 在两边都是语法错误。
+
+case 解析加守卫：`if pPeek().type == "IF" { pAdvance() guard = parseExpr() }`。
+
+**③ 代码生成：抽出 `gMatchCond` 递归**
+
+原先把「模式 → 条件」写死在 match 的循环里。现在抽成可递归的函数
+`gMatchCond(pat, subj)`，返回**返回 SlValue 布尔**的 C 表达式（与 `sl_v_eq` 同约定，
+调用方统一 `sl_to_bool(...)`）。组合子直接用 `sl_v_and` / `sl_v_or` —— 这里是函数调用，
+但两个操作数都是**无副作用**的纯表达式（主体已由 `isSimpleMatchSubject` 保证是
+标识符/字面量），所以不存在 §9 那种"急切求值让护栏失效"的问题。
+
+主循环还有一处细节：**只有「通配且没有守卫」才是真正的兜底分支**，可以直接替换三元链。
+带守卫的通配（`_ if cond => ...`）在条件不成立时要继续看后面的 case（解释器是 `continue`），
+最终落到 `sl_rt_no_match()`。
+
+**④ 运行时：`sl_v_in_range` 的类型门槛**
+
+范围模式**只对 number 生效**（解释器 `if (value.type === 'number')`）。
+如果直接拼 `sl_v_ge(v, lo) && sl_v_le(v, hi)`，`sl_v_ge` 对「字符串 vs 数字」会走
+`sl_to_int(...)` 转换，于是 `"5"` 会落进 `1..10` —— 与解释器不一致。
+所以新增一个显式挡类型门槛的助手：
+
+```c
+static SlValue sl_v_in_range(SlValue v, SlValue lo, SlValue hi) {
+    if (v.type != SL_INT && v.type != SL_DBL) return sl_bool(0);
+    return sl_bool(sl_to_dbl(v) >= sl_to_dbl(lo) && sl_to_dbl(v) <= sl_to_dbl(hi));
+}
+```
+
+### 连带：纯度分析也要看 guard
+
+`hasSideEffectCall`（自动记忆化的纯度判定）与 `hasCallTo`（递归判定）原先只遍历
+`c.body`，**漏了 `c.guard`**。守卫是表达式，可能有副作用或递归调用 ——
+漏掉会把不纯函数误判为纯、进而错误地记忆化（副作用只会跑一次）。两处都补上了。
+
+### 验收（2026-10-15）
+
+```
+npm run verify:clc-feature match    # 15 条：全部 PASS（原 8 条 + 新增 7 条）
+npm run verify:clc-feature          # 50 条：50/50 与解释器一致
+```
+
+新增的 7 条覆盖：基本范围、**含两端**（`1` 与 `3` 都要落进 `1..3`）、或模式、
+**或模式里嵌范围**（递归）、通配 + 守卫、**守卫不成立时继续看后面的 case**、
+**类型门槛**（字符串 `"5"` 不落进 `1..10`）。
+
+### 仍未实现（有意留待后续切片）
+
+解构模式（数组 `[a, b]` / 对象 `{x}`）、类型模式（`x is T`）、标识符绑定
+（`n => ...` 把主体绑到 `n`）。注意解释器的 **guard 在绑定环境建立之前求值**
+（`evaluateMatch` 里 guard 求值早于 `define`），所以即使将来支持绑定，
+guard 里也看不到绑定变量 —— 与解释器保持一致。

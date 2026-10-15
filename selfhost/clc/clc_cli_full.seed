@@ -141,7 +141,9 @@ fn tokenize(source) {
       }
       start = i
       while i < srcLen && isDigit(charAt(source i)) { i = i + 1 }
-      if i < srcLen && charAt(source i) == "." {
+      // 小数点只有**后面紧跟数字**时才算小数（`1.5`）；否则留给 `..` 范围运算符。
+      // 少了这个判断，`1..10` 会被吃成 NUMBER "1." + DOT + NUMBER 10。
+      if i < srcLen && charAt(source i) == "." && i + 1 < srcLen && isDigit(charAt(source i + 1)) {
         i = i + 1
         while i < srcLen && isDigit(charAt(source i)) { i = i + 1 }
       }
@@ -289,7 +291,12 @@ fn tokenize(source) {
     if c == "[" { push(tokens { type: "LBRACKET" value: "[" }) i = i + 1 continue }
     if c == "]" { push(tokens { type: "RBRACKET" value: "]" }) i = i + 1 continue }
     if c == ":" { push(tokens { type: "COLON" value: ":" }) i = i + 1 continue }
-    if c == "." { push(tokens { type: "DOT" value: "." }) i = i + 1 continue }
+    if c == "." {
+      if i + 1 < srcLen && charAt(source i + 1) == "." {
+        push(tokens { type: "RANGE" value: ".." }) i = i + 2 continue
+      }
+      push(tokens { type: "DOT" value: "." }) i = i + 1 continue
+    }
     if c == "," { push(tokens { type: "COMMA" value: "," }) i = i + 1 continue }
     if c == ";" { push(tokens { type: "SEMICOLON" value: ";" }) i = i + 1 continue }
 
@@ -781,15 +788,45 @@ fn isSimpleMatchSubject(e) {
   return false
 }
 
+/**
+ * 模式解析：最低优先级是**或模式** `p1 | p2 | ...`。
+ * 解释器侧对应 `parseOrPattern`（它同时接受 PIPE 与 BITOR；种子的词法器只产出 BITOR）。
+ */
 fn parseMatchPattern() {
+  left = parseMatchPrimaryPattern()
+  while pPeek().type == "BITOR" {
+    pAdvance()
+    right = parseMatchPrimaryPattern()
+    left = { kind: "or" patterns: [left, right] }
+  }
+  return left
+}
+
+fn parseMatchPrimaryPattern() {
   t = pPeek()
-  if t.type == "NUMBER" { pAdvance() return { kind: "number" value: t.value } }
+  if t.type == "NUMBER" {
+    pAdvance()
+    // 范围模式 `lo..hi`（**含两端**，与解释器 `inclusive: true` 一致）。
+    // 结束端必须是数字字面量 —— 否则报错退出，不静默降级。
+    if pPeek().type == "RANGE" {
+      pAdvance()
+      e = pPeek()
+      if e.type != "NUMBER" {
+        print("Parse error: expected a number after '..' in match range")
+        exit(1)
+      }
+      pAdvance()
+      return { kind: "range" start: t.value end: e.value }
+    }
+    return { kind: "number" value: t.value }
+  }
   if t.type == "STRING" { pAdvance() return { kind: "string" value: t.value } }
   if t.type == "TRUE" { pAdvance() return { kind: "bool" value: "true" } }
   if t.type == "FALSE" { pAdvance() return { kind: "bool" value: "false" } }
   if t.type == "IDENT" && t.value == "_" { pAdvance() return { kind: "wildcard" value: "_" } }
-  // 不支持的模式（范围 / 守卫 / 解构 / 或模式 / 负数——解释器同样拒绝负数模式）：
-  // 直接报错退出，**不要**静默降级成通配，否则会生成"能编过但语义错误"的代码。
+  // 仍不支持：解构模式（数组/对象）、类型模式 `x is T`、标识符绑定、负数模式
+  // （解释器同样拒绝负数模式）。直接报错退出，**不要**静默降级成通配，
+  // 否则会生成"能编过但语义错误"的代码。
   print("Parse error: unsupported match pattern " + t.type + " (" + t.value + ")")
   exit(1)
   return { kind: "wildcard" value: "_" }
@@ -806,9 +843,17 @@ fn parseMatchExpr() {
   cases = []
   while pPeek().type != "RBRACE" && pPeek().type != "EOF" {
     pat = parseMatchPattern()
+    // 守卫：`<pattern> if <cond> => <body>`（解释器 parseMatchCase 用 matchText('if')）。
+    // 解释器在**绑定环境建立之前**求值 guard，所以 guard 里看不到模式绑定 ——
+    // 与种子一致（种子本来也不支持标识符绑定）。
+    guard = null
+    if pPeek().type == "IF" {
+      pAdvance()
+      guard = parseExpr()
+    }
     pExpect("ARROW")
     body = parseExpr()
-    push(cases { pattern: pat body: body })
+    push(cases { pattern: pat guard: guard body: body })
   }
   pExpect("RBRACE")
   return { type: "Match" subject: subj cases: cases }
@@ -1325,6 +1370,48 @@ fn gCIntExpr(expr: any) {
   return null
 }
 
+/**
+ * 把一个 match 模式编译成**返回 SlValue 布尔**的 C 表达式（供嵌套三元链当条件用）。
+ *
+ * 返回值约定与 `sl_v_eq` 一致（SlValue 结构体，不是 C 标量），调用方统一
+ * `sl_to_bool(...)` 取真值 —— 与 if 条件的既有写法保持一致。
+ *
+ * 组合子直接用 `sl_v_and` / `sl_v_or`（**函数调用**）：这里两个操作数都是无副作用的
+ * 纯表达式（主体已由 isSimpleMatchSubject 保证是标识符/字面量），所以不存在
+ * 「急切求值让护栏失效」的问题（对比 docs/CLC_CODEGEN_FIXES.md §9 的 `&&` 缺陷）。
+ */
+fn gMatchCond(pat: any subj: any) {
+  if pat.kind == "wildcard" { return "sl_bool(1)" }
+  if pat.kind == "number" {
+    if includes(pat.value ".") { return "sl_v_eq(" + subj + ", sl_dbl(" + pat.value + "))" }
+    return "sl_v_eq(" + subj + ", sl_int(" + pat.value + "))"
+  }
+  if pat.kind == "string" {
+    return "sl_v_eq(" + subj + ", sl_str(\"" + escapeCStr(pat.value) + "\"))"
+  }
+  if pat.kind == "bool" {
+    if pat.value == "true" { return "sl_v_eq(" + subj + ", sl_bool(1))" }
+    return "sl_v_eq(" + subj + ", sl_bool(0))"
+  }
+  if pat.kind == "range" {
+    lo = "sl_int(" + pat.start + ")"
+    hi = "sl_int(" + pat.end + ")"
+    if includes(pat.start ".") { lo = "sl_dbl(" + pat.start + ")" }
+    if includes(pat.end ".") { hi = "sl_dbl(" + pat.end + ")" }
+    return "sl_v_in_range(" + subj + ", " + lo + ", " + hi + ")"
+  }
+  if pat.kind == "or" {
+    acc = gMatchCond(pat.patterns[0] subj)
+    j = 1
+    while j < len(pat.patterns) {
+      acc = "sl_v_or(" + acc + ", " + gMatchCond(pat.patterns[j] subj) + ")"
+      j = j + 1
+    }
+    return acc
+  }
+  return "sl_bool(0)"
+}
+
 fn gCExpr(expr: any) {
   if expr.type == "NumberLiteral" {
     v = expr.value
@@ -1496,27 +1583,19 @@ fn gCExpr(expr: any) {
       c = expr.cases[i]
       pat = c.pattern
       body = "(" + gCExpr(c.body) + ")"
-      if pat.kind == "wildcard" {
+      // 只有「通配 **且没有守卫**」才是真正的兜底分支，可以直接替换 chain。
+      // 带守卫的通配（`_ if cond => ...`）仍要判条件，条件不成立时应继续落到后面的
+      // case（解释器就是 `continue`），最终走到 sl_rt_no_match()。
+      if pat.kind == "wildcard" && c.guard == null {
         chain = body
       } else {
-        cond = "sl_v_eq(" + subj + ", sl_null())"
-        if pat.kind == "number" {
-          if includes(pat.value ".") {
-            cond = "sl_v_eq(" + subj + ", sl_dbl(" + pat.value + "))"
-          } else {
-            cond = "sl_v_eq(" + subj + ", sl_int(" + pat.value + "))"
-          }
-        } else if pat.kind == "string" {
-          cond = "sl_v_eq(" + subj + ", sl_str(\"" + escapeCStr(pat.value) + "\"))"
-        } else if pat.kind == "bool" {
-          if pat.value == "true" {
-            cond = "sl_v_eq(" + subj + ", sl_bool(1))"
-          } else {
-            cond = "sl_v_eq(" + subj + ", sl_bool(0))"
-          }
+        cond = gMatchCond(pat subj)
+        if c.guard != null {
+          // 模式条件与守卫取合取。guard 是普通表达式，走 gCExpr。
+          cond = "sl_v_and(" + cond + ", " + gCExpr(c.guard) + ")"
         }
-        // 三元运算符的条件必须是**标量**，而 sl_v_eq 返回 SlValue 结构体 —— 与 if 条件
-        // 的既有写法一致，统一用 sl_to_bool(...) 取值。
+        // 三元运算符的条件必须是**标量**，而 sl_v_eq / sl_v_and 返回 SlValue 结构体 ——
+        // 与 if 条件的既有写法一致，统一用 sl_to_bool(...) 取值。
         chain = "(sl_to_bool(" + cond + ") ? " + body + " : " + chain + ")"
       }
       i = i - 1
@@ -2147,6 +2226,9 @@ fn gCollectVars(stmts: [any] vars: set) {
 fn hasSideEffectCall(expr: any) {
   if expr.type == "Match" {
     for c in expr.cases {
+      // 守卫也是表达式，可能有副作用 —— 漏掉它会把不纯函数误判为纯，
+      // 进而错误地自动记忆化（副作用只会跑一次）。
+      if c.guard != null && hasSideEffectCall(c.guard) { return true }
       if hasSideEffectCall(c.body) { return true }
     }
     return false
@@ -2248,6 +2330,7 @@ fn hasCallTo(expr: any funcName) {
   }
   if expr.type == "Match" {
     for c in expr.cases {
+      if c.guard != null && hasCallTo(c.guard funcName) { return true }
       if hasCallTo(c.body funcName) { return true }
     }
     return false

@@ -2765,6 +2765,21 @@ static SlValue sl_v_ge(SlValue a, SlValue b) {
     return sl_bool(sl_to_int(a) >= sl_to_int(b));
 }
 
+/**
+ * 范围模式 `lo..hi`（含两端），专供 match 使用。
+ *
+ * 与直接拼 `sl_v_ge(v, lo) && sl_v_le(v, hi)` 的区别是**类型门槛**：
+ * 解释器里范围模式写的是
+ *     `if (value.type === 'number') { num >= start && num <= end }`
+ * 字符串**不参与**范围匹配 —— `match "b" { "a".."z" => ... }` 不成立。
+ * 而 `sl_v_ge` / `sl_v_le` 对两个字符串会退化成**字符串比较**，
+ * 于是 `"b"` 会落进 `"a".."z"` —— 与解释器不一致。这里显式挡住非数值类型。
+ */
+static SlValue sl_v_in_range(SlValue v, SlValue lo, SlValue hi) {
+    if (v.type != SL_INT && v.type != SL_DBL) return sl_bool(0);
+    return sl_bool(sl_to_dbl(v) >= sl_to_dbl(lo) && sl_to_dbl(v) <= sl_to_dbl(hi));
+}
+
 static SlValue sl_v_not(SlValue a) { return sl_bool(!sl_to_bool(a)); }
 
 static SlValue sl_v_and(SlValue a, SlValue b) { return sl_bool(sl_to_bool(a) && sl_to_bool(b)); }

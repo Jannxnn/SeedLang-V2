@@ -61,16 +61,17 @@
 
 ```
 === 自举链（stageB 再编 clc_cli_full.seed） ===
-  gen 2: C=222931  gcc=ok  fixed-point=no
-  gen 3: C=222554  gcc=ok  fixed-point=no
-  gen 4: C=222554  gcc=ok  fixed-point=YES
+  gen 2: C=227308  gcc=ok  fixed-point=no
+  gen 3: C=226951  gcc=ok  fixed-point=no
+  gen 4: C=226951  gcc=ok  fixed-point=YES
   -> 达到不动点（本代生成的 C 与上一代逐字节相同）
 --- 不动点编译器的行为验收（对签入编译器）---
   可对比 13 例，stdout 相同 13/13
 ```
 
 > `C=` 的数值随生成 C 的写法变化（例如把 `sl_v_and(a, b)` 展开成短路形式就会变大；
-> 逻辑运算符改用 GNU 语句表达式后又从 `C=210046` 涨到 `C=222554`），
+> 逻辑运算符改用 GNU 语句表达式后又从 `C=210046` 涨到 `C=222554`，
+> match 模式补齐后到 `C=226951`），
 > **它不是基准**；判断只看 `fixed-point=YES`。
 
 > 达成这一点的关键是 `tools/clc/sl_runtime.h` 的 `sl_to_str` 缺陷：

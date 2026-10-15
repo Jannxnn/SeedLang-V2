@@ -131,7 +131,7 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 | P2 | `try/catch/throw` 错误处理 | 🟡 部分：**切片 1** 已可用 —— `throw expr` + `try { } catch(e) { }`（setjmp/longjmp 实现）；catch 绑定抛出值的**字符串形式**，未捕获时写 stderr + `exit(1)`（与解释器一致）；**不支持 `finally`**（解释器里 finally 块同样不执行）。验收：`npm run verify:clc-feature` |
 | P2 | `import/export` 模块系统 | ⬜ 计划中 |
 | P3 | `class` 类定义与继承 | ✅ **已支持** —— 构造（`init`）、字段、**方法分派**、`extends` **继承**、`super(...)` 构造转发、`super.m()` 父方法调用全部可用，并与解释器语义对齐。种子走动态 map 模型（方法表存进实例 map，`sl_v_call_method` 分派；`super` 在编译期解析到具体类）。验收：`npm run verify:clc-feature class`（12 条探针**全部 PASS**）；详见 `docs/CLC_CLASS_STATUS.md` |
-| P3 | `match` 模式匹配 | 🟡 部分：**切片 1** 已可用 —— 字面量模式（数字/字符串/布尔）+ 通配 `_`，含「无匹配项抛运行时错误」；范围 `1..10` / 守卫 `when` / 解构 / 或模式未实现。验收：`npm run verify:clc-feature` |
+| P3 | `match` 模式匹配 | 🟡 大部分可用：字面量（数字/字符串/布尔）+ 通配 `_` + **范围 `1..10`（含两端）** + **或模式 `1 \| 3 \| 5`** + **守卫 `<pattern> if <cond>`**，含「无匹配项抛运行时错误」。**未实现**：解构（数组/对象）、类型模式、标识符绑定。验收：`npm run verify:clc-feature match`（15 条探针） |
 | P3 | `generics` 泛型 | ⬜ 计划中 |
 
 > **已修复的 CLC 代码生成缺陷（2026-10-15）**：本轮修掉 4 条，均见 `docs/CLC_CODEGEN_FIXES.md`。

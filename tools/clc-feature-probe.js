@@ -110,6 +110,40 @@ const PROBES = {
       expectError: 'No matching pattern found',
       src: 'x = 9\nr = match x {\n  1 => "one"\n}\nprint(r)',
     },
+    // ---- 切片 2：范围模式 / 或模式 / 守卫（2026-10-15 补齐）----
+    {
+      name: 'match-range',
+      src: 'x = 5\nr = match x {\n  1..3 => "low"\n  4..6 => "mid"\n  _ => "high"\n}\nprint(r)',
+    },
+    {
+      // 范围**含两端**（解释器 `inclusive: true`）：1 和 3 都要落进 `1..3`。
+      name: 'match-range-inclusive',
+      src: 'a = 1\nb = 3\nc = 4\nprint(match a {\n  1..3 => "in"\n  _ => "out"\n})\nprint(match b {\n  1..3 => "in"\n  _ => "out"\n})\nprint(match c {\n  1..3 => "in"\n  _ => "out"\n})',
+    },
+    {
+      name: 'match-or',
+      src: 'y = 3\ns = match y {\n  1 | 3 | 5 => "odd"\n  _ => "even"\n}\nprint(s)',
+    },
+    {
+      // 或模式里嵌范围（`gMatchCond` 递归生成）。
+      name: 'match-or-range',
+      src: 'n = 10\ns = match n {\n  0 => "zero"\n  1..5 | 9..12 => "in-set"\n  _ => "out"\n}\nprint(s)',
+    },
+    {
+      name: 'match-guard-wildcard',
+      src: 'z = 7\nt = match z {\n  1..5 => "small"\n  _ if z > 5 => "big"\n}\nprint(t)',
+    },
+    {
+      // 守卫不成立时要**继续看后面的 case**（解释器是 `continue`），不能直接兜底。
+      name: 'match-guard-fallthrough',
+      src: 'w = 2\nu = match w {\n  1..9 if w > 5 => "big-range"\n  1..9 => "small-range"\n  _ => "other"\n}\nprint(u)',
+    },
+    {
+      // 类型门槛：范围模式只对 number 生效（解释器 `value.type === 'number'`）。
+      // 字符串 `"5"` 不该落进 `1..10` —— 若直接拼 sl_v_ge/sl_v_le 会退化成数值转换而误匹配。
+      name: 'match-range-type-gate',
+      src: 'sv = "5"\nr = match sv {\n  1..10 => "num-in-range"\n  _ => "not-num"\n}\nprint(r)',
+    },
   ],
   try: [
     {
@@ -157,9 +191,9 @@ const PROBES = {
       name: 'class-ctor-field',
       src: 'class Box {\n  init(v) {\n    this.v = v\n  }\n}\nb = Box(7)\nprint(b.v)',
     },
-    // ---- 构造/字段/方法分派已实现；继承与 super 仍是「已知缺口」
-    //      （详见 docs/CLC_CLASS_STATUS.md）。
-    //      缺口一旦被填上，探针会打印 FIXED? 并让整个工具 FAIL —— 提醒移除这里的 knownGap。
+    // ---- class 现已完整：构造 / 字段 / 方法分派 / 继承 / super（详见 docs/CLC_CLASS_STATUS.md）。
+    //      这些条目曾经标着 knownGap —— 缺口被填上时探针会打印 FIXED? 并让整个工具 FAIL，
+    //      提醒摘掉标记；现在已全部转正为普通断言。
     {
       name: 'class-method-call',
       src: 'class Point {\n  init(x y) {\n    this.x = x\n    this.y = y\n  }\n  sumSquare() {\n    return this.x * this.x + this.y * this.y\n  }\n}\np = Point(3 4)\nprint(p.sumSquare())',
