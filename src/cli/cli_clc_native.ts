@@ -17,19 +17,28 @@ export type ClcNativeCompileOptions = {
   clcSubsystem?: 'windows' | 'console';
 };
 
-/** MinGW Win32 link flags as argv items (empty when no subsystem requested). */
+/**
+ * 控制台程序同样需要 advapi32（注册表）/ shell32（ShellExecute）：
+ * `win32.regSubKeyCount` 等内建在控制台与 GUI 两种子系统下都可用。
+ * 非 Windows 平台不追加（这些库在 Linux/macOS 上不存在）。
+ */
+const CLC_CONSOLE_EXTRA_LIBS = ['-ladvapi32', '-lshell32'];
+
+/** MinGW Win32 link flags as argv items (registry/shell libs even without a subsystem). */
 function mingwLinkArgs(opt: ClcNativeCompileOptions): string[] {
-  if (!opt.clcSubsystem) return [];
+  if (!opt.clcSubsystem) {
+    return process.platform === 'win32' ? [...CLC_CONSOLE_EXTRA_LIBS] : [];
+  }
   return getClcWin32GccLinkSuffix(opt.clcSubsystem);
 }
 
 /** MSVC `/link …` tail as argv items. Mirrors the historical shell-string behavior. */
 function msvcLinkArgs(opt: ClcNativeCompileOptions): string[] {
-  if (!opt.clcSubsystem) return ['/link'];
+  if (!opt.clcSubsystem) return ['/link', 'advapi32.lib', 'shell32.lib'];
   if (opt.clcSubsystem === 'windows') {
     return ['/link', '/SUBSYSTEM:WINDOWS', ...getClcWin32MsvcLinkLibs().split(/\s+/).filter(Boolean)];
   }
-  return ['/link', '/SUBSYSTEM:CONSOLE'];
+  return ['/link', '/SUBSYSTEM:CONSOLE', 'advapi32.lib', 'shell32.lib'];
 }
 
 /** Source list as argv items: generated `.c` plus Win32 runtime when subsystem windows. */
@@ -83,6 +92,29 @@ type CompilerCandidate = {
 const COMPILE_TIMEOUT_MS = 300000;
 const RUN_TIMEOUT_MS = 30000;
 const MAX_BUFFER = 64 * 1024 * 1024;
+
+/**
+ * 从 `execFileSync` 抛出的错误里取出编译器的诊断文本。
+ *
+ * 优先只留 `error:` 行 —— 首行常常只是 `dllimport` 之类的 warning，
+ * 会让人误以为失败原因是它（实测 diff 工具的报告就踩过这个坑）。
+ */
+function compilerDiagnostics(err: any, maxLines = 20): string {
+  const raw = [err?.stderr, err?.stdout]
+    .map((b) => (b ? String(b) : ''))
+    .filter(Boolean)
+    .join('\n');
+  const lines = raw.split('\n').map((l) => l.trimEnd()).filter(Boolean);
+  if (lines.length === 0) return '';
+  const errs = lines.filter((l) => /error[: ]/i.test(l));
+  const shown = errs.length > 0 ? errs : lines;
+  const head = shown.slice(0, maxLines);
+  if (shown.length > maxLines) head.push(`   … 另有 ${shown.length - maxLines} 条诊断`);
+  return head.join('\n');
+}
+
+/** 一次编译尝试的结果。`missing` = 编译器根本起不来；`failed` = 跑了但拒绝了代码。 */
+type CompileAttempt = { name: string; kind: 'missing' | 'failed'; diagnostics: string };
 
 /**
  * After writing CLC `.c`, try local gcc / cl / gcc / clang / tcc to produce `exePath` and run once.
@@ -183,7 +215,18 @@ export function runClcNativeCompile(
     });
   }
 
-  let compiled = false;
+  /**
+   * 编译器回退链。
+   *
+   * ⚠️ 这里**不能**像以前那样 `catch {}` 空吞 —— 那会造成两个静默失败：
+   *   ① 生成的 C 有语法/类型错时所有编译器都拒绝，却打印
+   *      "(Install cl, gcc, clang, or tcc…)" —— 把"代码生成有 bug"误导成"没装编译器"；
+   *   ② gcc 拒绝但 tcc 通过时，用户拿到二进制、**完全不知道 gcc 认为这份代码是错的**。
+   *      tcc 语法更宽松；实测 299 个语料里有 175 个 gcc 编不过。
+   * 所以这里记录每次尝试的结果，并在降级到更宽松的编译器时**主动警告**。
+   */
+  const attempts: CompileAttempt[] = [];
+  let compiledWith: CompilerCandidate | null = null;
   for (const compiler of compilers) {
     try {
       execFileSync(compiler.exe, compiler.args, {
@@ -192,23 +235,67 @@ export function runClcNativeCompile(
         timeout: COMPILE_TIMEOUT_MS,
         maxBuffer: MAX_BUFFER,
       });
-      console.log(`   Native: ${exePath} (${compiler.name})`);
-      compiled = true;
+      compiledWith = compiler;
       break;
-    } catch {
-      /* try next */
+    } catch (err: any) {
+      const code = err?.code;
+      const missing = code === 'ENOENT' || code === 'EACCES' || code === 'EPERM';
+      attempts.push({
+        name: compiler.name,
+        kind: missing ? 'missing' : 'failed',
+        diagnostics: missing ? '' : compilerDiagnostics(err),
+      });
     }
   }
 
+  /** 真正跑起来了却拒绝这份代码的编译器（`missing` 的不算 —— 那是"没装"，不是"代码错"）。 */
+  const rejected = attempts.filter((a) => a.kind === 'failed');
+  const printRejections = (log: (s: string) => void) => {
+    for (const a of rejected) {
+      log(`  [${a.name}]`);
+      if (a.diagnostics) log(a.diagnostics.split('\n').map((l) => `     ${l}`).join('\n'));
+    }
+  };
+
   const requireNative =
     Boolean(options.clcRequireNative) || process.env.SEED_CLC_REQUIRE_NATIVE === '1';
-  if (!compiled) {
-    console.log(`   (Install cl, gcc, clang, or tcc to compile to native binary)`);
+  /** 严格构建：只要"被拒绝过"，即使最终降级编译成功也算失败。 */
+  const strictBuild = process.env.SEED_CLC_STRICT_BUILD === '1';
+
+  if (compiledWith) {
+    console.log(`   Native: ${exePath} (${compiledWith.name})`);
+    /**
+     * 降级警告：有编译器**拒绝**了这份代码，却靠更宽松的编译器通过了。
+     * 这几乎总是"生成的 C 有缺陷"的信号 —— 必须说出来，否则问题永远藏着。
+     */
+    if (rejected.length > 0) {
+      console.log(`   ⚠ ${rejected.map((a) => a.name).join(' / ')} 拒绝了这份代码，已降级用 ${compiledWith.name} 通过：`);
+      printRejections((s) => console.log(s));
+      console.log('     （生成代码很可能有缺陷；设 SEED_CLC_STRICT_BUILD=1 可让这种情况直接失败）');
+    }
+  } else {
+    if (rejected.length > 0) {
+      // 有编译器**确实跑起来了** —— 所以问题不是"没装编译器"，而是生成的 C 编不过。
+      console.error('CLC: 生成的 C 无法编译 —— 不是缺少编译器（下列编译器都跑起来了但拒绝了它）：');
+      printRejections((s) => console.error(s));
+    } else {
+      console.log('   (Install cl, gcc, clang, or tcc to compile to native binary)');
+    }
     if (requireNative) {
       console.error('CLC: --clc-require-native / SEED_CLC_REQUIRE_NATIVE: no C compiler succeeded (exit 3)');
       process.exit(3);
     }
-  } else {
+  }
+  /**
+   * 严格构建：只要**有编译器跑起来并拒绝了这份代码**，就算失败 ——
+   * 无论最终是降级编译成功，还是全军覆没。这是把"静默降级"变成"显式失败"的开关，
+   * 适合放进 CI（`SEED_CLC_STRICT_BUILD=1`）。
+   */
+  if (strictBuild && rejected.length > 0) {
+    console.error('CLC: SEED_CLC_STRICT_BUILD=1 且存在拒绝该代码的编译器（exit 4）');
+    process.exit(4);
+  }
+  if (compiledWith) {
     try {
       /** 产物同样可能需要编译器目录下的运行时 DLL（libgcc 等），一并注入。 */
       const runEnv: NodeJS.ProcessEnv = { ...(gccEnv || process.env) };

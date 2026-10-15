@@ -44,8 +44,10 @@ export const CLC_WIN32_ENTRY_W_WINMAIN = 'wWinMain';
 const GCC_WIN32_GUI_FLAGS = ['-mwindows', '-municode'] as const;
 const GCC_WIN32_CONSOLE_FLAGS = ['-mconsole', '-municode'] as const;
 
-/** Typical Win32 libs for a minimal window + GDI path (winmm: timeBeginPeriod/timeEndPeriod in sl_win32_rt.c). */
-export const CLC_WIN32_LIBS_MINGW = ['user32', 'gdi32', 'comdlg32', 'winmm'] as const;
+/** Typical Win32 libs for a minimal window + GDI path (winmm: timeBeginPeriod/timeEndPeriod in sl_win32_rt.c).
+ *  advapi32: 注册表（win32.regSubKeys / regGetString / regDeleteKey / regDeleteValue）
+ *  shell32:  ShellExecute（win32.shellExec） */
+export const CLC_WIN32_LIBS_MINGW = ['user32', 'gdi32', 'comdlg32', 'winmm', 'advapi32', 'shell32'] as const;
 
 /** MinGW-style -l flags (order may matter for some toolchains). */
 export function getClcWin32MingwLibFlags(): string[] {

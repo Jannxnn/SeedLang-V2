@@ -482,6 +482,48 @@ uint32_t *sl_win32_pixel_buffer(int *out_w, int *out_h)
 
 void *sl_win32_hwnd(void) { return (void *)g_hwnd; }
 
+/**
+ * 无头截图：把当前帧缓冲写成 32bpp BMP。
+ *
+ * 由环境变量 `SEED_WIN32_DUMP_BMP` 指定输出路径，在自动关闭计时器触发时写一次
+ * （配合 `SEED_WIN32_AUTOCLOSE=1` / `SEED_WIN32_AUTOCLOSE_MS`）。
+ * 用途：GUI 程序在 CI / 无显示器环境下也能留下**可核对**的渲染产物 ——
+ * 否则"窗口起来了没有、画对没有"只能靠人眼看。
+ *
+ * 帧缓冲是 top-down BGRA，BMP 是 bottom-up，逐行倒序写出。
+ */
+static void sl_win32_dump_bmp(const char *path)
+{
+  if (!path || !g_pixels || g_fb_w <= 0 || g_fb_h <= 0) return;
+  FILE *f = fopen(path, "wb");
+  if (!f) return;
+  unsigned int rowBytes = (unsigned int)g_fb_w * 4u;
+  unsigned int imgSize = rowBytes * (unsigned int)g_fb_h;
+  unsigned char hdr[54];
+  unsigned int fileSize = 54u + imgSize;
+  unsigned int off = 54u;
+  unsigned int hdrSize = 40u;
+  unsigned int xppm = 2835u, yppm = 2835u;
+  int w = g_fb_w, h = g_fb_h;
+  unsigned short planes = 1, bpp = 32;
+  memset(hdr, 0, sizeof(hdr));
+  hdr[0] = 'B'; hdr[1] = 'M';
+  memcpy(hdr + 2, &fileSize, 4);
+  memcpy(hdr + 10, &off, 4);
+  memcpy(hdr + 14, &hdrSize, 4);
+  memcpy(hdr + 18, &w, 4);
+  memcpy(hdr + 22, &h, 4);
+  memcpy(hdr + 26, &planes, 2);
+  memcpy(hdr + 28, &bpp, 2);
+  memcpy(hdr + 34, &imgSize, 4);
+  memcpy(hdr + 38, &xppm, 4);
+  memcpy(hdr + 42, &yppm, 4);
+  fwrite(hdr, 1, 54, f);
+  for (int y = g_fb_h - 1; y >= 0; y--)
+    fwrite(g_pixels + (size_t)y * (size_t)g_fb_w, 1, (size_t)rowBytes, f);
+  fclose(f);
+}
+
 void sl_win32_set_window_title_utf8(const char *utf8)
 {
   HWND h = g_hwnd;
@@ -701,8 +743,13 @@ static LRESULT CALLBACK SlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     g_mouse_wheel += (int)(short)HIWORD(wParam);
     return 0;
   case WM_TIMER:
-    if (wParam == SL_WIN32_TIMER_AUTOCLOSE && sl_win32_autoclose_enabled())
+    if (wParam == SL_WIN32_TIMER_AUTOCLOSE && sl_win32_autoclose_enabled()) {
+      /* 自动关闭前留一张截图，供 CI / 无显示器环境核对渲染结果。 */
+      char bmpPath[512];
+      DWORD bn = GetEnvironmentVariableA("SEED_WIN32_DUMP_BMP", bmpPath, sizeof(bmpPath));
+      if (bn > 0 && bn < sizeof(bmpPath)) sl_win32_dump_bmp(bmpPath);
       PostQuitMessage(0);
+    }
     return 0;
   case WM_PAINT: {
     PAINTSTRUCT ps;

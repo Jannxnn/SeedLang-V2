@@ -1,0 +1,270 @@
+// SeedLang 原生「已安装程序浏览器」—— Geek Uninstaller 的核心功能
+// 构建：npm run compile:uninstall-browser
+// 依赖 win32 注册表 / shellExec 能力。
+//
+// 加载循环写在**顶层**不是风格问题：函数内 `push(全局数组, 函数局部变量)` 的类型
+// 推断曾经失效（数组被建成 i32 快路径而 push 是装箱的，静默出错）。该缺陷已修
+// （inferArrayElemTypesFromPush 现在会回退查 funcLocalVarTypes），此处保持顶层写法
+// 以便与解释器路径逐行对照。
+ROOT = "HKLM"
+BASE = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+
+names = []
+cmds = []
+view = []
+sel = 0
+top = 0
+msg = ""
+query = ""
+dirty = 1
+
+ROWS = 17
+ROW_H = 21
+LIST_Y = 30
+DETAIL_Y = 394
+MSG_Y = 432
+HINT_Y = 460
+
+BG = 4280163870
+HEADER_BG = 4281150768
+SEL_BG = 4278798193
+C_TEXT = 4291611852
+C_WHITE = 4294967295
+C_ACCENT = 4283351472
+C_GRAY = 4286611584
+C_RED = 4294215537
+
+fn cut(s n) {
+    if len(s) > n {
+        return substring(s, 0, n) + "..."
+    }
+    return s
+}
+
+fn clampView() {
+    if sel < 0 {
+        sel = 0
+    }
+    if sel > len(view) - 1 {
+        sel = len(view) - 1
+    }
+    if sel < top {
+        top = sel
+    }
+    if sel > top + ROWS - 1 {
+        top = sel - ROWS + 1
+    }
+    if top < 0 {
+        top = 0
+    }
+}
+
+// ---------------- 按键表：A-Z / 0-9 / Backspace ----------------
+kcodes = []
+k = 0
+while k < 26 {
+    push(kcodes, 65 + k)
+    k = k + 1
+}
+k = 0
+while k < 10 {
+    push(kcodes, 48 + k)
+    k = k + 1
+}
+push(kcodes, 8)
+
+prevKeys = []
+k = 0
+while k < len(kcodes) {
+    push(prevKeys, 0)
+    k = k + 1
+}
+CHARMAP = "abcdefghijklmnopqrstuvwxyz0123456789"
+KBACK = len(kcodes) - 1
+
+// ---------------- 加载已安装程序 ----------------
+t0 = win32.perfMillis()
+total = win32.regSubKeyCount(ROOT, BASE)
+i = 0
+while i < total {
+    kk = win32.regSubKeyAt(ROOT, BASE, i)
+    if kk != null {
+        p = BASE + "\\" + kk
+        nm = win32.regGetString(ROOT, p, "DisplayName")
+        if nm != null {
+            push(names, nm)
+            us = win32.regGetString(ROOT, p, "UninstallString")
+            if us == null {
+                us = ""
+            }
+            push(cmds, us)
+        }
+    }
+    i = i + 1
+}
+elapsed = win32.perfMillis() - t0
+msg = "loaded " + toString(len(names)) + " programs in " + toString(elapsed) + " ms"
+
+prevEnter = 0
+prevEsc = 0
+pending = 0
+quit = 0
+frames = 0
+
+while win32.pollEvents() {
+    // ---------------- 搜索输入（逐键边沿检测）----------------
+    ki = 0
+    while ki < len(kcodes) {
+        down = win32.isKeyDown(kcodes[ki])
+        if down == 1 && prevKeys[ki] == 0 {
+            if ki == KBACK {
+                if len(query) > 0 {
+                    query = substring(query, 0, len(query) - 1)
+                }
+            } else {
+                query = query + substring(CHARMAP, ki, ki + 1)
+            }
+            dirty = 1
+        }
+        prevKeys[ki] = down
+        ki = ki + 1
+    }
+
+    // ---------------- 导航 ----------------
+    if win32.isKeyDown(win32.VK_DOWN) {
+        sel = sel + 1
+    }
+    if win32.isKeyDown(win32.VK_UP) {
+        sel = sel - 1
+    }
+    if win32.isKeyDown(win32.VK_SPACE) {
+        sel = sel + ROWS
+    }
+    if win32.isKeyDown(win32.VK_1) {
+        sel = 0
+        top = 0
+    }
+
+    esc = win32.isKeyDown(win32.VK_ESCAPE)
+    if esc == 1 && prevEsc == 0 {
+        if len(query) > 0 {
+            query = ""
+            dirty = 1
+            msg = "filter cleared"
+        } else {
+            quit = 1
+        }
+    }
+    prevEsc = esc
+
+    // ---------------- 过滤 ----------------
+    if dirty == 1 {
+        dirty = 0
+        view = []
+        q = lower(query)
+        vi = 0
+        while vi < len(names) {
+            // 先落到临时变量：内联写成 includes(lower(names[vi]), q) 时
+            // 实参类型推不出来，会被降成数组版 sl_arr_includes。
+            nmx = lower(names[vi])
+            if includes(nmx, q) {
+                push(view, vi)
+            }
+            vi = vi + 1
+        }
+        sel = 0
+        top = 0
+    }
+    clampView()
+
+    // ---------------- 启动卸载（两段确认）----------------
+    r = win32.isKeyDown(win32.VK_RETURN)
+    if r == 1 && prevEnter == 0 {
+        if len(view) > 0 {
+            cur = view[sel]
+            if cmds[cur] == "" {
+                msg = "this entry has no UninstallString"
+                pending = 0
+            } else {
+                if pending == 1 {
+                    rc = win32.shellExec(cmds[cur])
+                    msg = "launched uninstaller (rc=" + toString(rc) + ")"
+                    pending = 0
+                } else {
+                    pending = 1
+                    msg = "PRESS ENTER AGAIN to run: " + cut(cmds[cur], 40)
+                }
+            }
+        }
+    }
+    prevEnter = r
+
+    // ---------------- 绘制 ----------------
+    win32.clear(BG)
+
+    win32.fillRect(0 0 640 26 HEADER_BG)
+    win32.drawText(10 5 C_WHITE "Installed programs")
+    if len(query) > 0 {
+        win32.drawText(170 5 C_ACCENT "filter: " + cut(query, 30) + "_")
+    }
+    win32.drawText(520 5 C_ACCENT toString(len(view)) + "/" + toString(len(names)))
+
+    i = 0
+    while i < ROWS {
+        vi2 = top + i
+        if vi2 >= len(view) {
+            i = ROWS
+        } else {
+            idx = view[vi2]
+            y = LIST_Y + i * ROW_H
+            if vi2 == sel {
+                win32.fillRect(4 y 632 ROW_H - 1 SEL_BG)
+            }
+            col = C_TEXT
+            if cmds[idx] == "" {
+                col = C_GRAY
+            }
+            if vi2 == sel {
+                col = C_WHITE
+            }
+            win32.drawText(12 y + 4 col cut(names[idx], 74))
+            i = i + 1
+        }
+    }
+
+    win32.fillRect(0 386 640 1 HEADER_BG)
+
+    if len(view) > 0 {
+        cur2 = view[sel]
+        win32.drawText(10 DETAIL_Y C_ACCENT cut(names[cur2], 74))
+        if cmds[cur2] == "" {
+            win32.drawText(10 DETAIL_Y + 18 C_GRAY "no uninstaller registered")
+        } else {
+            win32.drawText(10 DETAIL_Y + 18 C_TEXT "uninstall: " + cut(cmds[cur2], 64))
+        }
+        win32.drawText(556 DETAIL_Y C_GRAY toString(sel + 1) + " / " + toString(len(view)))
+    } else {
+        win32.drawText(10 DETAIL_Y C_RED "no match for \"" + cut(query, 50) + "\"")
+    }
+
+    if pending == 1 {
+        win32.drawText(10 MSG_Y C_RED msg)
+    } else {
+        win32.drawText(10 MSG_Y C_ACCENT msg)
+    }
+
+    win32.drawText(10 HINT_Y C_GRAY "type=filter  backspace=del  up/down  space=page  enter=uninstall  esc=clear/quit")
+
+    win32.present()
+
+    frames = frames + 1
+    if frames == 2 {
+        win32.setWindowTitle("SeedLang Uninstall Browser - " + toString(len(names)) + " programs")
+    }
+    if quit == 1 {
+        break
+    }
+}
+
+print("listed " + toString(len(names)) + " of " + toString(total) + " registry entries in " + toString(elapsed) + " ms")
+print("first entry: " + names[0])

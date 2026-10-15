@@ -56,6 +56,9 @@ Dev Tools:
   --acae-diagnostics  With compile-c: ACAE loop-tier notes in C header + stderr
   --acae-fuse    With compile-c: merge consecutive identical for-in range(...) (conservative)
   (CLC env: SEED_CLC_STRICT=1, SEED_CLC_REQUIRE_NATIVE=1; same as flags above)
+  (CLC env: SEED_CLC_STRICT_BUILD=1 — exit 4 if any compiler ran but *rejected* the
+   generated C, even when a more permissive compiler later accepted it. Use in CI to
+   catch silently-degraded output; default keeps the historical fallback behavior.)
 
 Debug Options:
   --debug        Enable debug mode
