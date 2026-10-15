@@ -122,6 +122,13 @@ export class Interpreter {
   private skipInterpJitTier = false;
   /** When true (default), `print` mirrors lines to `console.log` as well as `getOutput()`. */
   private mirrorPrintToConsole = true;
+  /**
+   * `import "<path>"` 的模块缓存：解析后的绝对路径 → 该模块的导出（名字 → 值）。
+   *
+   * 对齐 VM 的 `_fileModuleCache`（src/runtime/vm/import_policy.js）与
+   * CLC 的 `seen` 去重：同一模块只执行一次。
+   */
+  private moduleCache: Map<string, Map<string, SeedValue>> = new Map();
 
   constructor(opts?: { mirrorPrintToConsole?: boolean }) {
     if (opts && opts.mirrorPrintToConsole === false) {
@@ -3658,55 +3665,117 @@ export class Interpreter {
     throw new ReturnSignal(value);
   }
 
+  /**
+   * `import "<path>"` —— 文件模块加载。
+   *
+   * 语义与 **CLC 的编译期内联**（`selfhost/clc/clc_cli_full.seed` 的 `expandImports`）
+   * 对齐：模块顶层执行后**新增的全部全局名**都算导出（不靠 `export` 关键字筛选），
+   * `export` 只是透明标记（见 `executeExport`）。这与 VM 的文件模块口径一致 ——
+   * `src/runtime/vm/import_policy.js` 的 `resolveFileModule` 就是"跑一遍子 VM，
+   * 把相对初始 globals **新增**的名字全部当导出"。
+   *
+   * ⚠️ **与 VM 的已知分歧**：VM 的 `IMPORT` 操作码只把模块对象压栈，
+   * 普通 `import "x"` **不往当前作用域注入任何名字**（只有 `import "x" as m`
+   * 会把模块对象绑给 `m`）。所以
+   *
+   *     import "./lib.seed"
+   *     print(greet("world"))     // lib.seed 里的 fn greet
+   *
+   * 在 VM 下是未定义/`null`，在解释器与 CLC 下都能用。
+   * 探针的 `import` 组因此只做多文件自校验、**不**对比解释器
+   * （见 tools/clc-feature-probe.js 的 `files` + `expected` 模式）。
+   *
+   * 路径解析：相对**进程 cwd**（与 VM 的 `resolveFileModule` 一致；CLC 用的是
+   * 源文件目录 —— 这处分歧待统一）。先按原路径找，找不到再补 `.seed`。
+   */
   private executeImport(importStmt: ImportStatement): SeedValue {
-    const fs = require('fs');
-    const path = require('path');
-
-    let modulePath = importStmt.module;
-    if (!modulePath.endsWith('.seed')) {
-      modulePath += '.seed';
+    const resolved = this.resolveModulePath(importStmt.module);
+    if (!resolved) {
+      throw new RuntimeError(`Module not found: '${importStmt.module}'`);
     }
 
-    try {
-      const fullPath = path.resolve(modulePath);
-      if (!fs.existsSync(fullPath)) {
-        throw new RuntimeError(`Module not found: ${fullPath}`);
-      }
-
-      const source = fs.readFileSync(fullPath, 'utf-8');
-      const { parse } = require('./parser');
-      const program = parse(source);
-
-      const moduleEnv = new Environment(this.globals);
-      const previousEnv = this.environment;
-      this.environment = moduleEnv;
-
-      let result: SeedValue = { type: 'null', value: null };
-      for (const stmt of program.statements) {
-        result = this.executeStatement(stmt);
-      }
-
-      this.environment = previousEnv;
-
-      if (importStmt.items) {
-        const moduleVars = moduleEnv.getAll();
-        for (const item of importStmt.items) {
-          if (moduleVars.has(item)) {
-            this.environment.define(item, moduleEnv.get(item));
-          }
-        }
-      }
-
-      return result;
-    } catch (e) {
-      throw new RuntimeError(`Failed to import module '${importStmt.module}': ${(e as Error).message}`);
+    let exports = this.moduleCache.get(resolved);
+    if (!exports) {
+      exports = this.loadModule(resolved);
+      this.moduleCache.set(resolved, exports);
     }
+
+    // `import "x" as m` → 命名空间对象绑到 m（与 VM 的 alias 行为一致）
+    if (importStmt.alias) {
+      this.environment.define(importStmt.alias, {
+        type: 'object',
+        value: null,
+        properties: new Map(exports),
+      });
+    }
+
+    // 普通 `import "x"` → 把导出的名字注入当前作用域；`{ a, b }` 限定子集。
+    const names = importStmt.items && importStmt.items.length > 0
+      ? importStmt.items
+      : Array.from(exports.keys());
+    for (const name of names) {
+      if (exports.has(name)) this.environment.define(name, exports.get(name)!);
+    }
+    return { type: 'null', value: null };
   }
 
+  /** 把模块路径解析成磁盘上的真实文件：原路径优先，其次补 `.seed`。找不到返回 null。 */
+  private resolveModulePath(moduleName: string): string | null {
+    const fs = require('fs');
+    const path = require('path');
+    const abs = path.isAbsolute(moduleName) ? moduleName : path.resolve(moduleName);
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) return abs;
+      if (fs.existsSync(abs + '.seed')) return abs + '.seed';
+    } catch (e) {
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * 执行一个模块，返回它**新增**的全部全局名（= 导出）。
+   *
+   * 模块跑在一个以 `globals` 为父的**子环境**里，所以它自己的 `fn` / `let` 定义
+   * 落在子环境（不污染全局）；模块里若给**已存在的全局**赋值则会写到 globals，
+   * 这里用"跑前快照"把这类新增也收进来 —— 与 `resolveFileModule` 的
+   * `initialGlobals` 差集做法一致。
+   */
+  private loadModule(resolvedPath: string): Map<string, SeedValue> {
+    const fs = require('fs');
+    const { parse } = require('./parser');
+    const source = fs.readFileSync(resolvedPath, 'utf-8');
+    const program = parse(source);
+
+    const globalsBefore = new Set(this.globals.getAll().keys());
+    const moduleEnv = new Environment(this.globals);
+    const previousEnv = this.environment;
+    this.environment = moduleEnv;
+    try {
+      for (const stmt of program.statements) {
+        this.executeStatement(stmt);
+      }
+    } finally {
+      this.environment = previousEnv;
+    }
+
+    const exports = new Map<string, SeedValue>();
+    for (const [name, value] of moduleEnv.getAll()) exports.set(name, value);
+    for (const [name, value] of this.globals.getAll()) {
+      if (!globalsBefore.has(name) && !exports.has(name)) exports.set(name, value);
+    }
+    return exports;
+  }
+
+  /**
+   * `export` 是**透明标记**：把被声明的语句照常执行即可。
+   *
+   * 此前这里会 `console.log("Exported: ...")` —— 那是调试残留，既污染程序输出，
+   * 又与 CLC（`parseExportStmt` 直接返回内层语句）和 VM（`ast_helpers.js` 的
+   * `convertAst` 对 `Export` 直接 unwrap 内层声明）的语义都不符。
+   */
   private executeExport(exportStmt: ExportStatement): SeedValue {
-    const value = this.executeStatement(exportStmt.declaration);
-    console.log(`Exported: ${this.stringify(value)}`);
-    return value;
+    return this.executeStatement(exportStmt.declaration);
   }
 
   private executeClassDef(classDef: ClassDef): SeedValue {
