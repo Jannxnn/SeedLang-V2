@@ -298,10 +298,23 @@ const CLC_CATEGORY = {
   TIMEOUT: 'clc:timeout',
 };
 
-/** CLC 明确不实现的特性（见 ROADMAP「CLC 待实现特性」）。命中即视为预期内，不计失败。 */
+/**
+ * CLC 明确不实现的特性（见 ROADMAP「CLC 待实现特性」）。命中即视为预期内，不计失败。
+ *
+ * ⚠️ **这份清单一旦过宽，就会把真回归"洗白"成预期内** —— 这是本工具最危险的失效模式。
+ * 加/留任何一条之前必须**实测** CLC 确实拒绝它。两条历史记录：
+ *
+ *   - `export <fn|class|let|const>` **已移除（2026-10-15）**。CLC 早就把 `export` 当
+ *     **透明标记**（`parseExportStmt` 直接返回内层语句），实测 `export fn` /
+ *     `export let` / `export const` / `export class` 四种形式都能编译并正确运行 ——
+ *     留着它只会让所有用 export 的语料**跳过 CLC 评估**，真实回归无人发现。
+ *   - `import <标识符>` **仍然准确**：CLC 的 `parseImportStmt` 要求 `import` 后面是
+ *     **字符串路径**，所以 `import math` 这类命名模块确实被拒。注意
+ *     `import "./x.seed"` **不会**命中该正则（`"` 不属于 `[A-Za-z_]`），
+ *     而文件 import 现在是被支持的 —— 这正是想要的。
+ */
 const CLC_UNSUPPORTED = [
   [/\bimport\s+[A-Za-z_]/, 'import'],
-  [/\bexport\s+(fn|class|let|const)\b/, 'export'],
   [/\bmacro\s+[A-Za-z_]\w*\s*\(/, 'macro'],
   [/\bcoro\s+[A-Za-z_]\w*\s*\(/, 'coro'],
   [/\basync\s+fn\b/, 'async fn'],

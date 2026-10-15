@@ -9,7 +9,7 @@
 // 其中包含若干"必须判为 DIVERGENT"的用例，专门守住"不要过度归类"这条线。
 
 const path = require('path');
-const { classify, CATEGORY } = require(path.join(__dirname, '..', '..', 'tools', 'diff-engines.js'));
+const { classify, CATEGORY, clcUnsupportedReason } = require(path.join(__dirname, '..', '..', 'tools', 'diff-engines.js'));
 
 console.log('='.repeat(60));
 console.log('  Diff-Engine Classifier Tests');
@@ -126,6 +126,53 @@ test('guard self-check: unseen divergence shape is never silently known', () => 
     const got = classify('a = 1', eng({ out: 'AAA' }), eng({ out: 'BBB' }));
     return got === CATEGORY.DIVERGENT ? true : `classifier was too permissive: ${got}`;
 });
+
+// ---------------------------------------------------------------- CLC 侧：CLC_UNSUPPORTED 清单
+//
+// 同一个"过宽就洗白"的风险也存在于 CLC 那一侧：`CLC_UNSUPPORTED` 命中的语料会被
+// 归到 `clc:unsupported` 而**不计失败**。所以这份清单必须逐条实测过。
+// 历史事故：`export <fn|class|let|const>` 一直在清单里，但 CLC 早已把 `export` 当
+// 透明标记（`parseExportStmt` 直接返回内层语句）—— 于是所有用 export 的语料都
+// 被跳过 CLC 评估，真实回归无人发现（2026-10-15 移除）。
+
+test('CLC: `export fn` 不再算缺口（CLC 当透明标记，实测可编译运行）', () =>
+    clcUnsupportedReason('export fn f() { return 1 }') === null
+        ? true : `仍被判为缺口: ${clcUnsupportedReason('export fn f() { return 1 }')}`);
+
+test('CLC: `export let` / `export const` / `export class` 同样不算缺口', () => {
+    for (const src of ['export let x = 1', 'export const y = 2', 'export class C { }']) {
+        const why = clcUnsupportedReason(src);
+        if (why !== null) return `"${src}" 仍被判为缺口: ${why}`;
+    }
+    return true;
+});
+
+test('CLC: 文件 import `import "./x.seed"` 不算缺口', () =>
+    clcUnsupportedReason('import "./x.seed"') === null
+        ? true : '文件 import 现在被支持，不应判为缺口');
+
+test('CLC: 命名模块 `import math` 仍算缺口（CLC 要求字符串路径）', () =>
+    clcUnsupportedReason('import math') === 'import'
+        ? true : `期望 'import'，实际 ${JSON.stringify(clcUnsupportedReason('import math'))}`);
+
+test('CLC: macro / coro / async fn / await / yield 仍算缺口', () => {
+    const cases = [
+        ['macro m() { }', 'macro'],
+        ['coro c() { }', 'coro'],
+        ['async fn f() { }', 'async fn'],
+        ['await x', 'await'],
+        ['yield x', 'yield'],
+    ];
+    for (const [src, want] of cases) {
+        const got = clcUnsupportedReason(src);
+        if (got !== want) return `"${src}": 期望 ${want}，实际 ${JSON.stringify(got)}`;
+    }
+    return true;
+});
+
+test('CLC: 普通程序不被判为缺口', () =>
+    clcUnsupportedReason('fn f() { return 1 }\nprint(f())') === null
+        ? true : '普通程序不应命中缺口清单');
 
 console.log('-'.repeat(60));
 console.log(`  Results: ${passed} passed, ${failed} failed`);
