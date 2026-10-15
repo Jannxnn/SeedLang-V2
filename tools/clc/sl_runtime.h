@@ -712,6 +712,39 @@ static double sl_matDet(SlArray* a) {
     return det;
 }
 
+/* ===================== 类型转换 / 时间 =====================
+ * 同样属于"CLC 认识这些内置（照常生成调用），但运行时没实现"。
+ */
+
+/**
+ * `toInt(s)` —— 注意解释器的语义是 `parseInt(val.value, 10) || 0`，
+ * 即**字符串→整数**（不是通用的数值转换）。实测语料里的用法全是传字符串：
+ * `toInt("7")`、`toInt(charAt(s, i - 1))`、`toInt(str)`。
+ * 非数字前缀返回 0，与 `parseInt(...) || 0` 一致。
+ */
+static long long sl_toInt(const char* s) {
+    if (!s) return 0;
+    return (long long)strtoll(s, NULL, 10);
+}
+
+/**
+ * `timestamp()` —— 解释器语义是 `Date.now()`，即**毫秒**时间戳。
+ * 必须给真毫秒精度：语料用它做过期判断（如 `now - cached > 100`），
+ * 退回秒级会让这类逻辑整片失效。
+ *
+ * 用 C11 的 `timespec_get` 而不是 Win32 的 `GetSystemTimeAsFileTime` ——
+ * 后者需要 `<windows.h>`，而它在这个位置**还没被包含**（在后面的注册表块里，
+ * 且受 `SL_WIN32_REG_DONE` 保护，只按需引入）。自带 TCC 缺 C11 时退回秒级。
+ */
+static long long sl_timestamp(void) {
+#if defined(TIME_UTC)
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC) == TIME_UTC)
+        return (long long)ts.tv_sec * 1000LL + (long long)ts.tv_nsec / 1000000LL;
+#endif
+    return (long long)time(NULL) * 1000LL;
+}
+
 static SlArray* sl_arr_from(SlValue* vals, int count) {
     SlArray* a = (SlArray*)malloc(sizeof(SlArray));
     a->encoding = SL_ENC_MIXED;
@@ -891,7 +924,16 @@ static const char* sl_str_from_int(long long v) {
 #include <setjmp.h>
 static jmp_buf sl_catch_buf[64];
 static int sl_catch_depth = 0;
-static long long sl_exception_val = 0;
+/**
+ * 异常值 —— 存**抛出值的字符串形式**。
+ *
+ * ⚠️ 这里以前是 `long long`，而 `throw "msg"` 会把 `char*` 赋进来，
+ * catch 绑定也照抄成 `long long sl_e = sl_exception_val;` ——
+ * 于是生成 `assignment to 'long long int' from 'char *'`。
+ * 实测这是全语料 build-fail 的**最大单一来源（约 54%）**。
+ * 改成 `char*` 后，`throw` 侧负责把值转成字符串（见 cStmt 的 Throw 分支）。
+ */
+static char* sl_exception_val = NULL;
 
 static SlArray* sl_arr_map(SlArray* arr, long long (*fn)(long long)) {
     SlArray* result = sl_arr_new(arr->len > 0 ? arr->len : 16);

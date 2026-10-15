@@ -1389,6 +1389,18 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'PI' || name === 'E') return 'double';
         if (name === 'range' || name === 'rangeRev') return 'SlArray*';
         if (name === 'withCapacity') return 'SlArray*';
+        /**
+         * 矩阵内置的返回类型。
+         *
+         * 漏登记的后果不是报错而是**静默错类型**：`c = matmul(a b)` 会把 `c` 声明成
+         * `long long`，而运行时返回 `SlArray*`，于是 gcc 报
+         * `assignment to 'long long int' from 'SlArray *'`。
+         * 注意 `matDet` 返回的是**标量**，不能跟着一起写成 `SlArray*`。
+         */
+        if (name === 'matmul' || name === 'matAdd' || name === 'matSub' ||
+            name === 'matScale' || name === 'matTranspose' ||
+            name === 'matZeros' || name === 'matIdentity') return 'SlArray*';
+        if (name === 'matDet') return 'double';
         if (name === 'pop') return 'long long';
         if (name === 'shift') return 'long long';
         if (name === 'reverse') return 'SlArray*';
@@ -2019,6 +2031,10 @@ export function compileToC(source: string, options: any = {}): string {
         if (cname === 'len') return 'long long';
         if (cname === 'charAt' || cname === 'substring' || cname === 'upper' || cname === 'lower' || cname === 'trim' || cname === 'replace' || cname === 'repeat' || cname === 'str' || cname === 'toString' || cname === 'strIndexOf' || cname === 'strIncludes' || cname === 'strLen') return 'char*';
         if (cname === 'split' || cname === 'map' || cname === 'filter' || cname === 'flat' || cname === 'fill' || cname === 'range' || cname === 'rangeRev' || cname === 'withCapacity') return 'SlArray*';
+        // 矩阵内置（与 exprType 的同名分支保持一致；matDet 是标量，不在此列）。
+        if (cname === 'matmul' || cname === 'matAdd' || cname === 'matSub' || cname === 'matScale' ||
+            cname === 'matTranspose' || cname === 'matZeros' || cname === 'matIdentity') return 'SlArray*';
+        if (cname === 'matDet') return 'double';
         if (cname === 'reduce' || cname === 'sum') return 'long long';
         if (cname === 'avg') return 'double';
         if (cname === 'includes' || cname === 'startsWith' || cname === 'endsWith' || cname === 'indexOf' || cname === 'find' || cname === 'findIndex' || cname === 'every' || cname === 'some' || cname === 'has' || cname === 'mapHas' || cname === 'setHas') return 'long long';
@@ -4941,7 +4957,20 @@ export function compileToC(source: string, options: any = {}): string {
             return `sl_arr_get(${obj}, ${prop})`;
           }
           const objT = exprType(expr.object);
-          if (objT === 'SlMap*') return `sl_to_int(sl_map_get(${obj}, sl_str_from_int(${prop}), sl_int(0)))`;
+          if (objT === 'SlMap*') {
+            /**
+             * key 要不要转换，取决于 key 的类型 —— `sl_map_get` 的 key 形参是 `const char*`，
+             * 所以**字符串 key 必须原样传**。
+             *
+             * ⚠️ 原来无条件套 `sl_str_from_int(...)`，于是 `cache["k"]` 生成
+             * `sl_str_from_int("k")` —— 把一个 `char*` 传给要 `long long` 的函数，
+             * gcc 报 `passing argument 1 of 'sl_str_from_int' makes integer from pointer`。
+             * 只有**整数 key**（`m[0]`）才需要 `sl_str_from_int` 转成字符串。
+             */
+            const keyT = exprType(expr.property);
+            const keyExpr = keyT === 'char*' ? prop : `sl_str_from_int(${prop})`;
+            return `sl_to_int(sl_map_get(${obj}, ${keyExpr}, sl_int(0)))`;
+          }
           return `sl_arr_get((SlArray*)${obj}, ${prop})`;
         }
         if (propName === 'length' || propName === 'len') return `sl_arr_len(${obj})`;
@@ -6811,6 +6840,30 @@ export function compileToC(source: string, options: any = {}): string {
               return `${pad}sl_map_set(${obj}, "${propName}", ${boxFnForType(valType)}(${valType === 'long long' ? '(long long)' : ''}${val}));`;
             }
           }
+          /**
+           * 计算属性（`cache["k"] = v`）的 map 分支。
+           *
+           * ⚠️ 上面那两个 map 判断都在 `if (!t.computed)` **里面** —— 于是
+           * **方括号写法永远落到下面的数组路径**，对 `SlMap*` 变量生成
+           * `sl_arr_ensure(<SlMap*>, ...)`，gcc 报
+           * `passing argument 1 of 'sl_arr_ensure' from incompatible pointer type`。
+           * 实测：`cache = {}` 之后 `cache["k"] = 1`
+           * （`tests/seed/scenarios/scn_advanced_memoization.seed`）。
+           * 点号写法 `cache.k = 1` 本来就是对的，所以这个 bug 只在方括号下暴露。
+           */
+          {
+            const cObjName = t.object?.type === 'Identifier' ? t.object.name : '';
+            const cIsMap = exprType(t.object) === 'SlMap*' || (!!cObjName && objectVars.has(cObjName));
+            if (cIsMap) {
+              const valType = v ? exprType(v) : 'long long';
+              /** `sl_map_set` 的 key 是 `const char*`，非字符串 key 要先装箱再转字符串。 */
+              const keyType = exprType(t.property);
+              const keyExpr = keyType === 'char*'
+                ? prop
+                : `sl_to_str(${boxFnForType(keyType)}(${keyType === 'long long' ? '(long long)' : ''}${prop}))`;
+              return `${pad}sl_map_set(${obj}, ${keyExpr}, ${boxFnForType(valType)}(${valType === 'long long' ? '(long long)' : ''}${val}));`;
+            }
+          }
           {
             const arrValType = v ? exprType(v) : 'long long';
             const arrId = t.object?.type === 'Identifier' ? t.object.name : '';
@@ -7819,8 +7872,18 @@ export function compileToC(source: string, options: any = {}): string {
         let code = `${pad}{\n${pad}    int _saved_depth = sl_catch_depth++;\n${pad}    if (setjmp(sl_catch_buf[_saved_depth]) == 0) {\n${tryBody}\n${pad}    } else {\n`;
         if (catchClause) {
           const catchParam = catchClause.param || 'e';
+          /**
+           * catch 绑定的是**抛出值的字符串形式**（见运行时 sl_exception_val）。
+           * 必须同时做两件事：
+           *   ① 声明成 `char*`（以前是 `long long`，与 sl_exception_val 的 char* 冲突）；
+           *   ② **把名字登记进 stringVars** —— 只改声明不改登记的话，
+           *      `exprType(e)` 仍返回 `long long`，块内对 `e` 的字符串操作会生成整数访问。
+           * 实测这是全语料 build-fail 的最大单一来源（约 54%）。
+           */
+          stringVars.add(catchParam);
+          integerVars.delete(catchParam);
           const catchBody = (catchClause.body || []).map((s: any) => cStmt(s, indent + 2)).join('\n');
-          code += `${pad}        long long sl_${catchParam} = sl_exception_val;\n${catchBody}\n`;
+          code += `${pad}        char* sl_${catchParam} = sl_exception_val;\n${catchBody}\n`;
         }
         code += `${pad}    }\n${pad}    sl_catch_depth = _saved_depth;\n`;
         if (finallyBlock && finallyBlock.length > 0) {
@@ -7833,7 +7896,21 @@ export function compileToC(source: string, options: any = {}): string {
       case 'Throw':
       case 'ThrowStmt': {
         const val = cExpr(stmt.value);
-        return `${pad}sl_exception_val = ${val}; longjmp(sl_catch_buf[sl_catch_depth - 1], 1);`;
+        /**
+         * 异常值在运行时存的是**字符串形式**（`char* sl_exception_val`），
+         * 所以这里要按抛出值的实际类型装箱再转字符串。
+         * 以前直接 `sl_exception_val = ${val};` —— 抛字符串时就是
+         * `char*` 赋给 `long long`，gcc 报 `makes integer from pointer`。
+         */
+        const vt = exprType(stmt.value);
+        const boxed =
+          vt === 'char*' ? `sl_str(${val})` :
+          vt === 'SlArray*' ? `sl_box_arr(${val})` :
+          vt === 'SlMap*' ? `sl_map(${val})` :
+          vt === 'double' ? `sl_dbl(${val})` :
+          (vt.startsWith('Sl') && vt.endsWith('*')) ? `sl_ptr((void*)(${val}))` :
+          `sl_int(${val})`;
+        return `${pad}sl_exception_val = strdup(sl_to_str(${boxed})); longjmp(sl_catch_buf[sl_catch_depth - 1], 1);`;
       }
       case 'Switch':
       case 'SwitchStmt': {
@@ -8124,22 +8201,32 @@ export function compileToC(source: string, options: any = {}): string {
 
   // Apply const promotion: rewrite globalVarDecls and remove assignments from topStmts
   if (topConstPending.size > 0) {
+    /**
+     * 判断某全局在给定代码里是否被**再次写入**。
+     *
+     * ⚠️ 原实现只看 `sl_x = …`，**漏了自增/自减与复合赋值** ——
+     * 于是「初始化一次、之后只 `counter++`」的全局被误提升为 `const`，
+     * 生成 `const long long sl_counter = 0;` 紧跟 `sl_counter++;`，
+     * gcc 报 `increment of read-only variable 'sl_counter'`。
+     * 实测 `tests/seed/basic/retry_pattern.seed`（此前一直误判为可编译）。
+     */
+    const isReassigned = (code: string, name: string, initVal: string): boolean => {
+      const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`\\bsl_${esc}\\s*=\\s*(?!${initVal};).`).test(code)) return true;
+      // 自增/自减/复合赋值：一定是写入，且没有"初始化"歧义。
+      if (new RegExp(`\\bsl_${esc}\\s*(?:\\+\\+|--|[-+*/%&|^]=|<<=|>>=)`).test(code)) return true;
+      return false;
+    };
     // Second pass: remove any variable that gets reassigned in topStmts
     for (const stmt of topStmts) {
       for (const name of new Set(topConstPending.keys())) {
-        const re = new RegExp(`\\bsl_${name}\\s*=\\s*(?!${topConstPending.get(name)};).`);
-        if (re.test(stmt)) {
-          topConstPending.delete(name);
-        }
+        if (isReassigned(stmt, name, topConstPending.get(name)!)) topConstPending.delete(name);
       }
     }
     // Also check function bodies for reassignment
     const allFuncCode = funcDefs.join('\n');
     for (const name of new Set(topConstPending.keys())) {
-      const re = new RegExp(`\\bsl_${name}\\s*=\\s*(?!${topConstPending.get(name)};).`);
-      if (re.test(allFuncCode)) {
-        topConstPending.delete(name);
-      }
+      if (isReassigned(allFuncCode, name, topConstPending.get(name)!)) topConstPending.delete(name);
     }
     clcWarnings.push(`CONST: promoted ${topConstPending.size} globals to const`);
     for (const [name, val] of topConstPending) {
@@ -8317,7 +8404,22 @@ export function compileToC(source: string, options: any = {}): string {
     ...localVarInMain,
     ...globalVarInits,
     ...topStmts,
-    hasResult ? '    printf("%lld\\n", (long long)sl_result);' : '',
+    hasResult ? (() => {
+      /**
+       * 自动打印 `result`（`tests/seed` 的 `// EXPECT:` 约定，见 hasResult 的说明）。
+       *
+       * ⚠️ 格式必须**按 result 的实际类型**选 —— 原来硬编码 `%lld`，
+       * 于是字符串 result 被当整数打印，输出一个垃圾地址值
+       * （实测 `tests/seed/basic/error_finally.seed` 打出 `2268109333280`）。
+       * 规则与 `print()` 的格式化保持一致。
+       */
+      const rt = varType('result');
+      if (rt === 'char*') return '    printf("%s\\n", sl_result);';
+      if (rt === 'double') return '    printf("%.10g\\n", (double)(sl_result));';
+      if (rt === 'SlArray*') return '    printf("%s\\n", sl_json_stringify_arr(sl_result));';
+      if (rt === 'SlMap*') return '    printf("%s\\n", sl_json_stringify(sl_result));';
+      return '    printf("%lld\\n", (long long)sl_result);';
+    })() : '',
     genCleanup(topVarTypes),
     '    return 0;',
     '}'
