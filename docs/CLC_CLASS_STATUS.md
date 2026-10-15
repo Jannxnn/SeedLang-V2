@@ -250,3 +250,81 @@ npm run verify:clc-ts                               # 路径 C
 **注意**：改动 `sl_runtime.h` **不影响自举不动点** —— 不动点比对的是编译器生成的 `.c` 文本，
 而运行时头文件是被 `#include` 的同一份文件，不参与比对。改动 `gCompileClass` 的代码生成则会影响，
 必须重跑 `npm run verify:clc-seed -- --chain 8` 确认不动点仍然成立。
+
+---
+
+## 8. 后发现的潜在缺陷：`init` 形参类型与字段类型不一致（**仅路径 C**）
+
+> 本节结论来自 2026-10-15 的实测，**不影响上文 §6 的 43/43 结论** ——
+> 探针那 43 条没有覆盖下面这个形状。
+
+### 复现（3 行就够）
+
+```seed
+class C {
+  init(v) {
+    this.v = v
+  }
+}
+c = C(44)
+print(c.v)      // 解释器 / 路径 A：44 ；路径 C：**生成编不过的 C**
+```
+
+路径 C（`node dist/cli.js x.seed --compile-c`）生成的 C：
+
+```c
+typedef struct { long long v; } SlC;          /* 字段是 long long */
+SlC* sl_C_new(char* sl_v) {                   /* 形参却是 char* —— 不一致 */
+    SlC* self = (SlC*)malloc(sizeof(SlC));
+    memset(self, 0, sizeof(SlC));
+    self->v = sl_v;                           /* error: assignment to 'long long int' from 'char *' */
+    return self;
+}
+...
+printf("%lld\n", (long long)(sl_C_new(44)->v));   /* error: passing argument 1 of 'sl_C_new' makes pointer from integer */
+```
+
+**gcc 报 3 条 `-Wint-conversion` 错误**（属"响亮失败"，不是静默错值）。
+
+### 触发条件（已收窄）
+
+| 形状 | 路径 C |
+|---|---|
+| `init(v) { this.v = v }` + `print(c.v)` | ❌ 失败 |
+| `init(v) { this.v = v }` + `print(c.v + 1)` | ✅ 通过 |
+| `init(x y) { this.x = x  this.y = y }` + `sumSquare()`（字段**参与算术**） | ✅ 通过 |
+| `init(v) { this.v = v }` + `C("s")`（传字符串） | ✅ 通过 |
+| `init() { this.v = 7 }`（无形参） | ✅ 通过 |
+
+即：**只有当字段既没被数值使用、又只被当作任意值使用时**才失败。
+
+### 根因
+
+`src/cli.ts` 的 `inferParamTypesFromUsage` 把「形参被存进字段」（`this.v = v`）
+当作**字符串证据**（注释里的例子是 `class Animal { init(name) { this.name = name } }`）。
+但**字段本身没有声明类型，默认是 `long long`** —— 于是形参推成 `char*`、字段仍是
+`long long`，两边不一致。
+
+代码里已有一个"数值用法"护栏（字段参与算术/位运算就把形参留 `long long`，
+见 `inferParamTypesFromUsage` 的注释），但它**只认算术**，认不出 `print(c.v)`
+这类"非字符串但也非数值"的用法。
+
+### 为什么是"潜在"而不是"活跃"
+
+- **路径 A（签入 `clc_cli.exe`）正确**：它走动态 map 模型，没有 `sl_C_new`，
+  实测输出 44。**所以这是 TS CLC（路径 C）独有的缺陷。**
+- **语料没踩到**：`tests/seed` + `examples` 里 53 个用 `class` 的文件，
+  抽查的 `class_counter_instances` / `class_method` / `class_method_call` / `class_state`
+  在路径 C 下**全部通过**（它们的字段都参与了算术）。
+
+### 正确的修法（未做）
+
+不能靠"让字段跟着形参变成 `char*`" —— 那会把 `sl_C_new(44)` 变成
+"整数当指针"，把**响亮失败换成静默错值**，比现在更糟。
+唯一健全的方向是**用构造函数调用点的实参类型**反推 `init` 形参
+（`C(44)` → `long long`，`A("cat")` → `char*`），也就是给 `init` 补上
+`inferFunctionParamTypesFromCalls` 那套机制 —— 目前 `fnParams` 只从顶层
+`FunctionDef` 收集，**不含类的 `init`**。
+
+规模约 30–60 行，但要动推断主链（历史上最容易出问题的地方），
+且收益目前是"防未来的坑"而非"修正在流血的问题"，故留待后续。
