@@ -515,7 +515,7 @@ C 里函数实参**一定先求值**，所以 `len(stmt.value.args)` 每次都�
 解释器 `evaluateLogical` 是短路的，TS CLC 也是直接输出 C 的 `&&` / `||`（同样短路），
 **只有种子 CLC 是急切求值的** —— 也就是说这是种子与参考实现的一处真实分歧。
 
-### 修复
+### 修复（第一步：恢复短路）
 
 改用 C 自带的 `&&` / `||` 来承载短路语义，两侧各 `sl_to_bool` 一次装箱：
 
@@ -533,32 +533,74 @@ if expr.op == "||" || expr.op == "or" {
 三点保证：
 
 1. **右侧不再被无条件求值** —— 短路由 C 的 `&&` / `||` 提供；
-2. **结果值不变** —— 仍是 `sl_bool(...)`，与改动前的 `sl_v_and` / `sl_v_or` 完全一致；
+2. **结果值与改动前的 `sl_v_and` / `sl_v_or` 完全一致**（仍是 `sl_bool(...)`）；
 3. **每个操作数最多求值一次** —— 没有引入"为了取回左操作数而二次求值"的写法
-   （`(cond ? r : l)` 那类三元式会把 `l` 求值两次，副作用会翻倍，故未采用）。
+   （`(cond ? r : l)` 那类三元式会把 `l` 求值两次，副作用会翻倍，故当时未采用）。
 
-### 残留分歧（已登记，未修）
+> 这一步让自举链重新收敛（不动点恢复）。但它**没有**解决下一节的值语义问题。
 
-解释器 `a && b` 返回的是**操作数本身**（JS 语义：左操作数为假时返回左操作数），
-而两套 CLC 都返回布尔：`x = 0 && 5` 解释器得 `0`，CLC 得 `false`。
-这只在逻辑表达式的**值**被直接使用时才可见（放进 `if` 条件里无差别）。
-两套 CLC 彼此一致，属独立缺口，见 `tools/clc-feature-probe.js` 的
-`logic` 组 `logic-value-is-operand`（标 `knownGap`）。
+### 补记：值语义也对齐（后续修复）
+
+第一步留下的"结果值是布尔"其实与解释器不符。解释器 `evaluateLogical` 返回
+**操作数本身**（JS 语义）：
+
+```ts
+private evaluateLogical(logical: LogicalExpression): SeedValue {
+  const left = this.evaluate(logical.left);
+  if (logical.operator === 'or')  { if (this.isTruthy(left)) return left; return this.evaluate(logical.right); }
+  if (logical.operator === 'and') { if (!this.isTruthy(left)) return left; return this.evaluate(logical.right); }
+  ...
+}
+```
+
+所以 `x = 0 && 5` 解释器得 `0`，而 `sl_bool(...)` 方案得 `false`。
+三个条件必须**同时**满足，缺一不可：
+
+| 条件 | C 的 `&&` | 三元式 `l ? r : l` | `sl_v_and(l, r)` 函数调用 |
+|---|---|---|---|
+| ① 短路（右侧按需求值） | ✅ | ✅ | ❌ 实参先求值 |
+| ② 左侧只求值一次 | ✅ | ❌ 求值两次 | ✅ |
+| ③ 返回操作数本身 | ❌ 返回 int 0/1 | ✅ | ❌ 返回布尔 |
+
+唯一三者兼得的写法是 **GNU 语句表达式**：把左值先落到局部量，再按真值决定取左取右。
+
+```seed
+if expr.op == "&&" || expr.op == "and" {
+  return "({ SlValue __sl_l = (" + l + "); sl_to_bool(__sl_l) ? (" + r + ") : __sl_l; })"
+}
+if expr.op == "||" || expr.op == "or" {
+  return "({ SlValue __sl_l = (" + l + "); sl_to_bool(__sl_l) ? __sl_l : (" + r + "); })"
+}
+```
+
+内层的同名 `__sl_l` 由 C 作用域自然遮蔽，嵌套时**无需唯一编号**；
+gcc 与仓库自带 TCC 均支持该扩展（实测）。
+
+安全性排查：语句表达式**不能出现在常量初始化位置**（全局 / `static`）。
+种子的顶层全局量只有 `map()` / `set()` / `0` / `null`，无逻辑运算，
+所以不会生成 `SlValue g = ({ ... });` 这种非法形式。
+
+> **TS CLC（路径 C）仍是布尔语义**，未同步。它的类型系统把逻辑表达式推断为
+> `boolean`，`x = 0 && 5` 会生成 `long long sl_x = 0 && 5;` 而 `print(x)` 按布尔
+> 打印 `false`（实测）。要修得同时改类型推断与代码生成，改动面大且
+> `verify:clc-ts` 不覆盖该行为，本轮未动。也就是说：**这条分歧现在只剩路径 C**。
 
 ### 验证
 
 ```bash
 npm run verify:clc-seed -- --chain 8
-#   gen 4: C=210046  gcc=ok  fixed-point=YES
+#   gen 4: C=222554  gcc=ok  fixed-point=YES
 #   [PASS] 行为一致（13/13）
 #   [PASS] 自举链不动点（含不动点编译器的行为验收）
 
 npm run verify:clc-feature logic
-#   logic 组 2/2 一致 + 1 条 knownGap
+#   logic 组 6/6 与解释器一致
 ```
 
-> 生成 C 的体积因此变大（`sl_v_and(a, b)` → `sl_bool(sl_to_bool(a) && sl_to_bool(b))`）：
-> 不动点从 `C=205282` 变为 `C=210046`。不动点本身是"自洽"的，数值变化不影响结论。
+> 生成 C 的体积因此变化（`sl_v_and(a, b)` → 语句表达式）：
+> 不动点从 `C=205282` → `C=210046`（第一步）→ `C=222554`（语句表达式）。
+> 不动点本身是"自洽"的，数值变化不影响结论。
+
 
 ## 10. 附带：测试框架超时导致的假失败
 
@@ -677,8 +719,9 @@ SEED_CLC_BOOTSTRAP_STRICT=1 node tests/bootstrap/test-clc-bootstrap.js
 
 严格说这一节不是"缺陷修复"而是**功能补齐**，但它改动的是同一处代码生成
 （`gCompileClass`）与同一份共享运行时（`tools/clc/sl_runtime.h`），
-所以在这里留一条索引。完整设计、逐条探针结果、与解释器的一处已知分歧
-（三层 `super` 解释器栈溢出）都在 **[docs/CLC_CLASS_STATUS.md](CLC_CLASS_STATUS.md)**。
+所以在这里留一条索引。完整设计、逐条探针结果都在
+**[docs/CLC_CLASS_STATUS.md](CLC_CLASS_STATUS.md)**；
+当时暴露出的解释器缺陷（三层 `super` 栈溢出）已在 §13 修复。
 
 一句话概括改动：
 
@@ -692,11 +735,83 @@ SEED_CLC_BOOTSTRAP_STRICT=1 node tests/bootstrap/test-clc-bootstrap.js
 验收（2026-10-15）：
 
 ```
-npm run verify:clc-feature class    # 12 条：11 PASS + 1 已知分歧
-npm run verify:clc-feature          # 40 条：38 PASS + 1 已知分歧 + 1 已知缺口
+npm run verify:clc-feature class    # 12 条：全部 PASS
+npm run verify:clc-feature          # 43 条：43/43 与解释器一致（零分歧、零缺口）
 ```
 
 > 改动 `sl_runtime.h` 不影响自举不动点（头文件不参与 `.c` 文本比对）；
 > 改动 `gCompileClass` 的代码生成也不影响 —— 编译器自身源码里**没有 class 定义**，
 > 所以它编译自己时 `gCompileClass` 根本不执行。实测重建 stage0 后
 > `boot1.c ≡ boot2.c ≡ boot3.c` 逐字节相同。
+>
+> （对比 §9 的逻辑运算符改动：那条路径**编译器自己大量用到**，所以重建时
+> `boot1.c ≠ boot2.c`（旧 stage0 用旧代码生成）而 `boot2.c ≡ boot3.c` —— 后者才是不动点判据。）
+
+## 13. 解释器缺陷：`super` 按「实例的父类」解析，三层继承时栈溢出
+
+这条与 CLC 无关，是 **AST 解释器**（`src/core/interpreter.ts`）自身的缺陷，
+由 §12 的 class 补齐工作暴露出来（探针 `class-deep-super`）。
+
+### 症状
+
+```seed
+class A { init() { this.s = "A" }              speak() { return this.s } }
+class B extends A { init() { super() this.s = this.s + "B" } speak() { return super.speak() + "B" } }
+class C extends B { init() { super() this.s = this.s + "C" } speak() { return super.speak() + "C" } }
+c = C()
+print(c.s)
+print(c.speak())
+```
+
+解释器报 `Runtime Error: Maximum call stack size exceeded`（CLC 输出 `ABC` / `ABCBC`）。
+
+### 根因
+
+`evaluateSuperCall` 用 **实例**的 `superClass` 决定从哪一级开始找：
+
+```ts
+let currentClassName = thisValue.superClass;   // ← 实例的父类，不随「当前执行哪个类的方法」变化
+```
+
+于是 `C.init` 里的 `super()` 找到 `B.init`；进入 `B.init` 后 `this` 仍是同一个实例，
+`thisValue.superClass` 依旧等于 `B` → `super()` 又解析回 `B.init`，无限递归。
+两层继承碰巧不出问题（只会找一层），所以此前一直没暴露。
+
+### 修复
+
+`super` 必须从「**当前正在执行的方法所属的类**」的父类开始找。
+解释器在方法环境里写入一个内部绑定 `__class__`（方法所属类名），
+`evaluateSuperCall` 用它取代 `thisValue.superClass`：
+
+```ts
+const ownerName = this.environment.has('__class__')
+  ? (this.environment.get('__class__').value as string) : undefined;
+let currentClassName: string | undefined;
+if (ownerName && this.environment.has(ownerName)) {
+  const ownerClass = this.environment.get(ownerName);
+  currentClassName = ownerClass.type === 'class' ? ownerClass.superClass : undefined;
+} else {
+  currentClassName = thisValue.superClass;   // 兜底：无方法所属类信息时退回旧行为
+}
+```
+
+`__class__` 要在**每个**创建方法环境的地方写入（`evaluateCall` 的 init、
+`evaluateSuperCall` 的递归调用、`evaluateMember` 的两处 `boundFn`），
+并且 `executeFunctionDef` 建函数环境时要像透传 `this` 一样透传它
+（方法体执行在函数自己的环境里，父链指向闭包而非方法环境）：
+
+```ts
+if (previousEnv && previousEnv.has('__class__')) {
+  funcEnv.define('__class__', previousEnv.get('__class__'));
+}
+```
+
+递归调用父类方法时，新方法环境的 `__class__` 设为**父类**名，`super` 才能继续往上找。
+
+### 验证
+
+```bash
+node dist/cli.js <三层 super 用例>     # 输出 ABC / ABCBC（与 CLC 一致）
+npm run verify:clc-feature class      # 12/12 一致（class-deep-super 已从 knownDivergence 转正）
+npm test                              # 1392/1392
+```

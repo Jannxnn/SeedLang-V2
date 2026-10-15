@@ -3582,6 +3582,13 @@ export class Interpreter {
           funcEnv.define('this', previousEnv.get('this'));
         }
 
+        // 与 `this` 同理：方法体里的 `super` 需要知道「方法所属的类」。
+        // 方法环境把它写进 `__class__`，这里透传进函数自己的环境，
+        // 否则方法体内的 super() 会因为父链指向闭包（全局）而丢失该信息。
+        if (previousEnv && previousEnv.has('__class__')) {
+          funcEnv.define('__class__', previousEnv.get('__class__'));
+        }
+
         this.environment = funcEnv;
         let result: SeedValue = { type: 'null', value: null };
         try {
@@ -3852,7 +3859,26 @@ export class Interpreter {
     }
     const args = superCall.args.map(arg => this.evaluate(arg));
     const methodName = (superCall as any).method || 'init';
-    let currentClassName = thisValue.superClass;
+
+    // `super` 必须从「**当前正在执行的方法所属的类**」的父类开始查找，
+    // 而不是「**实例**的父类」（thisValue.superClass）。
+    //
+    // 用实例的 superClass 在三层及以上继承时会无限递归：
+    // C.init 里的 super() 找到 B.init，进入 B.init 后 this 仍是同一个实例，
+    // thisValue.superClass 依旧等于 B → super() 又解析回 B.init。
+    // 方法所属类由调用方写进环境的内部绑定 `__class__`（见各方法环境构造处）。
+    const ownerName = this.environment.has('__class__')
+      ? (this.environment.get('__class__').value as string)
+      : undefined;
+    let currentClassName: string | undefined;
+    if (ownerName && this.environment.has(ownerName)) {
+      const ownerClass = this.environment.get(ownerName);
+      currentClassName = ownerClass.type === 'class' ? ownerClass.superClass : undefined;
+    } else {
+      // 兜底：没有方法所属类信息（例如直接调用一个未绑定的方法值）时退回旧行为
+      currentClassName = thisValue.superClass;
+    }
+
     while (currentClassName) {
       const classValue = this.environment.get(currentClassName);
       if (classValue.type === 'class' && classValue.properties) {
@@ -3861,6 +3887,8 @@ export class Interpreter {
           const previousEnv = this.environment;
           const methodEnv = new Environment(this.globals);
           methodEnv.define('this', thisValue);
+          // 递归调用父类方法时，父类方法里的 super() 要接着往上找
+          methodEnv.define('__class__', { type: 'string', value: currentClassName });
           this.environment = methodEnv;
           try {
             return method.value(...args);
@@ -4236,6 +4264,8 @@ export class Interpreter {
         const previousEnv = this.environment;
         const methodEnv = new Environment(this.globals);
         methodEnv.define('this', instance);
+        // init 里的 super() 要从「本类」的父类开始找
+        methodEnv.define('__class__', { type: 'string', value: callee.value as string });
         this.environment = methodEnv;
         try {
           initMethod.value(...args);
@@ -4374,6 +4404,8 @@ export class Interpreter {
               const previousEnv = this.environment;
               const methodEnv = new Environment(this.globals);
               methodEnv.define('this', instance);
+              // 方法所属类 = 实例自己的类（方法定义在实例 properties 上）
+              methodEnv.define('__class__', { type: 'string', value: object.className as string });
               this.environment = methodEnv;
               try {
                 return prop.value(...callArgs);
@@ -4400,12 +4432,16 @@ export class Interpreter {
             const method = classValue.properties.get(propStr)!;
             if (method.type === 'function') {
               const instance = object;
+              // 捕获「方法所属的类」：boundFn 在循环体内创建，而 currentClassName 会被循环推进，
+              // 所以先落到局部常量，避免闭包读到推进后的值。
+              const ownerName = currentClassName;
               const boundFn: SeedValue = {
                 type: 'function',
                 value: (...callArgs: SeedValue[]) => {
                   const previousEnv = this.environment;
                   const methodEnv = new Environment(this.globals);
                   methodEnv.define('this', instance);
+                  methodEnv.define('__class__', { type: 'string', value: ownerName as string });
                   this.environment = methodEnv;
                   try {
                     return method.value(...callArgs);

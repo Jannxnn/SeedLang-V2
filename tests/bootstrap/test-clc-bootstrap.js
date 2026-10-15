@@ -299,15 +299,21 @@ function runAll() {
             if (!fs.existsSync(outFile)) throw new Error('logic_out.c not generated');
             const content = fs.readFileSync(outFile, 'utf8');
             /**
-             * `&&` / `||` 现在降级为 **C 自带的 `&&` / `||`**（承载短路语义，
-             * 见 docs/CLC_CODEGEN_FIXES.md §9），不再生成 `sl_v_and(` / `sl_v_or(` 调用。
-             * 断言改为"运算符本身"，这正好也是 §9 那处修复的回归保护：
-             * 一旦退回 `sl_v_and(...)` 函数调用，短路就没了，这里会失败。
+             * `&&` / `||` 现在降级为 **GNU 语句表达式**（同时满足短路 + 左侧单次求值 +
+             * 返回操作数本身，见 docs/CLC_CODEGEN_FIXES.md §9），既不是
+             * `sl_v_and(` / `sl_v_or(` 函数调用，也不是裸 `&&` / `||`。生成形状：
+             *   `({ SlValue __sl_l = (l); sl_to_bool(__sl_l) ? (r) : __sl_l; })`   // and
+             *   `({ SlValue __sl_l = (l); sl_to_bool(__sl_l) ? __sl_l : (r); })`   // or
+             * 下面这些断言正好是 §9 那处修复的回归保护：
+             * 一旦退回 `sl_v_and(...)` 函数调用，短路就没了（右侧被无条件求值）。
              * `not` 仍走 `sl_v_not(`。
              */
-            const expected = ['&&', '||', 'sl_v_not('];
+            const expected = ['__sl_l', 'sl_to_bool(__sl_l) ? (', 'sl_to_bool(__sl_l) ? __sl_l : (', 'sl_v_not('];
             for (const fn of expected) {
                 if (!content.includes(fn)) throw new Error(`Missing ${fn} in generated C`);
+            }
+            for (const bad of ['sl_v_and(', 'sl_v_or(']) {
+                if (content.includes(bad)) throw new Error(`Unexpected ${bad} in generated C: 短路语义已丢失`);
             }
             return true;
         }));

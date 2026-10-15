@@ -4,7 +4,7 @@
 > `super(...)` 构造转发、`super.m()` 父方法调用全部实现，并与 AST 解释器语义对齐。
 >
 > 最后核实：2026-10-15（种子 `selfhost/clc/clc_cli_full.seed`）。
-> 验收入口：`npm run verify:clc-feature class`（class 组 12 条探针，11 PASS + 1 已知分歧）。
+> 验收入口：`npm run verify:clc-feature class`（class 组 12 条探针，**全部 PASS**）。
 
 ---
 
@@ -164,29 +164,36 @@ C 里没有反射，所以生成期把"哪个类的哪个方法"解析成具体�
 | `class-super-method` | `super.m()` 调父方法 | ✅ YES |
 | `class-inherit-init` | 子类不写 init，继承父类 init（含形参表） | ✅ YES |
 | `class-deep-inherit` | 三层继承，底层方法可达 | ✅ YES |
-| `class-deep-super` | 三层 `super` 链 | ⚠️ DIVERGE（见 §7） |
+| `class-deep-super` | 三层 `super` 链 | ✅ YES |
 | `class-override-super` | 同名覆盖 + `super` 取父类那一份 | ✅ YES |
 
-全量特性探针 `npm run verify:clc-feature`（match / try / class / array / logic 五组共 40 条）：
-**38 PASS + 1 已知分歧 + 1 已知缺口**。三条自举路径同时回归：
-路径 A 20/20（生成 C 逐字节相同）、路径 B 13/13 + 不动点 gen4、路径 C 18/18；`npm test` 1392/1392。
+全量特性探针 `npm run verify:clc-feature`（match / try / class / array / logic 五组共 43 条）：
+**43/43 与解释器语义一致 —— 零已知分歧、零已知缺口**。三条自举路径同时回归：
+路径 A 20/20（生成 C 逐字节相同）、路径 B 13/13 + 不动点 gen4、路径 C 18/18；
+严格烟测 9 passed / 0 failed / 0 skipped；`npm test` 1392/1392。
 
 ---
 
-## 7. 已知分歧：解释器的三层 `super` 栈溢出
+## 7. 解释器的三层 `super` 缺陷（已修复）
 
-`class-deep-super` 在解释器侧**栈溢出**（`Maximum call stack size exceeded`），CLC 侧给出正确结果。
+`class-deep-super` 曾暴露解释器侧**栈溢出**（`Maximum call stack size exceeded`），CLC 侧给出正确结果。
 
 **根因（解释器的缺陷）**：`evaluateSuperCall` 用 `thisValue.superClass` 决定从哪一级开始找，
 而 `thisValue` 是**实例**，它的 `superClass` 恒等于实例所属类的直接父类 —— 不随"当前正在执行哪个类的方法"变化。
 
 于是三层继承时：`C.init` 里的 `super()` → 找到 `B.init`；进入 `B.init` 后，实例的 `superClass` 仍是 `B`，
-`super()` 又解析回 `B.init` → 无限递归。
+`super()` 又解析回 `B.init` → 无限递归。两层继承碰巧不出问题（只会找一层），所以此前一直没暴露。
 
-JS 语义（以及本 CLC 的实现）是按**方法所属的类**解析：`C.init` 的 `super()` → `B.init`，
-`B.init` 的 `super()` → `A.init`。探针里标了 `knownDivergence`，不计 PASS/FAIL，只如实报告两边输出。
+**已修复**：解释器改为按**方法所属的类**解析（JS 语义）。方法环境里写入内部绑定 `__class__`（方法所属类名），
+`evaluateSuperCall` 用它取代 `thisValue.superClass`；递归调用父类方法时把新环境的 `__class__` 设为父类名。
+`__class__` 还需在 `executeFunctionDef` 建函数环境时像 `this` 一样透传（方法体执行在函数自己的环境里，
+父链指向闭包而非方法环境）。
 
-> 这个缺陷属于**解释器**，不影响 CLC 的正确性；是否修解释器另议（改动面在 `src/core/interpreter.ts`）。
+探针 `class-deep-super` 已从 `knownDivergence` **转正为普通断言**（两边输出 `ABC` / `ABCBC`）。
+完整记录见 **[docs/CLC_CODEGEN_FIXES.md](CLC_CODEGEN_FIXES.md) §13**。
+
+> 注意还有一处**同类但相反**的分歧：逻辑表达式的值语义（`0 && 5`）。
+> 种子 CLC 已对齐解释器（见 `CLC_CODEGEN_FIXES.md` §9 补记），**路径 C（TS CLC）仍是布尔语义**。
 
 ---
 

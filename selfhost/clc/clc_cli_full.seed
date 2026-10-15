@@ -1385,27 +1385,30 @@ fn gCExpr(expr: any) {
       return "sl_v_ge(" + l + ", " + r + ")"
     }
     /**
-     * **`&&` / `||` 必须短路求值。**
+     * **`&&` / `||`：短路 + 左侧单次求值 + 返回操作数本身（JS 语义）。**
      *
-     * 原先降成 `sl_v_and(l, r)` / `sl_v_or(l, r)` —— 那是**函数调用**，
-     * C 语义下两个实参都会被求值，右侧的副作用与运行时错误一概逃不掉：
-     *   `if x != null && len(x.args) > 0 { ... }`
-     * 在 `x == null` 时仍会执行 `len(null)`。`sl_v_len` 时代它静默返回 0，
-     * 换成与解释器一致的 `sl_rt_len`（对非数组/字符串报错）之后，
-     * **编译器编译自己**时就会命中 `len(null)` 而中断（自举链 gen3 失败）。
+     * 三个条件必须同时满足，缺一不可：
+     *   ① 短路 —— 右侧只在需要时求值。原先降成 `sl_v_and(l, r)` / `sl_v_or(l, r)`
+     *      是**函数调用**，C 语义下两个实参都会被求值，`x != null && len(x.args) > 0`
+     *      这类护栏完全失效（`x == null` 时照样执行 `len(null)`）。`sl_v_len` 时代
+     *      它静默返回 0 侥幸不炸，换成与解释器一致的严格 `sl_rt_len` 后，
+     *      **编译器编译自己**就会中断（自举链 gen3 失败）。
+     *   ② 左侧只求值一次 —— `sl_to_bool(l) ? r : l` 这种三元式会把 l 求值两次，
+     *      `f() && g()` 里 f 会被调用两遍，副作用翻倍。
+     *   ③ 结果是**操作数本身**而不是布尔 —— 解释器 `evaluateLogical` 返回
+     *      `0 && 5` → `0`（JS 语义），布尔化会让 `print(x)` 输出 `false`。
      *
-     * 解释器（`evaluateLogical`）与 TS CLC（直接输出 C 的 `&&` / `||`）**都是短路的**，
-     * 所以这里改用 C 自带的 `&&` / `||` 承载短路语义，两侧各自 `sl_to_bool` 一次装箱：
-     * 结果值仍是 `sl_bool(...)`（与改动前的 `sl_v_and` / `sl_v_or` 完全一致），
-     * 只是右侧不再被无条件求值。
+     * C 自带的 `&&` / `||` 满足 ①②，但结果是 int 0/1（违反 ③）；
+     * `sl_bool(...)` 装箱同样违反 ③。唯一三者兼得的写法是 GNU 语句表达式：
+     * 把左值先落到局部量，再按真值决定取左取右。
+     * 内层的同名 `__sl_l` 由 C 作用域自然遮蔽，嵌套时无需唯一编号。
+     * gcc 与仓库自带 TCC 均支持该扩展（实测）。
      */
     if expr.op == "&&" || expr.op == "and" {
-      if lInt != null && rInt != null { return "sl_bool((" + lInt + ") && (" + rInt + "))" }
-      return "sl_bool(sl_to_bool(" + l + ") && sl_to_bool(" + r + "))"
+      return "({ SlValue __sl_l = (" + l + "); sl_to_bool(__sl_l) ? (" + r + ") : __sl_l; })"
     }
     if expr.op == "||" || expr.op == "or" {
-      if lInt != null && rInt != null { return "sl_bool((" + lInt + ") || (" + rInt + "))" }
-      return "sl_bool(sl_to_bool(" + l + ") || sl_to_bool(" + r + "))"
+      return "({ SlValue __sl_l = (" + l + "); sl_to_bool(__sl_l) ? __sl_l : (" + r + "); })"
     }
     if expr.op == "<<" {
       if lInt != null && rInt != null { return "sl_int((" + lInt + ") << (" + rInt + "))" }

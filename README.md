@@ -124,13 +124,18 @@ npm run build
 > 因此恒为 `0`（解释器为 `969744249`）。已补上 `SL_ARR` 分支并与解释器对齐（越界写忽略）。
 > 详见 **[docs/CLC_CODEGEN_FIXES.md](docs/CLC_CODEGEN_FIXES.md) §6**；回归保护在 `npm run verify:clc-feature array`。
 
-> **`&&` / `||` 的短路求值已修复**：种子 CLC 原先把 `&&` / `||` 降成 `sl_v_and(l, r)` / `sl_v_or(l, r)`
-> —— 那是**函数调用**，C 语义下两个实参都会被求值，于是 `x != null && len(x.args) > 0` 在 `x` 为 `null`
-> 时仍会执行 `len(null)`。`len` 变严格（与解释器对齐）后，**编译器编译自己**就中断了
-> （自举链 gen3 报 `Runtime Error: len() requires array or string`）。现改用 C 自带的 `&&` / `||`
-> 承载短路语义，结果值与改动前一致。解释器与 TS CLC 本就短路，种子是唯一的例外。
-> 定位手法与残留分歧见 **[docs/CLC_CODEGEN_FIXES.md](docs/CLC_CODEGEN_FIXES.md) §9**；
-> 回归保护在 `npm run verify:clc-feature logic`。
+> **`&&` / `||` 的短路求值与值语义均已对齐**：种子 CLC 原先把 `&&` / `||` 降成
+> `sl_v_and(l, r)` / `sl_v_or(l, r)` —— 那是**函数调用**，C 语义下两个实参都会被求值，
+> 于是 `x != null && len(x.args) > 0` 在 `x` 为 `null` 时仍会执行 `len(null)`。
+> `len` 变严格（与解释器对齐）后，**编译器编译自己**就中断了
+> （自举链 gen3 报 `Runtime Error: len() requires array or string`）。
+> 现降级为 **GNU 语句表达式** `({ SlValue __sl_l = (l); sl_to_bool(__sl_l) ? (r) : __sl_l; })`，
+> 三个条件一次满足：**短路**（右侧按需求值）、**左侧只求值一次**
+> （不是 `l ? r : l` 那种两次求值的写法）、**返回操作数本身**
+> （JS 语义：`x = 0 && 5` 得 `0` 而非 `false`）。gcc 与自带 TCC 均支持该扩展。
+> 实现细节见 **[docs/CLC_CODEGEN_FIXES.md](docs/CLC_CODEGEN_FIXES.md) §9**；
+> 回归保护在 `npm run verify:clc-feature logic`（6 条）。
+> ⚠️ 路径 C（TS CLC）的类型系统把逻辑表达式推断为 `boolean`，仍是布尔语义，未同步。
 
 > **CLC 的 `class` 现已完整可用**：C 后端支持构造（`init`）、字段、**方法分派**、`extends` **继承**、
 > `super(...)` 构造转发、`super.m()` 父方法调用，语义与解释器对齐。
@@ -139,7 +144,9 @@ npm run build
 > 与路径 C（TS CLC，`src/cli.ts` 用 struct + `_super` 静态模型）是两套设计，但都完整。
 > 方法名与内置方法名撞车（如 `a.add(5)`）由运行时 `sl_v_has_method` 区分——
 > **类实例是 `SL_MAP`，Set 是 `SL_PTR`**，不需要额外标记位。
-> 验收：`npm run verify:clc-feature class`（12 条探针，11 PASS + 1 已知分歧）。
+> 三层 `super` 链也已对齐：解释器原先按「**实例**的父类」解析 `super`，三层继承时会无限递归栈溢出，
+> 现已改为按「**方法所属的类**」解析（`docs/CLC_CODEGEN_FIXES.md` §13）。
+> 验收：`npm run verify:clc-feature class`（12 条探针**全部 PASS**）。
 > 详见 **[docs/CLC_CLASS_STATUS.md](docs/CLC_CLASS_STATUS.md)**。
 
 ### 热点优化（`src/jit`）说明

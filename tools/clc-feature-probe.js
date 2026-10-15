@@ -199,10 +199,10 @@ const PROBES = {
       src: 'class A {\n  init(v) { this.v = v }\n  base() { return this.v }\n}\nclass B extends A {\n  mid() { return this.base() * 2 }\n}\nclass C extends B {\n  top() { return this.mid() + 1 }\n}\nc = C(5)\nprint(c.base())\nprint(c.mid())\nprint(c.top())',
     },
     // 三层 super：C.speak 调 B.speak，B.speak 调 A.speak。
-    // ⚠️ 解释器在此**栈溢出**（见 knownDivergence），CLC 给出的是 JS 语义下的正确结果。
+    // 曾经是已知分歧（解释器按「实例的 superClass」解析 super → 无限递归栈溢出），
+    // 现已修：解释器改为按「方法所属的类」解析（见 evaluateSuperCall 与 __class__ 绑定）。
     {
       name: 'class-deep-super',
-      knownDivergence: '解释器的 super 解析按「实例的 superClass」而不是「方法所属的类」：三层 super() 时 B.init 里的 super() 又解析回 B.init，无限递归栈溢出。CLC 按方法所属类解析（C→B→A），结果正确。',
       src: 'class A {\n  init() { this.s = "A" }\n  speak() { return this.s }\n}\nclass B extends A {\n  init() { super() this.s = this.s + "B" }\n  speak() { return super.speak() + "B" }\n}\nclass C extends B {\n  init() { super() this.s = this.s + "C" }\n  speak() { return super.speak() + "C" }\n}\nc = C()\nprint(c.s)\nprint(c.speak())',
     },
     // 覆盖 + 父类字段：子类同名方法覆盖父类，super 仍能取到父类那一份。
@@ -283,12 +283,27 @@ const PROBES = {
       src: 'fn boom() {\n  return len({})\n}\nok = true || boom()\nprint(ok)',
     },
     {
-      // 仍未对齐的一条：解释器 `evaluateLogical` 返回**操作数本身**（JS 语义），
-      // 而两套 CLC（种子 + TS CLC）都返回布尔。只有逻辑表达式的**值**被直接使用时才可见
-      // （放在 `if` 条件里无差别，因为两边都按真值判断）。属独立缺口，本次未动。
+      // 逻辑表达式的**值**（不只是真值）也要与解释器一致：`0 && 5` 应得 `0`（JS 语义）。
+      // 种子 CLC 曾返回布尔 `false` —— 现已用 GNU 语句表达式做到
+      // 「短路 + 左侧单次求值 + 返回操作数本身」三者兼得（见 clc_cli_full.seed 的 gCExpr）。
       name: 'logic-value-is-operand',
-      knownGap: '解释器 `0 && 5` 返回操作数 0，CLC 返回布尔 false；两套 CLC 彼此一致，但与解释器不一致',
       src: 'x = 0 && 5\nprint(x)',
+    },
+    {
+      // `||` 同理：返回操作数本身，`5 || 0` 得 5。
+      name: 'logic-value-or-operand',
+      src: 'x = 5 || 0\nprint(x)',
+    },
+    {
+      // 左侧只能求值一次：`h()` 必须只打印一次 h。
+      // （三元式 `sl_to_bool(l) ? r : l` 会让 l 求值两次，这条能抓住那种退化。）
+      name: 'logic-lhs-evaluated-once',
+      src: 'fn h() {\n  print("h")\n  return 0\n}\nx = h() && 5\nprint(x)',
+    },
+    {
+      // 右侧短路：`0 && g()` 时 g 不该被调用（不该打印 g）。
+      name: 'logic-rhs-shortcircuit',
+      src: 'fn g() {\n  print("g")\n  return 2\n}\nx = 0 && g()\nprint(x)',
     },
   ],
 };

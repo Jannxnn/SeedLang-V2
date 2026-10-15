@@ -130,7 +130,7 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 | P1 | `//` 单行注释 / `/* */` 多行注释 | ✅ 已支持（`tools/clc-bootstrap-acceptance.js` 的 `comment` 用例） |
 | P2 | `try/catch/throw` 错误处理 | 🟡 部分：**切片 1** 已可用 —— `throw expr` + `try { } catch(e) { }`（setjmp/longjmp 实现）；catch 绑定抛出值的**字符串形式**，未捕获时写 stderr + `exit(1)`（与解释器一致）；**不支持 `finally`**（解释器里 finally 块同样不执行）。验收：`npm run verify:clc-feature` |
 | P2 | `import/export` 模块系统 | ⬜ 计划中 |
-| P3 | `class` 类定义与继承 | ✅ **已支持** —— 构造（`init`）、字段、**方法分派**、`extends` **继承**、`super(...)` 构造转发、`super.m()` 父方法调用全部可用，并与解释器语义对齐。种子走动态 map 模型（方法表存进实例 map，`sl_v_call_method` 分派；`super` 在编译期解析到具体类）。验收：`npm run verify:clc-feature class`（12 条探针，11 PASS + 1 已知分歧）；详见 `docs/CLC_CLASS_STATUS.md` |
+| P3 | `class` 类定义与继承 | ✅ **已支持** —— 构造（`init`）、字段、**方法分派**、`extends` **继承**、`super(...)` 构造转发、`super.m()` 父方法调用全部可用，并与解释器语义对齐。种子走动态 map 模型（方法表存进实例 map，`sl_v_call_method` 分派；`super` 在编译期解析到具体类）。验收：`npm run verify:clc-feature class`（12 条探针**全部 PASS**）；详见 `docs/CLC_CLASS_STATUS.md` |
 | P3 | `match` 模式匹配 | 🟡 部分：**切片 1** 已可用 —— 字面量模式（数字/字符串/布尔）+ 通配 `_`，含「无匹配项抛运行时错误」；范围 `1..10` / 守卫 `when` / 解构 / 或模式未实现。验收：`npm run verify:clc-feature` |
 | P3 | `generics` 泛型 | ⬜ 计划中 |
 
@@ -141,6 +141,10 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 > 3. **§7 G** `len(<map>)` 与解释器不一致（CLC 静默返回 0，现改为与解释器同样报错）；
 > 4. **§8 H** 编译器自身的全局量被函数局部量**遮蔽**（`gIntArrays` 推断结果被整份丢弃）；
 > 5. **§9 I** `&&` / `||` 不求值短路 —— 这是 G 变严格后**自举链 gen3 断裂**的直接原因。
+>    后已进一步改为 GNU 语句表达式，同时把**值语义**也对齐解释器（`0 && 5` 得 `0` 而非 `false`）。
+>
+> 另修一处**解释器**自身的缺陷（§13）：`super` 原先按「实例的父类」解析，三层继承时无限递归栈溢出，
+> 现改为按「方法所属的类」解析。
 >
 > 自举三条路径现状：A `20/20`（且**生成的 C 逐字节相同**）、B `13/13` + **逐字节不动点（gen4）**、C `18/18`；
 > 冒烟 `9/9`（**严格模式 `SEED_CLC_BOOTSTRAP_STRICT=1`，0 skipped** —— 默认模式下定点项会在哈希不等时静默 SKIP）。
