@@ -99,42 +99,34 @@ npm run diff:engines -- path/to/file.seed
 | `known:vm-debug-noise` | VM 把 `[LEAF-DBG]` 之类调试输出混进 stdout |
 | `timeout` | 某一侧超时 |
 
-#### `known:import-binding`：普通 `import "x"` 是否往当前作用域注入名字
+#### `known:import-binding`：普通 `import "x"` 的绑定口径 —— **已统一（2026-10-15）**
 
-2026-10-15 实测的三方口径：
+三方口径现在一致（`import "./lib.seed"`，lib 里定义 `fn greet`，随后直接 `greet("x")`）：
 
-| 引擎 | `import "./lib.seed"`（lib 里定义 `fn greet`）后直接 `greet("x")` |
+| 引擎 | 做法 |
 |---|---|
-| 解释器（`src/core/interpreter.ts`） | **可用** —— 模块新增的全部全局名注入当前作用域 |
-| CLC（`selfhost/clc/clc_cli_full.seed` 的 `expandImports`） | **可用** —— 编译期把模块顶层定义**内联**进当前编译单元 |
-| VM（`IMPORT` 操作码） | **不可用** —— 只把模块对象压栈，不注入任何名字；只有 `import "x" as m` 会把模块对象绑给 `m` |
+| 解释器（`src/core/interpreter.ts`） | 运行期把模块**新增的全部全局名**注入当前作用域 |
+| CLC（`selfhost/clc/clc_cli_full.seed` 的 `expandImports`） | 编译期把模块顶层定义**内联**进当前编译单元 |
+| VM（`src/runtime/vm/compiler.js` 的 `_inlineFileImports`） | **同样是编译期内联**（原先只把模块对象压栈，是少数派） |
 
-也就是说**解释器与 CLC 一致，VM 是少数派**。`tools/clc-feature-probe.js` 的 `import`
-组因此只做多文件自校验（`files` + `expected`），**不**对比解释器。
+⚠️ **VM 为什么必须内联、不能"运行期注入导出名"**：VM 原本用 `resolveFileModule`
+起一个**子 VM** 跑模块，再把子 VM 的 globals 当导出。但子 VM 里定义出来的函数，
+其字节码里的**全局槽位号**是按子 VM 的编译器分配的，在主 VM 里执行时对不上 —— 实测
+`import "./lib.seed" as m; m.getx()`（lib 里 `x = 5` + `fn getx() { return x }`）
+返回 `null`（**静默错值**）；模块自己的 `print` 也被子 VM 的输出缓冲吞掉。
+内联后一切都在同一个编译单元里，槽位、输出、闭包全部自然一致。
 
-要统一的话需要改 VM 的 `IMPORT` 操作码，而它在三处各有一份实现
-（`run_full.js` / `execute_op_inline.js` / `run_from_ip.js`），改动面不小 —— 未做。
-在那之前，任何依赖 `import` 的语料在 `npm run diff:engines` 里都会落到这一类，
-**属于既定差异，不是缺陷**。
+**仍保留的差异（预存在，未修）**：
+- `import "<文件>" as m`（命名空间绑定）**不走内联**，仍用子 VM —— 于是
+  "模块函数读自己的模块级全局"仍会拿到 `null`、模块级 `print` 仍被吞掉。
+- 命名内置模块（`import parallel as p`）**只有 VM 支持**（`vm.initModules()` 注册表：
+  `parallel` / `regex` / `matrix` 等）；解释器没有注册表
+  （`Module not found: 'parallel'`），CLC 直接
+  `Parse error: expected a string path after 'import'`。
+  `tests/seed/basic/math_module.seed`（`import math` + `math.pow(2 10)`，EXPECT 1024）
+  两个引擎都跑不了 —— 那是"内置模块注册表"的缺口，与文件 import 是两码事。
 
-##### 同类的第二处：**命名内置模块只有 VM 支持**
-
-```seed
-import parallel as p
-print(1)
-```
-| 引擎 | 结果 |
-|---|---|
-| VM | ✅ 正常（`this.modules` 注册表，`vm.initModules()` 提供 `parallel` / `regex` / `matrix` 等） |
-| 解释器 | ❌ `Runtime Error: Module not found: 'parallel'` |
-
-解释器**没有内置模块注册表** —— `executeImport` 只做文件解析。CLC 同样只认字符串路径
-（`parseImportStmt` 要求 `import` 后面是 STRING），所以 `import parallel as p` 在 CLC 下
-直接报 `Parse error: expected a string path after 'import'`。
-
-`tests/seed/basic/math_module.seed`（`import math` + `math.pow(2 10)`，注释写 `EXPECT: 1024`）
-就是踩这个：**两个引擎都跑不了**（VM 无 `math` 模块，解释器无注册表）。
-它要的是"内置模块注册表"，与文件 import 是两码事。
+回归：`tests/unit/test-vm-import.js`（8 条，逐条对照 VM 与解释器）。
 
 **分类器的过度归类是本工具最危险的失效模式**（会把真 bug 洗白成"已知"），
 因此规则被独立测试固定：`tests/unit/test-diff-classifier.js`，其中两条专门要求

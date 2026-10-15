@@ -329,10 +329,12 @@ import "./lib.seed" { a, b }   // 只引入列出的名字
 > 模块导出口径：被 import 的文件顶层执行后**新增的全部全局名**都算导出
 > （不靠 `export` 关键字筛选），同一模块只执行一次。
 >
-> ⚠️ **引擎差异**：普通 `import "./lib.seed"` 之后直接调用 lib 里的函数，在
-> **解释器**与 **CLC** 下可用，在 **VM**（`--vm`）下不可用 —— VM 只把模块对象压栈、
-> 不往当前作用域注入名字，需要写 `import "./lib.seed" as m` 再用 `m.fn()`。
-> 详见 [VM_CHARACTERISTICS.md](./VM_CHARACTERISTICS.md) §3 的 `known:import-binding`。
+> ⚠️ **引擎差异（2026-10-15 已统一）**：普通 `import "./lib.seed"` 之后直接调用 lib 里的
+> 函数，在**解释器**、**CLC** 与 **VM**（`--vm`）下都可用 —— 三者都是"模块顶层新增的
+> 全局名进入当前作用域"（VM 现在也是编译期内联）。
+> 仍有一处预存在的差异：`import "<文件>" as m` 在 VM 下走子 VM，
+> 模块函数读自己的模块级全局会拿到 `null`。详见
+> [VM_CHARACTERISTICS.md](./VM_CHARACTERISTICS.md) §3 的 `known:import-binding`。
 
 ## Comments
 

@@ -359,7 +359,73 @@ class Compiler {
             }
         }
     }
+    /**
+     * **把普通 `import "<文件>"` 在编译期展开**（内联被导入文件的顶层语句）。
+     *
+     * 为什么必须内联、而不是运行期"注入导出名"：
+     * 运行期路线是 `resolveFileModule` 起一个**子 VM** 跑模块，再把它的 globals 当导出。
+     * 但子 VM 里定义出来的函数，其字节码里的**全局槽位号**是按子 VM 的编译器分配的，
+     * 在主 VM 里执行时对不上 —— 实测 `import "./lib.seed" as m; m.getx()`（lib 里
+     * `x = 5` + `fn getx() { return x }`）返回 `null`；模块自己的 `print` 也被子 VM
+     * 的输出缓冲吞掉。内联则一切都在同一个编译单元里，槽位、输出、闭包全部自然一致。
+     *
+     * 语义与 CLC 的 `expandImports` 一致：模块顶层定义**直接进入当前编译单元**，
+     * `export` 是透明标记；同一文件只内联一次（`seen` 去重，天然支持菱形依赖）。
+     *
+     * **不处理**的两类（保持原行为）：
+     *   - `import "<文件>" as m`（命名空间绑定）—— 仍走运行期 IMPORT 操作码；
+     *   - `import <名字>`（命名内置模块，如 `parallel`）—— 文件不存在，不展开。
+     */
+    _inlineFileImports(ast) {
+        if (!ast || !Array.isArray(ast.body)) return;
+        const fs = require('fs');
+        const path = require('path');
+        const seen = new Set();
+        const out = [];
+        const walk = (stmts) => {
+            for (const s of stmts) {
+                if (s && (s.type === 'import' || s.type === 'Import') && !s.importMacros && !s.alias) {
+                    const file = this._resolveImportFile(s.moduleName || s.module);
+                    if (file) {
+                        if (seen.has(file)) continue;      // 菱形依赖：只内联一次
+                        seen.add(file);
+                        let modAst = null;
+                        try {
+                            modAst = new Parser().parse(fs.readFileSync(file, 'utf-8'));
+                        } catch (e) {
+                            modAst = null;
+                        }
+                        if (modAst && Array.isArray(modAst.body)) walk(modAst.body);
+                        continue;                          // 丢掉 import 语句本身
+                    }
+                    // 文件不存在（命名内置模块 / 路径写错）：保留语句，交给运行期报错。
+                }
+                out.push(s);
+            }
+        };
+        walk(ast.body);
+        ast.body = out;
+    }
+    /** 解析 `import` 指向的**文件**；不是文件（命名内置模块 / 找不到）返回 null。 */
+    _resolveImportFile(moduleName) {
+        if (typeof moduleName !== 'string' || !moduleName) return null;
+        const fs = require('fs');
+        const path = require('path');
+        let modulePath = moduleName;
+        if (!path.isAbsolute(modulePath)) modulePath = path.resolve(process.cwd(), modulePath);
+        if (fs.existsSync(modulePath)) return modulePath;
+        const seedPath = modulePath + '.seed';
+        if (fs.existsSync(seedPath)) return seedPath;
+        return null;
+    }
     compile(ast) {
+        /**
+         * 普通 `import "<文件>"` 先**在编译期内联**掉，必须早于本函数里所有
+         * 依赖 `ast.body` 的步骤（尤其 `_bodyRef` 的赋值与 `_seedTopLevelGlobals`），
+         * 否则模块里的顶层定义不会被登记成全局、且 `_bodyRef` 会指向旧数组。
+         * 见 `_inlineFileImports`。
+         */
+        this._inlineFileImports(ast);
         this.code = [];
         this.consts = [];
         this.vars = {};

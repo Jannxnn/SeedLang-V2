@@ -3709,12 +3709,17 @@ export class Interpreter {
       });
     }
 
-    // 普通 `import "x"` → 把导出的名字注入当前作用域；`{ a, b }` 限定子集。
-    const names = importStmt.items && importStmt.items.length > 0
-      ? importStmt.items
-      : Array.from(exports.keys());
-    for (const name of names) {
-      if (exports.has(name)) this.environment.define(name, exports.get(name)!);
+    // 口径（与 VM 一致）：
+    //   `import "x" as m`     -> **只**绑命名空间对象（不注入裸名）
+    //   `import "x"`          -> 注入模块的全部导出名
+    //   `import "x" { a, b }` -> 只注入列出的名字
+    if (!importStmt.alias) {
+      const names = importStmt.items && importStmt.items.length > 0
+        ? importStmt.items
+        : Array.from(exports.keys());
+      for (const name of names) {
+        if (exports.has(name)) this.environment.define(name, exports.get(name)!);
+      }
     }
     return { type: 'null', value: null };
   }
