@@ -3535,21 +3535,39 @@ export function compileToC(source: string, options: any = {}): string {
           const args = expr.arguments || expr.args || [];
           for (let i = 0; i < args.length && i < initInfo.params.length; i++) {
             const argType = exprType(args[i]);
-            if (argType !== 'long long') {
-              const paramName = initInfo.params[i];
-              const propType = cls.properties.get(paramName);
-              if (propType === 'long long') {
-                cls.properties.set(paramName, argType);
-              }
-              if (cls.superClass) {
-                let ancestorName: string | undefined = cls.superClass;
-                while (ancestorName) {
-                  const ancestorCls = classDefs.get(ancestorName);
-                  if (ancestorCls && ancestorCls.properties.get(paramName) === 'long long') {
-                    ancestorCls.properties.set(paramName, argType);
-                  }
-                  ancestorName = ancestorCls?.superClass;
+            /**
+             * **构造函数的调用点是字段/形参类型的唯一可靠来源** ——
+             * 字段本身没有声明类型（`class C { init(v) { this.v = v } }` 里 `v` 的
+             * 类型只能从"谁来构造它"得知）。
+             *
+             * ⚠️ 判据必须用"**确实拿到了类型**"：非默认值，或**数字字面量**。
+             * 不能把 `exprType` 的默认值 `long long` 当证据 —— 它对未知名字也返回它。
+             *
+             * ⚠️ 必须**同时**写回字段与 `init` 形参。只写一边就会造出
+             * `typedef struct { long long v; }` 配 `sl_C_new(char* sl_v)` 这种
+             * **编不过**的组合（复现与根因见 docs/CLC_CLASS_STATUS.md §8）。
+             */
+            const a = args[i];
+            const numericLiteral = !!a && (a.type === 'NumberLiteral' || a.type === 'Number');
+            if (argType === 'long long' && !numericLiteral) continue;
+            const paramName = initInfo.params[i];
+            const propType = cls.properties.get(paramName);
+            if (propType === 'long long') {
+              cls.properties.set(paramName, argType);
+            }
+            const pts = funcParamTypes.get(`${calleeName}_init`);
+            if (pts && i < pts.length && pts[i] !== argType) pts[i] = argType;
+            if (cls.superClass) {
+              let ancestorName: string | undefined = cls.superClass;
+              while (ancestorName) {
+                const ancestorCls = classDefs.get(ancestorName);
+                if (ancestorCls && ancestorCls.properties.get(paramName) === 'long long') {
+                  ancestorCls.properties.set(paramName, argType);
                 }
+                // 父类的 init 形参同样要跟着改 —— 子类不写 init 时会转发给父类。
+                const apts = funcParamTypes.get(`${ancestorName}_init`);
+                if (apts && i < apts.length && apts[i] !== argType) apts[i] = argType;
+                ancestorName = ancestorCls?.superClass;
               }
             }
           }

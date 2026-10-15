@@ -18,7 +18,17 @@
  *   SEED_CLC_WIN32_GUI_TEST=1 显式启用会弹窗的 Win32 GUI 测试（默认跳过）
  *   CLC_MAX_GC_RUNS=<n>       限制真正执行编译的用例数（用于在慢机器上限流）
  */
-const { execSync } = require('child_process');
+/**
+ * ⚠️ **一律用 `execFileSync`，不要用 `execSync`**。
+ *
+ * `execSync` 在 Windows 上要经 `cmd.exe`，而本机（ConPTY 沙箱）**间歇性地连 cmd.exe 都
+ * spawn 不出来** —— 报 `spawnSync C:\WINDOWS\system32\cmd.exe EBUSY`，
+ * 于是**上百个用例成片假失败**（实测：118 条里 102 条全是这个错，一条断言都没跑到）。
+ * `tools/scan-clc-errors.js` 早为同一原因改用异步 spawn；这里用 `execFileSync` 直连
+ * gcc/exe，根本不创建 shell，问题消失。stdio 也显式写 `['ignore','pipe','pipe']`
+ * —— 三通道全管道同样会 EBUSY。
+ */
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -110,8 +120,8 @@ function probeCCompiler() {
         fs.writeFileSync(src, '#include <stdio.h>\nint main(void){ printf("ok"); return 0; }\n');
         // 显式 stdio（stdin ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY，
         // 会让探测误判"编译器坏了"，进而把上百个 CLC 用例全部静默 SKIP。
-        execSync(`"${GCC}" -O0 -o "${exe}" "${src}"`, { stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, env: GCC_ENV });
-        const out = execSync(`"${exe}"`, { encoding: 'utf-8', timeout: 15000, env: GCC_ENV, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+        execFileSync(GCC, ['-O0', '-o', exe, src], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, env: GCC_ENV });
+        const out = execFileSync(exe, [], { encoding: 'utf-8', timeout: 15000, env: GCC_ENV, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
         if (out !== 'ok') return `C compiler produced no output when running a hello-world`;
         return null;
     } catch (e) {
@@ -156,8 +166,8 @@ function compileAndRun(seedCode, testId) {
         const cCode = cli.compileToC(seedCode);
         fs.writeFileSync(cFile, cCode);
         const optLevel = process.env.CLC_OPT || '-O0';
-        execSync(`"${GCC}" ${optLevel} -o "${exeFile}" "${cFile}" -lm`, { stdio: 'pipe', timeout: 30000, env: GCC_ENV });
-        const output = execSync(`"${exeFile}"`, { encoding: 'utf-8', timeout: 10000 }).trim();
+        execFileSync(GCC, [optLevel, '-o', exeFile, cFile, '-lm'], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, env: GCC_ENV });
+        const output = execFileSync(exeFile, [], { encoding: 'utf-8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
         return output;
     } finally {
         try { fs.unlinkSync(cFile); } catch (e) {}
@@ -431,6 +441,64 @@ print(c.describe())
 `, ++testId);
     const lines = outputLines(output);
     if (lines[0] !== 'Sun r=5') return `expected 'Sun r=5' got '${lines[0]}'`;
+});
+
+/**
+ * `init` 形参类型必须**同时**写回字段与形参 —— 两者不一致就会生成编不过的 C。
+ *
+ * 原缺陷（见 docs/CLC_CLASS_STATUS.md §8）：`inferParamTypesFromUsage` 把
+ * 「形参存进字段」当字符串证据，于是形参成 `char*`，而字段（`exprType` 默认）
+ * 仍是 `long long`，生成
+ *     typedef struct { long long v; } SlC;
+ *     SlC* sl_C_new(char* sl_v) { ... self->v = sl_v; }   // gcc: assignment to
+ *                                                          // 'long long int' from 'char *'
+ * 只有"字段既没被数值使用、又只被当作任意值使用"时才暴露 ——
+ * 所以既有用例（字段都参与算术）全都绕过了它。
+ */
+test('class init param inferred from call site: int arg + field only printed', () => {
+    const output = compileAndRun(`
+class C {
+    init(v) {
+        this.v = v
+    }
+}
+c = C(44)
+print(c.v)
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== '44') return `expected 44 got ${lines[0]}`;
+});
+
+test('class init param: string arg still works (no regression)', () => {
+    const output = compileAndRun(`
+class A {
+    init(name) {
+        this.name = name
+    }
+}
+a = A("cat")
+print(a.name)
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== 'cat') return `expected 'cat' got '${lines[0]}'`;
+});
+
+test('class init param: numeric field still works (no regression)', () => {
+    const output = compileAndRun(`
+class P {
+    init(x y) {
+        this.x = x
+        this.y = y
+    }
+    sumSquare() {
+        return this.x * this.x + this.y * this.y
+    }
+}
+p = P(3 4)
+print(p.sumSquare())
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== '25') return `expected 25 got ${lines[0]}`;
 });
 
 test('object literal with SlMap', () => {
@@ -1548,13 +1616,15 @@ test('Win32 GUI CLC: MinGW links sl_win32_rt.c (Windows + gcc only)', () => {
     fs.writeFileSync(cFile, cCode);
     try {
         const optLevel = process.env.CLC_OPT || '-O0';
-        const sfx = '-mwindows -municode -luser32 -lgdi32 -lcomdlg32 -lwinmm';
         const inc = path.join(__dirname, '..', '..', 'tools', 'clc');
         const linkMs = parseInt(process.env.SEED_CLC_WIN32_LINK_TEST_MS || '', 10) || 180000;
-        execSync(`"${GCC}" ${optLevel} -I"${inc}" -o "${exeFile}" "${cFile}" "${RT}" ${sfx}`, { stdio: 'pipe', timeout: linkMs, env: GCC_ENV });
-        execSync(`"${exeFile}"`, {
+        execFileSync(GCC, [optLevel, `-I${inc}`, '-o', exeFile, cFile, RT,
+            '-mwindows', '-municode', '-luser32', '-lgdi32', '-lcomdlg32', '-lwinmm'],
+            { stdio: ['ignore', 'pipe', 'pipe'], timeout: linkMs, env: GCC_ENV });
+        execFileSync(exeFile, [], {
             encoding: 'utf-8',
             timeout: 30000,
+            stdio: ['ignore', 'pipe', 'pipe'],
             env: { ...GCC_ENV, SEED_WIN32_AUTOCLOSE: '1' }
         });
     } finally {

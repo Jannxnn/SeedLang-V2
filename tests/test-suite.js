@@ -89,7 +89,10 @@ const allTestFiles = [
     { name: 'Token Counter Test', file: 'unit/test-token-counter.js', expected: 17, format: 'unit', tier: TIER_QUICK },
     { name: 'compileToJS Output Test', file: 'unit/test-compile-to-js.js', expected: 16, format: 'unit', timeout: 300, tier: TIER_QUICK },
     { name: 'Stability Deliverable (Seed golden)', file: 'deliverables/test-stability-deliverable.js', expected: 2, format: 'unit', tier: TIER_QUICK },
-    { name: 'CLC compileToC Test', file: 'unit/test-compile-to-c.js', expected: 115, format: 'unit', tier: TIER_FULL },
+    // 实测要跑 100+ 次 gcc，真实耗时 10–20 分钟（本机 19m54s），远超默认的 120s。
+    // 不给显式 timeout 就会在 --full 下被**误杀成假失败**（表现为 "15/114" 这类残缺计数，
+    // 而不是 "(Timeout)"）。慢机器上可用 CLC_MAX_GC_RUNS 限流。
+    { name: 'CLC compileToC Test', file: 'unit/test-compile-to-c.js', expected: 118, format: 'unit', timeout: 1800, tier: TIER_FULL },
     { name: 'Document Consistency Test', file: 'integration/test-doc-consistency.js', expected: 0, isRequired: true, slow: true, tier: TIER_FULL },
     { name: 'Seed Syntax Guard Test', file: 'integration/test-seed-syntax-guard.js', expected: 1, format: 'summary', tier: TIER_QUICK },
     { name: 'Language Spec Test', file: 'core/test-language-spec.js', expected: 38, format: 'spec', tier: TIER_QUICK },
