@@ -501,6 +501,72 @@ print(p.sumSquare())
     if (lines[0] !== '25') return `expected 25 got ${lines[0]}`;
 });
 
+/**
+ * 调用点实参**不是字面量**时也必须判对 —— 这几条是"只认字面量"版本的漏网之鱼。
+ * 关键：`exprType` 对顶层变量在那一刻还给不出答案，所以类推断另外查了一份
+ * "顶层字面量赋值"表（见 `topLevelLiteralTypes`）。
+ */
+test('class init param: int variable argument', () => {
+    const output = compileAndRun(`
+x = 44
+class C {
+    init(v) {
+        this.v = v
+    }
+}
+c = C(x)
+print(c.v)
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== '44') return `expected 44 got ${lines[0]}`;
+});
+
+test('class init param: string variable argument', () => {
+    const output = compileAndRun(`
+s = "dog"
+class A {
+    init(name) {
+        this.name = name
+    }
+}
+a = A(s)
+print(a.name)
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== 'dog') return `expected 'dog' got '${lines[0]}'`;
+});
+
+test('class init param: expression argument', () => {
+    const output = compileAndRun(`
+class C {
+    init(v) {
+        this.v = v
+    }
+}
+c = C(1 + 2)
+print(c.v)
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== '3') return `expected 3 got ${lines[0]}`;
+});
+
+test('class init param: function-call argument', () => {
+    const output = compileAndRun(`
+fn f() {
+    return 44
+}
+class C {
+    init(v) {
+        this.v = v
+    }
+}
+c = C(f())
+print(c.v)
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== '44') return `expected 44 got ${lines[0]}`;
+});
+
 test('object literal with SlMap', () => {
     const output = compileAndRun(`
 obj = { name: "Alice" age: 30 score: 95 }
