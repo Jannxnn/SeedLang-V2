@@ -60,6 +60,8 @@ async function main() {
       scanned++;
       if (errs.length === 0) {
         tally.set('（无 error —— 可能只是链接失败）', (tally.get('（无 error —— 可能只是链接失败）') || 0) + 1);
+        if (!samples.has('（无 error —— 可能只是链接失败）')) samples.set('（无 error —— 可能只是链接失败）', rel);
+        else samples.set('（无 error —— 可能只是链接失败）', samples.get('（无 error —— 可能只是链接失败）') + '  ' + rel);
         continue;
       }
       const first = errs[0];
