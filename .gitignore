@@ -63,6 +63,10 @@ Thumbs.db
 build/
 scratch/
 
+# bench/run.js writes generated C (--compile-c -o bin/bench_*.c) and compiled
+# binaries here; everything under bench/bin/ is a build artefact. The hand-written
+# cross-language reference sources live in bench/sources/ and bench/industry/sources/.
+/bench/bin/
 /bench/industry/bin/
 /bench/samples/*.exe
 
@@ -82,9 +86,6 @@ tests/bootstrap/bootstrap-compare-report.json
 
 bench/debug_*.js
 bench/_bench_*.js
-bench/bin/*.exe
-bench/bin/*.pdb
-bench/bin/*.zip
 
 # Game bench CI writes here; keep history/*.jsonl curated separately if needed
 bench/game/out/
