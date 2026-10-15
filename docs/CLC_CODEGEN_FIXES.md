@@ -1028,3 +1028,205 @@ if (sbVarReassigned) return `${pad}while (${cond}) {\n${bodyCode}\n${pad}}`;
 ⚠️ 注意 `npm test` 是 **Standard 模式**，**不跑 TIER_FULL 的 `test-compile-to-c.js`** ——
 改了这个文件要单独 `node tests/unit/test-compile-to-c.js`，
 并同步 `tests/test-suite.js` 里的 `expected`（当前 115）。
+
+## 16. 一轮「语料覆盖度」系统排查（299 个 `.seed` 全量差分）
+
+### 16.0 先建度量：差分模式 + 诊断工具
+
+以前没有"CLC 在真实语料上到底能跑多少"的度量，只能靠零散案例。本轮先补工具：
+
+- `tools/diff-engines.js --clc [--jobs N]` —— 三路对比
+  （**解释器 / CLC 编译出的二进制 / 直接跑**），按结果分类。
+  分类口径：`match` / `build-fail` / `divergent` / `unsupported` /
+  `interp-builtin-gap` / `gui-skip` / `timeout`。
+- 诊断工具 6 个（都**异步 `spawn`**，见下）：`scan-clc-errors.js`、
+  `type-hole-correlate.js`、`find-missing-runtime-fns.js`、
+  `classify-build-fails.js`、`probe-ptr-mismatch.js`、`type-trace-aggregate.js`。
+
+⚠️ **`spawnSync` 在本机调 gcc 会间歇 `EBUSY`**（Windows ConPTY 沙箱），
+所以这些工具一律用异步 `spawn`。同源问题见 `tests/unit/test-compile-to-c.js`
+改用 `execFileSync` 的那次修复。
+
+**全量一次约 9–12 分钟**：299 个文件 × 单例 ~10 s ÷ 8 并发。
+单例耗时分解（实测）：解释器 0.76 s + CLC 编译 4.58 s + gcc 4.07 s + 跑二进制 0.63 s，
+而 **`user` CPU 时间不到 0.3 s** —— 瓶颈是**进程启动**，不是计算。
+
+### 16.1 最大收益来自「让编译器如实报告」（机制级）
+
+**症状**：175/299 个文件 `build-fail`，但**看不出原因**。
+
+**根因**：编译器回退链 `cl → gcc → clang → tcc` 每步 `catch { /* try next */ }`，
+把真实诊断**全部吞掉**。更糟的是**降级成功也不告知** —— gcc 拒绝、tcc 通过时，
+用户拿到一个二进制，完全不知道 gcc 说了什么。
+
+**修法**：
+1. 记录每次尝试，区分 `missing`（ENOENT/EACCES，真没装）与 `failed`（跑起来了但拒绝）；
+2. 全军覆没时打印各编译器的真实 `error:` 行；
+3. **降级成功但有编译器拒绝时主动警告**；
+4. `SEED_CLC_STRICT_BUILD=1` → 这种情况直接 `exit 4`（默认保留降级行为）。
+
+**效果**：`build-fail` **175 → 94**（其中 32 个变成显式 `unsupported`，19 个变成 `match`）。
+**这是本轮收益的绝大部分来源。**
+
+> 教训：**"静默降级"是最贵的缺陷**。它不产生错误信息，只产生"看起来正常"。
+> 本项目已有多次同类记录（`sl_v_len` 对非数组静默返回 0、自举定点项静默 SKIP）。
+
+### 16.2 嵌套函数定义 → 硬拒绝
+
+CLC 不支持函数体内再定义 `fn`。原行为是**静默生成错代码**，两种表现：
+`fn dfs` 被整个丢掉（调用点仍生成 `sl_dfs(...)`）；
+更隐蔽的是 `fn find(x)` 被丢掉后 `find(x)` 落到内置数组版 `sl_arr_find(arr, undefined)`
+—— `undefined` 是个 C 标识符，直接 `'undefined' undeclared`。
+
+改为 `throw new ClcCompileError`，退出码 2，消息点名函数并给修法。
+
+### 16.3 柯里化调用 `f(x)(y)` → 硬拒绝
+
+`cExpr` 的 Call 分支在拿不到被调用者名字时**兜底成字面量 `unknown`**：
+```ts
+const name = typeof calleeName === 'string' ? calleeName : (calleeName.name || 'unknown');
+```
+于是 `make(4)(5)(6)` 生成 `sl_unknown(6)` —— 一个从未定义的符号。
+
+**踩坑**：第一版预检的递归键只列了**语句字段**
+（`body`/`thenBranch`/`callee`/`arguments`…），而 `result = make(4)(5)(6)`
+的表达式在 **Assignment 的 `value`** 字段里 → **检测完全没触发**。
+**写 AST 遍历时，语句键和表达式键都要列。**
+
+### 16.4 缺陷 L：异常值的类型链（三处，缺一不可）
+
+```c
+static long long sl_exception_val = 0;   // ① 运行时：存成 long long
+sl_exception_val = "x";                  // ② throw "x" —— 把 char* 赋给它
+long long sl_e = sl_exception_val;       // ③ catch 绑定 e 也是 long long
+```
+实测这是全语料 `build-fail` 的**最大单一来源**（按首个错误统计占 54%）。
+
+**修法**：
+1. `sl_exception_val` 改为 `char*`（设计上就是"抛出值的字符串形式"）；
+2. Throw 分支按 `exprType` 装箱后转字符串
+   （装箱规则抄自 `cExpr` 的 ArrayLiteral 分支：`sl_str`/`sl_box_arr`/`sl_map`/`sl_dbl`/`sl_ptr`/`sl_int`）；
+3. catch 绑定改 `char*`，**并且必须 `stringVars.add(catchParam)`** ——
+   只改声明不改登记的话 `exprType(e)` 仍返回 `long long`，块内对 `e` 的字符串操作照样生成整数访问。
+
+**连带缺陷**：`hasResult` 的自动打印写死
+`printf("%lld\n", (long long)sl_result);`，于是**字符串 `result` 被当整数打印**，
+输出垃圾地址值（`error_finally.seed` 打出 `2268109333280`）。
+改为按 `varType('result')` 选格式（规则与 `print()` 的 cExpr 分支一致）。
+
+**效果**：`build-fail 134 → 120`（**−14**），`match 103 → 110`。
+`error_finally.seed` → `catch-finally`，与 `EXPECT` 一致。
+
+### 16.5 缺陷 M：CONST 提升漏判自增
+
+```c
+const long long sl_counter = 0;   // 提升成了 const
+sl_counter++;                     // gcc: increment of read-only variable
+```
+"是否在别处被再次写入"的检查**只匹配 `sl_x = …`**，漏了 `x++` / `x--` / `x += …`。
+抽出 `isReassigned(code, name, initVal)` 补一条
+`\bsl_<name>\s*(?:\+\+|--|[-+*/%&|^]=|<<=|>>=)`。
+
+> ⚠️ 由此发现**早期几轮的 `clc:match` 分类不可靠**：
+> `retry_pattern.seed` 当时就编不过却被记为 `match`（换两份头文件都复现、判定稳定）。
+> **`clc:match` 这类"没报错"的结论要抽验，别只信汇总计数。**
+
+### 16.6 缺陷 N/O：计算成员访问 `obj[k]` 的读写两侧
+
+**读侧**（约 4960 行）与**写侧**（Member 赋值分支）都**只在 `if (!t.computed)` 里处理映射**
+—— 于是**方括号写法 `cache["k"]` 永远落到数组路径**，点号写法 `cache.k` 才正确。
+
+```c
+SlArray* sl_cache = 0;                              // ❌ 声明成数组
+sl_cache = ({ SlMap* _obj_1 = sl_map_new(4); … });  // ✅ 赋值却是 map
+```
+
+**写侧修法**：在 `if (!t.computed)` 之后补计算属性的 map 分支，key 按类型装箱。
+**读侧修法**：key 的转换按类型判断（`sl_map_get` 的 key 形参是 `const char*`，
+字符串 key 必须原样传；只有整数 key 才 `sl_str_from_int`）。
+
+**效果：`build-fail` 零变化（120 → 120）。**
+最小复现修好了，但语料一个都没动 —— 因为语料里 `cache` 是**函数局部变量、被箭头函数捕获**，
+变成闭包上下文字段 `_c->cache`，而判据查的是 `exprType(t.object)` / `objectVars`，
+对 `_c->xxx` 这种 Member 形态不生效。
+
+> **教训（本轮最重要）：最小复现能修好 ≠ 语料会改善。改完必须用全量差分复核。**
+
+### 16.7 缺陷 P：映射没有「值类型表」（新增 `mapValueTypes`）
+
+读取路径写死 `sl_to_int(sl_map_get(...))`，于是映射里存**字符串/数组/映射**时
+整条读取都被当整数 —— 实测 `cache[key].timestamp` 生成
+`sl_map_get(sl_to_int(sl_map_get(...)), "timestamp", …)`，对映射调 `sl_to_int`。
+这是**静默错值**类（值本身合法时也照样给错），比编译失败更危险。
+
+**修法**（照 `arrayElementTypes` 的模式，4 处）：
+1. 声明 `mapValueTypes = new Map<string, string>()`；
+2. 分析阶段 Assignment 分支登记 `localExprType(v)`（用"允许把默认 `long long` 细化为具体类型"的写法）；
+3. `exprType` 的 computed Member 分支查表返回；
+4. 读取路径按类型解箱（`.sval`/`.aval`/`.mval`/`.dval`/`sl_to_int`），
+   默认值由 `sl_int(0)` 改为 `sl_null()`（缺失键 → null，与解释器一致）。
+
+**效果**：`build-fail 119 → 118`，**`match 110 → 111`**（本轮唯一真正修好的文件）。
+
+### 16.8 边际收益曲线（**本节最重要的产出**）
+
+| 阶段 | build-fail | match |
+|---|---|---|
+| 基线 | 175 | 103 |
+| ① 编译器不再吞报错 | 94\* | 122\* |
+| ② 异常值类型链 | 120 | 110 |
+| ③ map 索引读写 | 120 | 110 |
+| ④ computed 访问不覆盖映射 | 119 | 110 |
+| ⑤ mapValueTypes | **118** | **111** |
+
+\* ①的 94/122 **不可靠**（见 16.5 的分类问题）。**可信区间是 ② 之后的 120 → 118。**
+
+```
+① 机制级修复  → −81
+② 单点修复    → −14
+③④⑤ 逐层修复 → −1 / −1 / −1
+```
+
+**结论：剩下的 118 个是「每文件多层缺陷叠加」。**
+`scn_advanced_memoization.seed` 是标本：gcc 错误 **11 → 5 → 3**，每修一层露一层，
+最后卡在 `_c->mapper(sl_arg)`（调用被捕获的闭包）。
+
+**下一步的判断依据**：③④⑤ 三轮共改 6 处 codegen、耗时数小时、只换回 1 个 match。
+继续逐层补 codegen **不划算** —— 除非先确认某个机制是**多个文件的共同瓶颈**。
+
+### 16.9 三次被实测推翻的假设（**方法论**）
+
+| 假设 | 实测结果 |
+|---|---|
+| "高阶函数是一大块" | 只占 **2** 个文件 |
+| "类型推断是主因" | 是**症状**，根因是闭包/异常值等上游缺陷 |
+| "**CLC 不支持闭包**，应明确拒绝" | **完全错误** —— 闭包（含变量捕获）能正常工作 |
+
+第三条尤其危险：动手前写了最小用例验证，结果
+`arr.map((x) => x*2)`、`return (x) => x+1`、`n=10; return (x) => x+n`、
+闭包捕获数组 `arr[i]` **全部正确**。若按原计划实施，
+会误伤这 4 类正常用例**以及语料里大量 `clc:match` 的文件**。
+
+> **凡是准备做「大范围行为变更」（如拒绝某类输入），必须先用最小用例确认该类输入真的不被支持。**
+
+真正的问题是**闭包参数的类型不从调用点传播**：
+闭包边界是无类型的 `long long`（`sl_closure_call1(SlClosure, long long)`），
+调用点 `g("a")` 把字符串强转成 `long long`，闭包体内 `sl_str_from_int(sl_k)` 再转回字符串
+→ 查不到 → 返回默认值。这是闭包 ABI 的固有限制，未修。
+
+### 16.10 验收
+
+| 项 | 结果 |
+|---|---|
+| `npm test` | 全绿 |
+| 路径 A（`tools/clc-bootstrap-acceptance.js`） | **20/20** |
+| 路径 B（`tools/clc-seed-bootstrap.js --chain 8`） | **13/13 + gen4 逐字节不动点**（C=235710） |
+| 路径 C（`tools/clc-ts-acceptance.js`） | **18/18 + 7/7** |
+| 全量差分 | `build-fail 118 / match 111`（299 个） |
+
+⚠️ **改 `src/cli.ts` 的类型推断会改变生成的 C，必须跑三条自举路径复核。**
+（npm 脚本名是 `verify:clc-seed` / `verify:clc-ts`，实际文件是
+`tools/clc-seed-bootstrap.js` / `tools/clc-ts-acceptance.js`。）
+
+⚠️ **本仓库可能有并行会话在提交**。回答"某问题是否已修"前先看 `git log` ——
+本轮就有两个我记录但未修的问题（零参数 `init()`、EBUSY 假失败）被并行会话修掉了。
