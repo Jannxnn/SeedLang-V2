@@ -340,6 +340,64 @@ const PROBES = {
       src: 'fn g() {\n  print("g")\n  return 2\n}\nx = 0 && g()\nprint(x)',
     },
   ],
+  // 编译期模块内联（`import` / `export`）—— CLC 的模块系统。
+  //
+  // 语义对齐 VM 的**文件模块**：模块顶层定义全部并入当前编译单元，`export` 只是透明
+  // 标记（VM 的 resolveFileModule 导出的就是模块顶层新增的全部全局名）。CLC 只生成
+  // 单个 .c，所以 import 在编译期解析。
+  //
+  // ⚠️ 这组**不用解释器当基准**：解释器的文件 import 是半成品 —— `export` 只
+  // `console.log`、`alias` 解析后从不使用、路径按 cwd 而非源文件目录解析 —— 拿它对比
+  // 只会得到假分歧。改用 `files`（自带依赖文件）+ `expected`（直接断言输出）。
+  import: [
+    {
+      name: 'import-basic',
+      src: 'import "./lib.seed"\nprint(twice(21))\nprint(value)',
+      files: { 'lib.seed': 'export fn twice(x) { return x * 2 }\nexport value = 7\n' },
+      expected: '42\n7',
+    },
+    {
+      // export 是透明标记：不加 export 的顶层定义同样被内联（与 VM 一致）。
+      name: 'import-export-transparent',
+      src: 'import "./lib.seed"\nprint(inc(41))',
+      files: { 'lib.seed': 'fn inc(x) { return x + 1 }\n' },
+      expected: '42',
+    },
+    {
+      // 递归 import：main -> a -> b。
+      name: 'import-nested',
+      src: 'import "./a.seed"\nprint(a1(5))',
+      files: {
+        'a.seed': 'import "./b.seed"\nexport fn a1(x) { return b1(x) * 10 }\n',
+        'b.seed': 'export fn b1(x) { return x + 1 }\n',
+      },
+      expected: '60',
+    },
+    {
+      // 循环 import：d1 <-> d2。seen 去重必须让它收敛（否则路径里 ./ 越堆越长直到栈溢出）。
+      name: 'import-cycle-dedup',
+      src: 'import "./d1.seed"\nprint(d1(1))\nprint(d2(1))',
+      files: {
+        'd1.seed': 'import "./d2.seed"\nexport fn d1(x) { return x + 100 }\n',
+        'd2.seed': 'import "./d1.seed"\nexport fn d2(x) { return x + 200 }\n',
+      },
+      expected: '101\n201',
+    },
+    {
+      // 省略 .seed 后缀。
+      name: 'import-no-ext',
+      src: 'import "./lib"\nprint(twice(21))',
+      files: { 'lib.seed': 'fn twice(x) { return x * 2 }\n' },
+      expected: '42',
+    },
+    {
+      // 子目录 + `..`：路径按源文件目录解析并规范化。
+      name: 'import-parent-dir',
+      src: 'import "../shared/util.seed"\nprint(triple(5))',
+      files: { '../shared/util.seed': 'fn triple(x) { return x * 3 }\n' },
+      expected: '15',
+    },
+  ],
 };
 
 function fail(msg) { console.error(`[FATAL] ${msg}`); process.exit(2); }
@@ -395,10 +453,19 @@ function main() {
     for (const p of probes) {
       total++;
       const tag = `${group}${n++}`;
-      const sf = path.join(work, `${tag}.seed`);
-      const cFile = path.join(work, `${tag}.c`);
-      const exe = path.join(work, `${tag}.exe`);
+      const caseDir = path.join(work, tag);
+      fs.mkdirSync(caseDir, { recursive: true });
+      const sf = path.join(caseDir, 'main.seed');
+      const cFile = path.join(caseDir, 'main.c');
+      const exe = path.join(caseDir, 'main.exe');
       fs.writeFileSync(sf, p.src + '\n', 'utf8');
+      if (p.files) {
+        for (const [fname, content] of Object.entries(p.files)) {
+          const fp = path.join(caseDir, fname);
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(fp, content, 'utf8');
+        }
+      }
 
       // (a) 编译并运行（用重建出的编译器）
       const cc = attempt(() => run(stage1Exe, [sf, cFile]));
@@ -413,11 +480,18 @@ function main() {
         } else { cRes = { fail: 'gcc', err: b.err.split('\n')[0] }; }
       }
 
-      // (b) 解释器作为语义基准
-      const ir = attempt(() => run(process.execPath, [CLI, sf], { cwd: ROOT, timeout: 60000 }));
-      const iRes = ir.ok
-        ? { fail: null, out: norm(ir.v), code: 0 }
-        : { fail: null, out: norm(ir.stdout), code: ir.status, errOut: norm(ir.stderr) };
+      // (b) 语义基准：普通探针用解释器；带 `expected` 的多文件探针（import）直接断言 ——
+      //     解释器的文件 import 是半成品，不能当基准（见 import 组的说明）。
+      let iRes;
+      if (p.expected !== undefined) {
+        iRes = { fail: null, out: norm(p.expected), code: 0 };
+      } else {
+        const runCwd = p.files ? caseDir : ROOT;
+        const ir = attempt(() => run(process.execPath, [CLI, sf], { cwd: runCwd, timeout: 60000 }));
+        iRes = ir.ok
+          ? { fail: null, out: norm(ir.v), code: 0 }
+          : { fail: null, out: norm(ir.stdout), code: ir.status, errOut: norm(ir.stderr) };
+      }
 
       // (c) 判定
       let verdict = 'NO';

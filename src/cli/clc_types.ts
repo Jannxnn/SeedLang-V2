@@ -7,8 +7,8 @@ export const CLC_EXPR_UNSUPPORTED_HINTS: Readonly<Record<string, string>> = {
 };
 
 export const CLC_STMT_UNSUPPORTED_HINTS: Readonly<Record<string, string>> = {
-  Import: 'module system (import/export) is not supported in CLC; C uses #include instead',
-  Export: 'module system (import/export) is not supported in CLC',
+  Import: 'internal: ImportStmt should have been inlined by expandImports before codegen',
+  Export: 'internal: ExportStmt should have been unwrapped by expandImports before codegen',
   AsyncFunctionDef: 'async functions are not supported in C backend (no native coroutines)',
   CoroutineDef: 'coroutines are not supported in C backend',
   Yield: 'yield is not supported in C backend',

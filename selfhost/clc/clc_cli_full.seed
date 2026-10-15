@@ -383,6 +383,10 @@ fn parseProgram() {
 fn parseStatement() {
   t = pPeek()
 
+  // `import` / `export` are not reserved words (the interpreter also treats them as
+  // plain TEXT that is special-cased at statement position), so match on IDENT value.
+  if t.type == "IDENT" && t.value == "import" { return parseImportStmt() }
+  if t.type == "IDENT" && t.value == "export" { return parseExportStmt() }
   if t.type == "FN" { return parseFnDef() }
   if t.type == "CLASS" { return parseClassDef() }
   if t.type == "IF" { return parseIf() }
@@ -431,6 +435,170 @@ fn parseStatement() {
     return { type: "Assignment" name: "tmp" value: val op: opTok.value }
   }
   return { type: "ExprStmt" expr: nE }
+}
+
+fn parseImportStmt() {
+  pAdvance()
+  impTok = pPeek()
+  if impTok.type != "STRING" {
+    print("Parse error: expected a string path after 'import' (e.g. import \"./lib.seed\")")
+    exit(1)
+  }
+  pAdvance()
+  impNext = pPeek()
+  if impNext.type == "IDENT" && impNext.value == "as" {
+    print("Parse error: namespace import ('import <path> as <name>') is not supported by CLC yet")
+    exit(1)
+  }
+  if impNext.type == "LBRACE" {
+    print("Parse error: named import ('import <path> { a, b }') is not supported by CLC yet; import the whole module")
+    exit(1)
+  }
+  return { type: "ImportStmt" path: impTok.value }
+}
+
+fn parseExportStmt() {
+  pAdvance()
+  return parseStatement()
+}
+
+/**
+ * 编译期模块内联 —— CLC 的 `import`。
+ *
+ * 语义对齐 VM 的**文件模块**（src/runtime/vm/import_policy.js 的 resolveFileModule）：
+ * 模块顶层执行后新增的全部定义都成为导出，**不靠 export 关键字筛选**。CLC 只生成
+ * 单个 .c，所以这里在编译期把被 import 的文件顶层语句内联进当前编译单元；`export`
+ * 因此是**透明标记**（parseExportStmt 直接返回被声明的语句）。
+ *
+ * 路径解析：相对**当前源文件**所在目录（不是 cwd），自动补 `.seed` 后缀，绝对路径
+ * （以 `/`、`\` 开头，或 `X:` 盘符）直接使用。`seen` 收集已内联的解析后路径，用于
+ * 循环 import 检测与重复去重（同一模块只内联一次，与 VM 的 _fileModuleCache 一致）。
+ *
+ * ⚠️ 所有局部变量一律带 `imp` 前缀：CLC 的整数类型推断是**按名字跨函数**的，不是按
+ * 作用域。早期版本这里用了 `k = 0` 当循环计数器，结果把既有代码里 `for k in <set>`
+ * 的元素 `k`（SlValue）也误判成 int，生成的 C 出现 `sl_int(k)` 类型错误、链接失败。
+ */
+fn importDirOf(impPath: string) {
+  impI = len(impPath) - 1
+  while impI >= 0 {
+    impC = charAt(impPath impI)
+    if impC == "/" || impC == "\\" { return substring(impPath 0 impI) }
+    impI = impI - 1
+  }
+  return ""
+}
+
+fn importJoin(impDir: string impRel: string) {
+  if len(impRel) == 0 { return impRel }
+  if charAt(impRel 0) == "/" || charAt(impRel 0) == "\\" { return impRel }
+  if len(impRel) >= 2 && charAt(impRel 1) == ":" { return impRel }
+  if impDir == "" { return impRel }
+  return impDir + "/" + impRel
+}
+
+fn importDropLast(impArr: array) {
+  impOut = []
+  impK = 0
+  while impK < len(impArr) - 1 {
+    push(impOut impArr[impK])
+    impK = impK + 1
+  }
+  return impOut
+}
+
+/**
+ * 规范化路径：折叠 `.`、解析 `..`、把 `\` 统一成 `/`、合并连续分隔符。
+ *
+ * 这一步**必须做** —— `seen` 是靠解析后的路径字符串去重的。如果同一模块因为
+ * `./` / `..` 每次拼出不同字符串，循环 import 就永远命中不了 seen，表现为路径里
+ * `./` 越堆越长（`a/./././b.seed`）直到栈溢出。规范化后同一文件恒得同一字符串。
+ */
+fn importNormalize(impPath: string) {
+  impParts = []
+  impSeg = ""
+  impI = 0
+  impN = len(impPath)
+  while impI <= impN {
+    impC = ""
+    if impI < impN { impC = charAt(impPath impI) }
+    if impI == impN || impC == "/" || impC == "\\" {
+      if impSeg == "." {
+        impSeg = ""
+      } else if impSeg == ".." {
+        if len(impParts) > 0 { impParts = importDropLast(impParts) }
+        impSeg = ""
+      } else if len(impSeg) > 0 {
+        push(impParts impSeg)
+        impSeg = ""
+      }
+    } else {
+      impSeg = impSeg + impC
+    }
+    impI = impI + 1
+  }
+  impRes = ""
+  if impN > 0 && (charAt(impPath 0) == "/" || charAt(impPath 0) == "\\") { impRes = "/" }
+  impK = 0
+  while impK < len(impParts) {
+    if impK > 0 { impRes = impRes + "/" }
+    impRes = impRes + impParts[impK]
+    impK = impK + 1
+  }
+  return impRes
+}
+
+fn importResolve(impBase: string impRaw: string) {
+  impRel = impRaw
+  if len(impRel) < 5 || substring(impRel len(impRel) - 5 len(impRel)) != ".seed" {
+    impRel = impRel + ".seed"
+  }
+  return importNormalize(importJoin(importDirOf(impBase) impRel))
+}
+
+/**
+ * 展开 import：把被 import 的文件顶层语句内联进当前编译单元（递归 + 去重）。
+ *
+ * ⚠️ 形参必须写**类型标注**，否则 TS CLC（路径 C）会把它们全部推成 `long long`：
+ * 本函数没有任何"用法证据"能定出 `impProgram` 是映射（`impProgram.body` 这种成员
+ * 访问不参与形参推断），于是 `exprType(impProgram)` 落到默认 `long long`，紧跟着
+ * `for impStmt in impProgram.body` 的降级就走错分支 —— 生成
+ * `SlArray* _fit = sl_to_int(sl_map_get(impProgram, "body", sl_int(0)))`（把**数组值**
+ * 当整数读），再 `sl_arr_len(垃圾)` → **进程一启动就段错误**（实测 exit 139，
+ * 连 `print("hello")` 都编不出来）。
+ *
+ * 二分定位过程（8 个 import 函数逐个加标注）：只有本函数加标注能修好；给
+ * parseImportStmt / importDirOf / importJoin / importResolve 加标注都无效。
+ * 同批的 importResolve 也补了 `: string`（它的 impRaw 同样被误推成 long long，
+ * 靠 64 位指针恰好能 round-trip 才没暴露）。
+ */
+fn expandImports(impProgram: any impBase: string impSeen: set) {
+  impOut = []
+  for impStmt in impProgram.body {
+    if impStmt.type == "ImportStmt" {
+      impResolved = importResolve(impBase impStmt.path)
+      if setHas(impSeen impResolved) { continue }
+      setAdd(impSeen impResolved)
+      if !fileExists(impResolved) {
+        print("Import error: module not found: " + impResolved)
+        exit(1)
+      }
+      impModSrc = readFile(impResolved)
+      impSavedTokens = pTokens
+      impSavedPos = pPos
+      pTokens = tokenize(impModSrc)
+      pPos = 0
+      impModAst = parseProgram()
+      pTokens = impSavedTokens
+      pPos = impSavedPos
+      impModAst = expandImports(impModAst impResolved impSeen)
+      for impM in impModAst.body {
+        push(impOut impM)
+      }
+      continue
+    }
+    push(impOut impStmt)
+  }
+  return { type: "Program" body: impOut }
 }
 
 /**
@@ -1759,6 +1927,7 @@ fn gCCall(expr: any) {
     if name == "writeFile" { return "sl_v_writeFile(" + cArgs[0] + ", " + cArgs[1] + ")" }
     if name == "exit" { return "(exit(sl_to_int(" + cArgs[0] + ")), sl_null())" }
     if name == "args" { return "sl_v_args(argc, argv)" }
+    if name == "fileExists" { return "sl_v_fileExists(" + cArgs[0] + ")" }
 
     return name + "(" + join(cArgs ", ") + ")"
   }
@@ -2787,7 +2956,7 @@ fn gCompileFunc(funcNode: any) {
   return code
 }
 
-fn compileToC(source subsystem) {
+fn compileToC(source subsystem basePath) {
   initKeywords()
   gTryCounter = 0
   tokens = tokenize(source)
@@ -2795,6 +2964,10 @@ fn compileToC(source subsystem) {
   pPos = 0
   gLetVars = set()
   ast = parseProgram()
+
+  // Resolve `import` statements by inlining the referenced files' top-level
+  // definitions (compile-time module resolution; CLC emits a single .c file).
+  ast = expandImports(ast basePath set())
 
   markMemoFuncs(ast)
 
@@ -2998,6 +3171,6 @@ if len(filteredArgs) >= 3 {
 }
 
 source = readFile(sourcePath)
-result = compileToC(source subsystem)
+result = compileToC(source subsystem sourcePath)
 writeFile(outputPath result)
 print("Compiled " + sourcePath + " -> " + outputPath + " (" + toString(len(source)) + " bytes -> " + toString(len(result)) + " bytes)")

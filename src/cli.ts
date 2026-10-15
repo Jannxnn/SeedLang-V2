@@ -243,14 +243,154 @@ function clcWhileBodyContainsNestedLoop(stmts: any[]): boolean {
   return false;
 }
 
+/**
+ * 编译期模块内联 —— CLC 的 `import`（与种子 selfhost/clc/clc_cli_full.seed 的
+ * expandImports 保持同一语义）。
+ *
+ * 语义对齐 VM 的文件模块（src/runtime/vm/import_policy.js 的 resolveFileModule）：
+ * 模块顶层执行后新增的全部定义都成为导出，`export` 只是透明标记。CLC 只生成单个
+ * .c，所以 import 在编译期解析：相对**源文件**目录（不是 cwd），自动补 `.seed`，
+ * `seen` 做循环 import 检测与重复去重（同一模块只内联一次）。
+ */
+function resolveImportPath(basePath: string | undefined, raw: string): string {
+  let rel = raw;
+  if (!rel.endsWith('.seed')) rel += '.seed';
+  if (path.isAbsolute(rel)) return path.normalize(rel);
+  const dir = basePath ? path.dirname(basePath) : process.cwd();
+  return path.normalize(path.join(dir, rel));
+}
+
+function expandImports(
+  program: any,
+  basePath?: string,
+  seen: Set<string> = new Set<string>()
+): void {
+  const out: any[] = [];
+  for (const stmt of program.statements) {
+    if (stmt.type === 'Import') {
+      const resolved = resolveImportPath(basePath, stmt.module);
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+      if (!fs.existsSync(resolved)) {
+        throw new Error(`Import error: module not found: ${resolved}`);
+      }
+      const modProgram = parse(fs.readFileSync(resolved, 'utf-8'));
+      expandImports(modProgram, resolved, seen);
+      for (const m of modProgram.statements) out.push(m);
+      continue;
+    }
+    if (stmt.type === 'Export') {
+      out.push(stmt.declaration);
+      continue;
+    }
+    out.push(stmt);
+  }
+  program.statements = out;
+}
+
 export function compileToC(source: string, options: any = {}): string {
   const program = parse(source);
+  // Resolve `import` statements by inlining the referenced files' top-level definitions.
+  expandImports(program, options.sourcePath);
   if (options.verbose) options.acaeDiagnostics = true;
   const clcWarnings: string[] = [];
+  /**
+   * 类型推断的"未命中"记录（设 `SEED_CLC_TYPE_TRACE=1` 时输出）。
+   *
+   * 现状：`exprType` / `localExprType` 判不出来时**静默返回 `long long`**。
+   * 这是本项目最大的缺陷来源 —— 已经修掉的 `listDir` 元素类型、`push` 元素类型、
+   * `includes` 落到数组版，全是这个默认值的下游表现，且**都不报错、只给错值**。
+   *
+   * 这里**不动默认值**（改了会一次性推翻整个代码生成），而是先把"落点"变成可观测的：
+   * 每次回退记一条，编译结束按 `种类:名字` 聚合输出。有了清单才知道该优先修哪几类，
+   * 而不是继续一个个撞（实测全语料 94 个 build-fail 里约 63% 是类型不匹配）。
+   *
+   * 关闭时不记录，零开销。
+   */
+  const typeHoles = new Map<string, number>();
+  const noteTypeHole = (kind: string, detail: string) => {
+    if (!process.env.SEED_CLC_TYPE_TRACE) return;
+    const key = `${kind}\t${detail}`;
+    typeHoles.set(key, (typeHoles.get(key) || 0) + 1);
+  };
   const acaeDiag: string[] = [];
   const { locals: topLocals, initExprs: topInitExprs, forInScopedVars: topForInScoped } = collectLocalVars(program.statements, [], new Set());
   for (const v of topForInScoped) topLocals.add(v);
   const memoizable = options.noMemo ? new Set<string>() : findMemoizableFunctions(program);
+
+  /**
+   * **拒绝**嵌套函数定义（`fn` 写在另一个函数体内）—— CLC 不支持这个特性。
+   *
+   * 为什么必须硬报错而不是忽略：后果不是"少个功能"，而是**静默生成错代码**。
+   * 实测 `tests/seed/scenarios/scn_union_find.seed`（`fn dfs` 嵌在 `fn findCircleNum`
+   * 里、`fn find` 嵌在 `fn accountsMerge` 里）有两种表现：
+   *   ① 嵌套函数被整个丢掉 → 调用点仍生成 `sl_dfs(...)`，但该函数从未定义
+   *      → gcc `implicit declaration of function 'sl_dfs'`；
+   *   ② 名字与内置撞车时更隐蔽：`fn find(x)` 被丢掉后，`find(x)` 落到内置数组版
+   *      `sl_arr_find(arr, undefined)` —— `undefined` 是个 C 标识符，
+   *      于是 `error: 'undefined' undeclared`。
+   * 与其吐出一份编不过的 C（再被编译器回退链吞掉），不如在这里说清楚原因。
+   */
+  const nestedFnNames: string[] = [];
+  /** 被调用者是表达式（而非函数名）的调用点 —— 即柯里化/高阶调用 `f(x)(y)`。 */
+  const indirectCallLines: string[] = [];
+  (function scanNested(node: any, insideFn: boolean): void {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const x of node) scanNested(x, insideFn);
+      return;
+    }
+    const n = node.type === 'Action' && node.target ? node.target : node;
+    if (n.type === 'FunctionDef') {
+      if (insideFn && n.name) nestedFnNames.push(n.name);
+      scanNested(n.body, true);
+      return;
+    }
+    /**
+     * `f(x)(y)`：被调用者本身是 Call。
+     *
+     * CLC 表达不了"调用一个表达式求值出来的函数"，而 `cExpr` 的 Call 分支在拿不到
+     * 被调用者名字时会**兜底成字面量 `unknown`**（见 `calleeObj?.name || … || 'unknown'`），
+     * 于是生成 `sl_unknown(6)` —— 一个从未定义的符号。
+     * 实测 `tests/seed/basic/closure_adder_chain.seed`（柯里化 `make(4)(5)(6)`）。
+     */
+    if ((n.type === 'Call' || n.type === 'FunctionCall') && n.callee) {
+      const ct = n.callee.type;
+      if (ct === 'Call' || ct === 'FunctionCall') {
+        const inner = n.callee.callee;
+        const innerName = inner?.name || inner?.property?.name || inner?.property || '?';
+        indirectCallLines.push(`${innerName}(…)（第 ${n.line ?? n.loc?.line ?? '?'} 行）`);
+      }
+    }
+    /**
+     * 递归键必须同时覆盖**语句体**和**表达式字段** —— 只列语句键会漏掉
+     * `result = make(4)(5)(6)` 这类"表达式在 Assignment.value 里"的情况
+     * （实测：漏了 value 导致柯里化检测完全没触发）。
+     */
+    for (const k of [
+      'body', 'thenBranch', 'then', 'elseBranch', 'else', 'alternate', 'consequent', 'block', 'statements',
+      'callee', 'arguments', 'args', 'value', 'right', 'left', 'object', 'property', 'iterable',
+      'condition', 'test', 'init', 'update', 'elements', 'properties', 'items', 'expr',
+    ]) {
+      scanNested(n[k], insideFn);
+    }
+  })(program.statements, false);
+  if (indirectCallLines.length > 0) {
+    const uniq = [...new Set(indirectCallLines)];
+    throw new ClcCompileError([
+      `CLC 不支持调用「函数返回的函数」（柯里化 / 高阶调用）：${uniq.slice(0, 6).join(', ')}` +
+        `${uniq.length > 6 ? ` …共 ${uniq.length} 处` : ''}。` +
+        '这类调用点会生成未定义的符号 `sl_unknown(...)`，请改写为显式中间变量。',
+    ]);
+  }
+  if (nestedFnNames.length > 0) {
+    const uniq = [...new Set(nestedFnNames)];
+    throw new ClcCompileError([
+      `CLC 不支持嵌套函数定义（fn 写在函数体内）：${uniq.slice(0, 8).join(', ')}` +
+        `${uniq.length > 8 ? ` …共 ${uniq.length} 个` : ''}。` +
+        '请把 fn 提到顶层 —— 否则调用点会生成未定义的符号，或与内置（如 find）撞名而静默变成数组操作。',
+    ]);
+  }
 
 
   // 当前正在生成的 for-in 循环变量 -> 元素类型（见 forInElemTypes 的说明）。
@@ -332,6 +472,13 @@ export function compileToC(source: string, options: any = {}): string {
    */
   const BUILTIN_ARRAY_ELEM_TYPES: Record<string, string> = {
     args: 'char*', split: 'char*', keys: 'char*', mapKeys: 'char*',
+    /**
+     * `listDir(p)` → `sl_listDir` 返回的每一项都是 `sl_str(name)`（字符串）。
+     * 缺了这条，`items = listDir(p)` 的元素类型会退成 `long long`，
+     * 索引读取走 `sl_arr_get`（i64 访问器）而不是 `sl_arr_getval` ——
+     * 实测 `print(items[0])` 解释器得 `7-Zip`、CLC 原生得垃圾整数（指针低位）。
+     */
+    listDir: 'char*',
     /**
      * `setToArray(s)` → `sl_set_toArray` 返回**装箱**元素的 `SlArray*`。
      * 种子里集合装的都是名字/关键字（字符串），元素类型按 `char*`。
@@ -972,6 +1119,7 @@ export function compileToC(source: string, options: any = {}): string {
             if (idx >= 0 && idx < fpt.length) return fpt[idx];
           }
         }
+        noteTypeHole('unknown-identifier', expr.name || '?');
         return 'long long';
       }
       case 'ArrayLiteral':
@@ -1080,6 +1228,7 @@ export function compileToC(source: string, options: any = {}): string {
             if (cls2 && cls2.methods.has(propName)) return 'long long';
           }
         }
+        noteTypeHole('unknown-member', `${objName}.${propName}`);
         return 'long long';
       }
       case 'BinaryExpr':
@@ -1143,6 +1292,23 @@ export function compileToC(source: string, options: any = {}): string {
           if (Object.prototype.hasOwnProperty.call(mapMethods, methodProp)) return mapMethods[methodProp];
           if (Object.prototype.hasOwnProperty.call(stringMethods, methodProp)) return stringMethods[methodProp];
           if (Object.prototype.hasOwnProperty.call(arrayMethods, methodProp)) return arrayMethods[methodProp];
+          /**
+           * `win32.*` 内建的返回类型。
+           *
+           * ⚠️ 必须登记在**这里**：本分支对任何未列出的方法都会在下面
+           * `return 'long long'`，因此后面那个 `methodReturnTypes` 表
+           * （约 1310 行）对 Member 调用**根本不可达**，登记在那儿不生效。
+           *
+           * 注册表 / 进程启动这几个内建在**控制台**模式下也可用，若这里不登记，
+           * `k = win32.regSubKeyAt(...)` 会把 `char*` 存进 `long long` 变量，
+           * gcc 报 `assignment to 'long long int' from 'char *' makes integer
+           * from pointer without a cast`。
+           */
+          if (calleeObj.object?.type === 'Identifier' && calleeObj.object.name === 'win32') {
+            if (methodProp === 'regGetString' || methodProp === 'regSubKeyAt') return 'char*';
+            if (methodProp === 'regSubKeyCount' || methodProp === 'regDeleteKey' ||
+                methodProp === 'regDeleteValue' || methodProp === 'shellExec') return 'long long';
+          }
           const objType = exprType(calleeObj.object);
           if (objType.startsWith('Sl')) {
             const clsName = objType.replace(/^Sl/, '').replace(/\*$/, '');
@@ -1151,6 +1317,7 @@ export function compileToC(source: string, options: any = {}): string {
               return cls.methods.get(methodProp)!.returnType || 'long long';
             }
           }
+          noteTypeHole('unknown-member-call', `${objType}::${methodProp}`);
           return 'long long';
         }
         if (name === 'len') return 'long long';
@@ -1326,6 +1493,9 @@ export function compileToC(source: string, options: any = {}): string {
             padStart: 'char*', padEnd: 'char*',
             reduce: 'long long',
             replaceAll: 'char*', toLower: 'char*', toUpper: 'char*',
+            regGetString: 'char*', regSubKeyAt: 'char*',
+            regSubKeyCount: 'long long', regDeleteKey: 'long long',
+            regDeleteValue: 'long long', shellExec: 'long long',
           };
           if (Object.prototype.hasOwnProperty.call(methodReturnTypes, methodProp)) return methodReturnTypes[methodProp];
         }
@@ -1832,6 +2002,20 @@ export function compileToC(source: string, options: any = {}): string {
       if (expr.type === 'Call' || expr.type === 'FunctionCall') {
         const calleeObj = expr.callee;
         const cname = calleeObj?.name || (typeof calleeObj === 'string' ? calleeObj : '');
+        /**
+         * `win32.<method>(...)` 的返回类型。
+         *
+         * 注册表 / 进程启动这几个内建在**控制台**模式下也可用，但类型必须在这里
+         * 同样被认得 —— 否则 `k = win32.regSubKeyAt(...)` 会把 `char*` 塞进
+         * `long long` 变量，gcc 直接报
+         * `assignment to 'long long int' from 'char *' makes integer from pointer`。
+         * （`exprType` 走的是 methodReturnTypes 表，这里是另一套推断，两处都要登记。）
+         */
+        if (calleeObj?.type === 'Member' && calleeObj.object?.name === 'win32') {
+          const wProp = typeof calleeObj.property === 'string' ? calleeObj.property : (calleeObj.property?.name || '');
+          if (wProp === 'regGetString' || wProp === 'regSubKeyAt') return 'char*';
+          if (wProp === 'regSubKeyCount' || wProp === 'regDeleteKey' || wProp === 'regDeleteValue' || wProp === 'shellExec') return 'long long';
+        }
         if (cname === 'len') return 'long long';
         if (cname === 'charAt' || cname === 'substring' || cname === 'upper' || cname === 'lower' || cname === 'trim' || cname === 'replace' || cname === 'repeat' || cname === 'str' || cname === 'toString' || cname === 'strIndexOf' || cname === 'strIncludes' || cname === 'strLen') return 'char*';
         if (cname === 'split' || cname === 'map' || cname === 'filter' || cname === 'flat' || cname === 'fill' || cname === 'range' || cname === 'rangeRev' || cname === 'withCapacity') return 'SlArray*';
@@ -3033,14 +3217,40 @@ export function compileToC(source: string, options: any = {}): string {
         arrayElementTypes.set(arrName, valType);
       }
     };
-    function visit(node: any) {
+    /**
+     * 取 push 实参的类型；`exprType` 认不出时回退到**当前函数的局部变量表**。
+     *
+     * `exprType` 只看得见顶层变量（`stringVars` 等），函数体内的局部变量一律返回
+     * `long long`。于是
+     *   fn load() { nm = <返回 char* 的调用>   push(names, nm) }   // names 是全局数组
+     * 会把 `names` 的元素类型写成 `long long` → `names = []` 走 i32 快路径
+     * `sl_arr_new_i32`，而 push 是装箱的 —— 建 i32 / 写装箱 / 读 `.sval`
+     * 三者表示不一致，**静默**给出垃圾值（实测 `print(names[0])` 得到指针低位整数）。
+     *
+     * `funcLocalVarTypes` 由 `analyzeFunctionTypes` 填充，早于本 pass，可安全查询。
+     */
+    const pushedType = (valExpr: any, currentFn?: string): string => {
+      const t = exprType(valExpr);
+      if (t !== 'long long') return t;
+      if (currentFn && valExpr?.type === 'Identifier') {
+        const localT = funcLocalVarTypes.get(currentFn)?.get(valExpr.name);
+        if (localT) return localT;
+      }
+      return t;
+    };
+    function visit(node: any, currentFn?: string) {
       if (!node || typeof node !== 'object') return;
       if (Array.isArray(node)) {
-        for (const x of node) visit(x);
+        for (const x of node) visit(x, currentFn);
         return;
       }
       if (node.type === 'Action' && node.target) {
-        visit(node.target);
+        visit(node.target, currentFn);
+        return;
+      }
+      /** 进入函数体时记下函数名，供 pushedType 查该函数的局部变量表。 */
+      if (node.type === 'FunctionDef' && node.body) {
+        visit(node.body, node.name || currentFn);
         return;
       }
       if (node.type === 'Call' || node.type === 'FunctionCall') {
@@ -3049,12 +3259,12 @@ export function compileToC(source: string, options: any = {}): string {
         const args = node.arguments || node.args || [];
         if (cname === 'push' && args.length >= 2 && args[0].type === 'Identifier') {
           const arrName = args[0].name;
-          refine(arrName, exprType(args[1]));
+          refine(arrName, pushedType(args[1], currentFn));
         }
         if (calleeObj?.type === 'Member' && calleeObj.computed === false) {
           const methodProp = typeof calleeObj.property === 'string' ? calleeObj.property : (calleeObj.property?.name || '');
           if (methodProp === 'push' && args.length >= 1 && calleeObj.object?.type === 'Identifier') {
-            refine(calleeObj.object.name, exprType(args[0]));
+            refine(calleeObj.object.name, pushedType(args[0], currentFn));
           }
         }
       }
@@ -3084,8 +3294,8 @@ export function compileToC(source: string, options: any = {}): string {
       }
       for (const k of ['body', 'thenBranch', 'then', 'elseBranch', 'else', 'alternate', 'consequent', 'arguments', 'args']) {
         const ch = (node as any)[k];
-        if (Array.isArray(ch)) visit(ch);
-        else if (ch && typeof ch === 'object') visit(ch);
+        if (Array.isArray(ch)) visit(ch, currentFn);
+        else if (ch && typeof ch === 'object') visit(ch, currentFn);
       }
     }
     for (const st of stmts) visit(st);
@@ -3996,6 +4206,22 @@ export function compileToC(source: string, options: any = {}): string {
    * 也登记进 topLocals，本函数依赖这个集合来认定"属于本程序的局部变量"。
    */
   inferBranchAssignedLocalTypes(program.statements);
+
+  /**
+   * **重跑 push 的元素类型推断**（必须排在 inferBranchAssignedLocalTypes 之后）。
+   *
+   * 上面三次 `inferArrayElemTypesFromPush` 都跑在 `inferBranchAssignedLocalTypes` 之前，
+   * 而"首次赋值发生在 while / if 体内"的变量正是后者才登记的。于是
+   *   arr = []
+   *   while i < 2 { s = "hello"  push(arr, s) }
+   * 里 `exprType(s)` 还是 `long long`，`arr` 的元素类型被写成 `long long`。
+   * 后果不是报错而是**静默写坏**：`arr = []` 走 i32 快路径建 `sl_arr_new_i32(64)`，
+   * 而 `push` 是装箱的 `sl_arr_push`，读又是 `sl_arr_getval(...).sval` ——
+   * 三者表示不一致，实测 `print(arr[0])` 得到垃圾指针值（如 1765026525376）。
+   *
+   * `refine` 本身支持把 `long long` 细化为具体类型，所以这里只需补一次调用。
+   */
+  inferArrayElemTypesFromPush(program.statements);
 
   function inferTopLocalClassPtrTypes(stmts: any[]) {
     function visit(node: any) {
@@ -4974,6 +5200,58 @@ export function compileToC(source: string, options: any = {}): string {
           const objExpr = cExpr(calleeObj.object);
           const objName = calleeObj.object?.name || '';
           if (calleeObj.object?.type === 'Identifier' && calleeObj.object.name === 'win32') {
+            /**
+             * 注册表 / 进程启动：桌面管理类工具（枚举已安装程序、启动卸载、清理残留）。
+             * 注册表刻意做成 `count` + `at(i)` 的**下标式** API 而不是返回数组 ——
+             * 数组返回值要额外登记元素类型（见 BUILTIN_ARRAY_ELEM_TYPES 的注释），
+             * 漏登记就会退化成按整数读取、静默给出垃圾值。
+             *
+             * ⚠️ 这两种能力**不要求 GUI 子系统** —— 控制台工具（如"列出已安装程序"）
+             * 同样需要它们，所以放在下面的 subsystem 检查**之前**。
+             */
+            if (methodProp === 'regSubKeyCount') {
+              if (args.length < 2) {
+                clcWarnings.push('win32.regSubKeyCount(root, path) expects 2 arguments (root: "HKLM"/"HKCU", path: registry path)');
+                return '0';
+              }
+              return `sl_win32_reg_subkey_count(${args[0]}, ${args[1]})`;
+            }
+            if (methodProp === 'regSubKeyAt') {
+              if (args.length < 3) {
+                clcWarnings.push('win32.regSubKeyAt(root, path, index) expects 3 arguments');
+                return '0';
+              }
+              return `sl_win32_reg_subkey_at(${args[0]}, ${args[1]}, (long long)(${args[2]}))`;
+            }
+            if (methodProp === 'regGetString') {
+              if (args.length < 3) {
+                clcWarnings.push('win32.regGetString(root, path, valueName) expects 3 arguments');
+                return '0';
+              }
+              return `sl_win32_reg_get_string(${args[0]}, ${args[1]}, ${args[2]})`;
+            }
+            if (methodProp === 'regDeleteKey') {
+              if (args.length < 2) {
+                clcWarnings.push('win32.regDeleteKey(root, path) expects 2 arguments');
+                return '0';
+              }
+              return `sl_win32_reg_delete_key(${args[0]}, ${args[1]})`;
+            }
+            if (methodProp === 'regDeleteValue') {
+              if (args.length < 3) {
+                clcWarnings.push('win32.regDeleteValue(root, path, valueName) expects 3 arguments');
+                return '0';
+              }
+              return `sl_win32_reg_delete_value(${args[0]}, ${args[1]}, ${args[2]})`;
+            }
+            if (methodProp === 'shellExec') {
+              if (args.length < 1) {
+                clcWarnings.push('win32.shellExec(file[, params]) expects at least 1 argument');
+                return '0';
+              }
+              const shellParams = args.length > 1 ? args[1] : 'NULL';
+              return `sl_win32_shell_exec(${args[0]}, ${shellParams})`;
+            }
             if (options.clcSubsystem !== 'windows') {
               clcWarnings.push(`win32.${methodProp}() requires Win32 GUI mode (use --subsystem windows when compiling)`);
               return '0';
@@ -5590,8 +5868,24 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'avg') return `sl_arr_avg(${args[0]})`;
         if (name === 'reverse') return `sl_arr_reverse(${args[0]})`;
         if (name === 'sort') return `sl_arr_sort(${args[0]})`;
-        if (name === 'indexOf') return `sl_arr_indexOf(${args[0]}, ${args[1]})`;
-        if (name === 'includes') return `sl_arr_includes(${args[0]}, ${args[1]})`;
+        /**
+         * `indexOf` / `includes` 的**普通调用形式**要按第一个实参的类型分流。
+         *
+         * 原先一律降成数组版 `sl_arr_indexOf` / `sl_arr_includes` —— 字符串实参
+         * 会被当成 `SlArray*` 解引用，属未定义行为：有时恰好返回非零，看起来"能用"
+         * （实测 `includes(s, q)` 对字符串返回了 HIT，纯属巧合），换个字符串就翻车。
+         * 这类"偶发正确"比稳定报错更危险，所以按类型显式分流。
+         */
+        if (name === 'indexOf') {
+          const a0 = (expr.arguments || expr.args || [])[0];
+          if (a0 && exprType(a0) === 'char*') return `sl_str_indexOf(${args[0]}, ${args[1]})`;
+          return `sl_arr_indexOf(${args[0]}, ${args[1]})`;
+        }
+        if (name === 'includes') {
+          const a0 = (expr.arguments || expr.args || [])[0];
+          if (a0 && exprType(a0) === 'char*') return `sl_str_includes(${args[0]}, ${args[1]})`;
+          return `sl_arr_includes(${args[0]}, ${args[1]})`;
+        }
         if (name === 'join') return `sl_arr_join(${args[0]}, ${args.length > 1 ? args[1] : '" "'})`;
         if (name === 'range') {
           if (options.gpu) {
@@ -6818,6 +7112,24 @@ export function compileToC(source: string, options: any = {}): string {
           if (clcWhileBodyContainsNestedLoop(body)) {
             return `${pad}while (${cond}) {\n${bodyCode}\n${pad}}`;
           }
+          /**
+           * 循环体里若把被跟踪的字符串变量**整体重新赋值**（`v = <非 append 表达式>`，
+           * 例如 `seg = ""`），StringBuilder 路径会把它改写成 `_sb_v.data = ...`，
+           * 但 `.len` 仍停留在旧值 —— 之后 `sl_sb_append` 从**错误的偏移**写入：
+           * 轻则结果静默错误，重则堆越界。
+           *
+           * 实测：`fn f(s){ seg=""; while(i<n){ c=charAt(s i); if(c=="/"){seg=""} else {seg=seg+c} } return seg }`
+           * 里 `f("ab/cd")` 返回空串（应为 "cd"）。该缺陷使 CLC 的编译期 import 内联
+           * （种子里的 `importNormalize` 正是这种写法）在 TS CLC 产物下**永远返回空路径**，
+           * 表现为 "Import error: module not found: "。
+           *
+           * 这类循环直接放弃该优化、回退到朴素 `sl_strcat_inplace` 代码生成（语义正确）。
+           */
+          const sbVarReassigned = [...strBufVars].some((v: string) =>
+            new RegExp(`\\bsl_${v}\\s*=\\s*(?!sl_strcat_inplace)`).test(bodyCode));
+          if (sbVarReassigned) {
+            return `${pad}while (${cond}) {\n${bodyCode}\n${pad}}`;
+          }
           const loopBoundMatch = cond.match(/_wl_(\w+)\s*<\s*(\d+)/) || cond.match(/sl_(\w+)\s*<\s*(\d+)/);
           const loopIterCount = loopBoundMatch ? parseInt(loopBoundMatch[2]) : 0;
           const canPrealloc = loopIterCount > 0 && loopIterCount <= 10000000;
@@ -6834,6 +7146,27 @@ export function compileToC(source: string, options: any = {}): string {
           }
           let sbBody = bodyCode;
           let hasSingleCharAppend = false;
+          /**
+           * 匹配"可含嵌套括号的实参"的正则片段。
+           *
+           * 原实现用 `([^)]+)` 捕获 `sl_strcat_inplace` 的第二个实参 —— 只要实参
+           * **本身带括号**（例如 `sl_str_substring(m, i, i + 1)`），捕获就会在第一个
+           * `)` 处提前截断，把右括号吃掉：
+           *   sl_q = sl_strcat_inplace(sl_q, sl_str_substring(m, i, i + 1));
+           * 被改写成
+           *   sl_sb_append(&_sb_q, sl_str_substring(m, i, i + 1,
+           *                (int)strlen(sl_str_substring(m, i, i + 1)))   // 少一个 ')'
+           * 生成的 C 直接编不过，而编译器回退链会把错误吞掉 —— 表现为
+           * "编译不出原生二进制"却零诊断。
+           *
+           * 这里按层数展开嵌套括号（JS 正则不支持递归，故显式展开）。
+           */
+          const parenGroup = (depth: number): string => {
+            let inner = '[^()]*';
+            for (let i = 0; i < depth; i++) inner = `(?:[^()]|\\(${inner}\\))*`;
+            return `(${inner})`;
+          };
+          const ARG_GROUP = parenGroup(6);
           for (const v of strBufVars) {
             sbBody = sbBody.replace(
               new RegExp(`sl_${v}\\s*=\\s*sl_strcat_inplace\\(sl_${v}\\s*,\\s*"([^"])"\\)`, 'g'),
@@ -6853,11 +7186,11 @@ export function compileToC(source: string, options: any = {}): string {
               }
             );
             sbBody = sbBody.replace(
-              new RegExp(`sl_${v}\\s*=\\s*sl_strcat_inplace\\(sl_${v}\\s*,\\s*([^)]+)\\)`, 'g'),
+              new RegExp(`sl_${v}\\s*=\\s*sl_strcat_inplace\\(sl_${v}\\s*,\\s*${ARG_GROUP}\\)`, 'g'),
               (_: any, rhs: any) => `sl_sb_append(&_sb_${v}, ${rhs}, (int)strlen(${rhs}))`
             );
             sbBody = sbBody.replace(
-              new RegExp(`sl_${v}\\s*=\\s*sl_strcat_inplace_fr\\(sl_${v}\\s*,\\s*([^)]+)\\)`, 'g'),
+              new RegExp(`sl_${v}\\s*=\\s*sl_strcat_inplace_fr\\(sl_${v}\\s*,\\s*${ARG_GROUP}\\)`, 'g'),
               (_: any, rhs: any) => `{ char* _tmp_${v} = ${rhs}; sl_sb_append(&_sb_${v}, _tmp_${v}, (int)strlen(_tmp_${v})); free(_tmp_${v}); }`
             );
             sbBody = sbBody.replace(new RegExp(`\\bsl_${v}\\b`, 'g'), `_sb_${v}.data`);
@@ -7852,7 +8185,7 @@ export function compileToC(source: string, options: any = {}): string {
     clcWarnings.length > 0 ? `/* CLC WARNINGS:\n${clcWarnings.map(w => ` *   ${w}`).join('\n')}\n */` : '',
     acaeDiag.length > 0 ? `/* ACAE diagnostics (compile-time):\n${acaeDiag.map(d => ` *   ${d}`).join('\n')}\n */` : '',
     clcWinGui
-      ? '/* CLC Win32 GUI: sl_win32_rt.c; win32.pollEvents/perfMillis/envInt/setWindowTitle/setWindowTitleFmt/setWindowTitleStats/present/setPixel/width/height/clear/fillSpan/fillRect/fillCircle/drawText/drawInt/clusterBegin/clusterAddSpan/clusterAddRect/clusterAddCircle/clusterFlush/isKeyDown/mouseX/mouseY/isMouseDown/mouseWheel/VK_* */'
+      ? '/* CLC Win32 GUI: sl_win32_rt.c; win32.pollEvents/perfMillis/envInt/setWindowTitle/setWindowTitleFmt/setWindowTitleStats/present/setPixel/width/height/clear/fillSpan/fillRect/fillCircle/drawText/drawInt/clusterBegin/clusterAddSpan/clusterAddRect/clusterAddCircle/clusterFlush/isKeyDown/mouseX/mouseY/isMouseDown/mouseWheel/regSubKeyCount/regSubKeyAt/regGetString/regDeleteKey/regDeleteValue/shellExec/VK_* */'
       : '',
     '#include <stdio.h>',
     '#include <stdlib.h>',
@@ -7874,6 +8207,17 @@ export function compileToC(source: string, options: any = {}): string {
     clcWinGui ? 'long long sl_win32_env_int(const char *key, long long default_val);' : '',
     clcWinGui
       ? 'void sl_win32_set_window_title_stats(long long n, long long fps, long long coll, long long diag, long long fr);'
+      : '',
+    /**
+     * `win32.setWindowTitle` / `setWindowTitleFmt` 的声明曾漏在这张表里。
+     * 后果：生成的 C 调用未声明函数，gcc 14+ 默认把
+     * `implicit declaration of function` 当**错误**，于是整个编译失败 ——
+     * 而 CLC 的 `cl → gcc → clang → tcc` 回退链会把该错误**静默吞掉**
+     * （见 cli_clc_native.ts），表现为"编译不出原生二进制"却没有任何诊断。
+     */
+    clcWinGui ? 'void sl_win32_set_window_title_utf8(const char *utf8);' : '',
+    clcWinGui
+      ? 'void sl_win32_set_window_title_fmt(const char *fmt, long long a, long long b, long long c, long long d, long long e);'
       : '',
     clcWinGui ? 'void sl_win32_clear(uint32_t color);' : '',
     clcWinGui ? 'void sl_win32_fill_span(int x, int y, int w, uint32_t color);' : '',
@@ -8044,6 +8388,27 @@ export function compileToC(source: string, options: any = {}): string {
       process.stderr.write(`[CLC WARNING] ${w}\n`);
     }
   }
+  /**
+   * 类型推断落点报告（`SEED_CLC_TYPE_TRACE=1`）。
+   *
+   * 按命中次数降序 —— 次数最多的那几类就是"改一处能修一大片"的着力点。
+   * 这份清单是**修类型推断的输入**，不是错误：很多落点是良性的
+   * （比如本来就没有更具体信息的参数），要靠人工甄别。
+   */
+  if (process.env.SEED_CLC_TYPE_TRACE && typeHoles.size > 0) {
+    const rows = [...typeHoles.entries()]
+      .map(([k, n]) => {
+        const [kind, detail] = k.split('\t');
+        return { kind, detail, n };
+      })
+      .sort((a, b) => b.n - a.n);
+    const total = rows.reduce((s, r) => s + r.n, 0);
+    process.stderr.write(`\n[CLC TYPE-TRACE] 类型推断未命中 ${total} 次，${rows.length} 种：\n`);
+    for (const r of rows.slice(0, 40)) {
+      process.stderr.write(`  ${String(r.n).padStart(5)}  ${r.kind.padEnd(22)} ${r.detail}\n`);
+    }
+    if (rows.length > 40) process.stderr.write(`  … 另有 ${rows.length - 40} 种\n`);
+  }
   if (acaeDiag.length > 0) {
     for (const d of acaeDiag) {
       process.stderr.write(`[ACAE] ${d}\n`);
@@ -8158,7 +8523,7 @@ async function main(): Promise<void> {
     const source = readSourceOrExit();
     let cCode: string;
     try {
-      cCode = compileToC(source, options);
+      cCode = compileToC(source, { ...options, sourcePath: seedPath });
     } catch (e: any) {
       const clcErr =
         e instanceof ClcCompileError

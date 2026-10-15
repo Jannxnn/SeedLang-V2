@@ -1396,16 +1396,38 @@ test('getClcUnsupportedBoundary lists known AST kinds', () => {
     }
 });
 
-test('clcStrict throws ClcCompileError on unsupported import', () => {
+/**
+ * `import` 现在是**编译期内联**（`expandImports`），不再是"未实现"的占位。
+ * 原用例断言 clcStrict 对 `import math` 抛 `ClcCompileError`（那时 ImportStmt 会被
+ * 当成未支持特性记 warning）—— 该前提已失效：现在 `expandImports` 在 clcStrict
+ * 校验**之前**就把 import 解析掉了，模块不存在时直接报 `Import error`。
+ */
+test('compileToC reports a clear error for a missing import module', () => {
     const cli = getCli();
     try {
-        cli.compileToC('import math', { clcStrict: true });
-        return 'expected ClcCompileError';
+        cli.compileToC('import "./__no_such_module__"', { clcStrict: true });
+        return 'expected an error for a missing module';
     } catch (e) {
-        if (e.name !== 'ClcCompileError') return `wrong error: ${e.name} ${e.message}`;
-        if (!e.warnings || !e.warnings.some((w) => String(w).includes('Import'))) {
-            return `warnings: ${JSON.stringify(e.warnings)}`;
+        if (!String(e && e.message).includes('Import error')) {
+            return `wrong error: ${e.name} ${e.message}`;
         }
+    }
+});
+
+test('compileToC inlines a local import at compile time', () => {
+    const cli = getCli();
+    const lib = path.join(TMPDIR, 'inl_lib.seed');
+    const main = path.join(TMPDIR, 'inl_main.seed');
+    fs.writeFileSync(lib, 'fn answer() {\n  return 42\n}\n');
+    const mainSrc = 'import "./inl_lib.seed"\nprint(answer())\n';
+    fs.writeFileSync(main, mainSrc);
+    try {
+        const c = cli.compileToC(mainSrc, { sourcePath: main });
+        if (!c.includes('sl_answer')) return 'expected imported fn to be inlined (sl_answer missing)';
+        if (/ImportStmt/.test(c)) return 'ImportStmt should have been inlined away before codegen';
+    } finally {
+        try { fs.unlinkSync(lib); } catch (e) {}
+        try { fs.unlinkSync(main); } catch (e) {}
     }
 });
 
@@ -1816,6 +1838,32 @@ print(floor(v2 * 100))
     const lines = outputLines(output);
     if (lines[0] !== '550') return `grid[0][1]: expected 550 got ${lines[0]}`;
     if (lines[1] !== '725') return `grid[1][2]: expected 725 got ${lines[1]}`;
+});
+
+test('while-loop string reset (StringBuilder opt must resync length)', () => {
+    // Regression: a tracked string var fully reassigned inside the loop (`seg = ""`)
+    // used to be rewritten to `_sb_seg.data = strdup("")` WITHOUT resetting `.len`.
+    // Later `sl_sb_append` then wrote at the stale offset -> silent wrong result.
+    // This exact shape broke compile-time `import` inlining: the seed's `importNormalize`
+    // returned an empty path ("Import error: module not found: ").
+    const output = compileAndRun(`
+fn tail(s) {
+  seg = ""
+  i = 0
+  n = len(s)
+  while i < n {
+    c = charAt(s i)
+    if c == "/" { seg = "" } else { seg = seg + c }
+    i = i + 1
+  }
+  return seg
+}
+print(tail("ab/cd"))
+print(tail("xy"))
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== 'cd') return `reset-then-append: expected cd got ${lines[0]}`;
+    if (lines[1] !== 'xy') return `no-reset path: expected xy got ${lines[1]}`;
 });
 
 // Leave no artefacts behind: this test creates TMPDIR for its C/EXE scratch files.

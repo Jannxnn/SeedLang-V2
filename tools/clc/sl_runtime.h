@@ -531,6 +531,187 @@ static inline void sl_arr_push_dbl_nogrow(SlArray* a, double val) {
 
 static long long sl_arr_len(SlArray* a) { return (long long)a->len; }
 
+/* ===================== 矩阵内置 =====================
+ *
+ * CLC 会为 `matmul` / `matAdd` / `matSub` / `matScale` / `matTranspose` /
+ * `matDet` / `matZeros` / `matIdentity` 生成 `sl_matX(...)` 调用，但运行时此前
+ * **没有实现**它们（实现只在 VM 侧：`src/runtime/vm/builtins/matrix.js`），
+ * 于是 gcc 报 `implicit declaration of function 'sl_matmul'`。
+ * 这属于"运行时缺函数"，与类型推断无关 —— 补上即可，无需改 codegen。
+ *
+ * 表示：矩阵 = 外层 SlArray，元素是 `SL_ARR` 的 SlValue（嵌套数组）。
+ * 语义对齐 VM：维度不匹配 / 非方阵 -> stderr + exit 1（与运行时其余错误路径一致）。
+ * 计算一律走 double，保证与 JS 的 number 语义一致；整数矩阵的结果
+ * （如 19.0）在整数上下文里由 sl_to_int 自然取整。
+ */
+static void sl_mat_fail(const char* msg) {
+    fprintf(stderr, "Runtime error: %s\n", msg);
+    exit(1);
+}
+
+/** 取二维矩阵的行列数；不是二维则报错退出。 */
+static void sl_mat_dims(SlArray* m, const char* fn, long long* rows, long long* cols) {
+    if (!m) { fprintf(stderr, "Runtime error: %s() expects a 2D matrix\n", fn); exit(1); }
+    long long r = sl_arr_len(m);
+    long long c = 0;
+    if (r > 0) {
+        SlValue first = sl_arr_getval(m, 0);
+        if (first.type != SL_ARR || !first.aval) {
+            fprintf(stderr, "Runtime error: %s() expects a 2D matrix\n", fn);
+            exit(1);
+        }
+        c = sl_arr_len(first.aval);
+    }
+    *rows = r;
+    *cols = c;
+}
+
+/** 取矩阵第 i 行（保证是 SlArray*）。 */
+static SlArray* sl_mat_row(SlArray* m, long long i, const char* fn) {
+    SlValue r = sl_arr_getval(m, (int)i);
+    if (r.type != SL_ARR || !r.aval) {
+        fprintf(stderr, "Runtime error: %s() expects a 2D matrix\n", fn);
+        exit(1);
+    }
+    return r.aval;
+}
+
+static SlArray* sl_matZeros(long long rows, long long cols) {
+    if (rows <= 0 || cols <= 0) sl_mat_fail("matZeros() expects positive dimensions");
+    SlArray* out = sl_arr_new((int)rows);
+    for (long long i = 0; i < rows; i++) {
+        SlArray* row = sl_arr_new((int)cols);
+        for (long long j = 0; j < cols; j++) sl_arr_push_dbl(row, 0.0);
+        sl_arr_push(out, sl_box_arr(row));
+    }
+    return out;
+}
+
+static SlArray* sl_matIdentity(long long n) {
+    if (n <= 0) sl_mat_fail("matIdentity() expects a positive dimension");
+    SlArray* out = sl_arr_new((int)n);
+    for (long long i = 0; i < n; i++) {
+        SlArray* row = sl_arr_new((int)n);
+        for (long long j = 0; j < n; j++) sl_arr_push_dbl(row, i == j ? 1.0 : 0.0);
+        sl_arr_push(out, sl_box_arr(row));
+    }
+    return out;
+}
+
+/** matAdd / matSub 共用的逐元素运算。 */
+static SlArray* sl_mat_ew(SlArray* a, SlArray* b, int sub, const char* fn) {
+    long long ar, ac, br, bc;
+    sl_mat_dims(a, fn, &ar, &ac);
+    sl_mat_dims(b, fn, &br, &bc);
+    if (ar != br || ac != bc) { fprintf(stderr, "Runtime error: %s() dimension mismatch\n", fn); exit(1); }
+    SlArray* out = sl_arr_new((int)(ar > 0 ? ar : 1));
+    for (long long i = 0; i < ar; i++) {
+        SlArray* ra = sl_mat_row(a, i, fn);
+        SlArray* rb = sl_mat_row(b, i, fn);
+        SlArray* row = sl_arr_new((int)(ac > 0 ? ac : 1));
+        for (long long j = 0; j < ac; j++) {
+            double x = sl_arr_get_dbl(ra, (int)j);
+            double y = sl_arr_get_dbl(rb, (int)j);
+            sl_arr_push_dbl(row, sub ? x - y : x + y);
+        }
+        sl_arr_push(out, sl_box_arr(row));
+    }
+    return out;
+}
+
+static SlArray* sl_matAdd(SlArray* a, SlArray* b) { return sl_mat_ew(a, b, 0, "matAdd"); }
+static SlArray* sl_matSub(SlArray* a, SlArray* b) { return sl_mat_ew(a, b, 1, "matSub"); }
+
+static SlArray* sl_matScale(SlArray* a, double s) {
+    long long ar, ac;
+    sl_mat_dims(a, "matScale", &ar, &ac);
+    SlArray* out = sl_arr_new((int)(ar > 0 ? ar : 1));
+    for (long long i = 0; i < ar; i++) {
+        SlArray* ra = sl_mat_row(a, i, "matScale");
+        SlArray* row = sl_arr_new((int)(ac > 0 ? ac : 1));
+        for (long long j = 0; j < ac; j++) sl_arr_push_dbl(row, sl_arr_get_dbl(ra, (int)j) * s);
+        sl_arr_push(out, sl_box_arr(row));
+    }
+    return out;
+}
+
+static SlArray* sl_matTranspose(SlArray* a) {
+    long long ar, ac;
+    sl_mat_dims(a, "matTranspose", &ar, &ac);
+    SlArray* out = sl_arr_new((int)(ac > 0 ? ac : 1));
+    for (long long j = 0; j < ac; j++) {
+        SlArray* row = sl_arr_new((int)(ar > 0 ? ar : 1));
+        for (long long i = 0; i < ar; i++)
+            sl_arr_push_dbl(row, sl_arr_get_dbl(sl_mat_row(a, i, "matTranspose"), (int)j));
+        sl_arr_push(out, sl_box_arr(row));
+    }
+    return out;
+}
+
+static SlArray* sl_matmul(SlArray* a, SlArray* b) {
+    long long ar, ac, br, bc;
+    sl_mat_dims(a, "matmul", &ar, &ac);
+    sl_mat_dims(b, "matmul", &br, &bc);
+    if (ac != br) sl_mat_fail("matmul() dimension mismatch");
+    /* 先把 b 的各行取出来，避免在内层循环里反复解包。 */
+    SlArray** brows = (SlArray**)malloc(sizeof(SlArray*) * (size_t)(br > 0 ? br : 1));
+    for (long long k = 0; k < br; k++) brows[k] = sl_mat_row(b, k, "matmul");
+    SlArray* out = sl_arr_new((int)(ar > 0 ? ar : 1));
+    for (long long i = 0; i < ar; i++) {
+        SlArray* ra = sl_mat_row(a, i, "matmul");
+        SlArray* row = sl_arr_new((int)(bc > 0 ? bc : 1));
+        for (long long j = 0; j < bc; j++) {
+            double acc = 0.0;
+            for (long long k = 0; k < ac; k++)
+                acc += sl_arr_get_dbl(ra, (int)k) * sl_arr_get_dbl(brows[k], (int)j);
+            sl_arr_push_dbl(row, acc);
+        }
+        sl_arr_push(out, sl_box_arr(row));
+    }
+    free(brows);
+    return out;
+}
+
+/** 高斯消元 + 部分主元（与 VM 的 matDet 同算法，保证数值行为一致）。 */
+static double sl_matDet(SlArray* a) {
+    long long n, nc;
+    sl_mat_dims(a, "matDet", &n, &nc);
+    if (n != nc) sl_mat_fail("matDet() expects a square matrix");
+    if (n == 0) return 0.0;
+    double* m = (double*)malloc(sizeof(double) * (size_t)(n * n));
+    for (long long i = 0; i < n; i++) {
+        SlArray* r = sl_mat_row(a, i, "matDet");
+        for (long long j = 0; j < n; j++) m[i * n + j] = sl_arr_get_dbl(r, (int)j);
+    }
+    double det = 1.0;
+    for (long long col = 0; col < n; col++) {
+        long long pivotRow = -1;
+        double maxVal = 0.0;
+        for (long long row = col; row < n; row++) {
+            double v = m[row * n + col];
+            if (v < 0) v = -v;
+            if (v > maxVal) { maxVal = v; pivotRow = row; }
+        }
+        if (maxVal == 0.0) { free(m); return 0.0; }
+        if (pivotRow != col) {
+            for (long long j = 0; j < n; j++) {
+                double t = m[col * n + j];
+                m[col * n + j] = m[pivotRow * n + j];
+                m[pivotRow * n + j] = t;
+            }
+            det = -det;
+        }
+        double pivot = m[col * n + col];
+        det *= pivot;
+        for (long long row = col + 1; row < n; row++) {
+            double factor = m[row * n + col] / pivot;
+            for (long long j = col + 1; j < n; j++) m[row * n + j] -= factor * m[col * n + j];
+        }
+    }
+    free(m);
+    return det;
+}
+
 static SlArray* sl_arr_from(SlValue* vals, int count) {
     SlArray* a = (SlArray*)malloc(sizeof(SlArray));
     a->encoding = SL_ENC_MIXED;
@@ -1038,6 +1219,147 @@ static SlArray* sl_listDir(const char* path) {
     return result;
 }
 #endif
+
+/*
+ * ---- Win32 注册表 / 进程启动 ----
+ *
+ * 让 SeedLang 程序能走通「枚举已安装程序 → 读取卸载命令 → 启动卸载 → 清理残留」这条链路。
+ * 仅 Windows 生效；需要链接 advapi32（注册表）与 shell32（ShellExecute）。
+ *
+ * root 接受短名 HKLM / HKCU / HKCR / HKU / HKCC，也接受完整 HKEY_* 名。
+ * 所有函数都**不抛错**：失败返回空数组 / NULL / 0，调用方自行判断。
+ */
+#ifdef _WIN32
+#ifndef SL_WIN32_REG_DONE
+#define SL_WIN32_REG_DONE
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+/*
+ * ⚠️ 不要 `#include <shellapi.h>` —— 仓库自带的 TinyCC 没有这个头文件
+ * （实测 `include file 'shellapi.h' not found`），会把 tcc 这条回退路径整个打断。
+ * 与 sl_win32_rt.c 处理 MultiByteToWideChar 同一手法：只前置声明用到的那一个 API。
+ */
+HINSTANCE WINAPI ShellExecuteA(HWND hwnd, LPCSTR lpOperation, LPCSTR lpFile,
+                               LPCSTR lpParameters, LPCSTR lpDirectory, INT nShowCmd);
+
+static HKEY sl_win32_reg_root_of(const char* root) {
+    if (!root) return HKEY_LOCAL_MACHINE;
+    if (strcmp(root, "HKCU") == 0 || strcmp(root, "HKEY_CURRENT_USER") == 0) return HKEY_CURRENT_USER;
+    if (strcmp(root, "HKCR") == 0 || strcmp(root, "HKEY_CLASSES_ROOT") == 0) return HKEY_CLASSES_ROOT;
+    if (strcmp(root, "HKU") == 0 || strcmp(root, "HKEY_USERS") == 0) return HKEY_USERS;
+    if (strcmp(root, "HKCC") == 0 || strcmp(root, "HKEY_CURRENT_CONFIG") == 0) return HKEY_CURRENT_CONFIG;
+    return HKEY_LOCAL_MACHINE;
+}
+
+/* 自带 TCC 的 win32 头可能缺这两个声明，显式前置声明（与 sl_win32_rt.c 同一手法）。 */
+int WINAPI MultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCCH lpMultiByteStr, int cbMultiByte,
+                               LPWSTR lpWideCharStr, int cchWideChar);
+int WINAPI WideCharToMultiByte(UINT CodePage, DWORD dwFlags, LPCWSTR lpWideCharStr, int cchWideChar,
+                               LPSTR lpMultiByteStr, int cbMultiByte, LPCCH lpDefaultChar, LPBOOL lpUsedDefaultChar);
+#ifndef CP_UTF8
+#define CP_UTF8 65001
+#endif
+
+/** UTF-8 → UTF-16（调用方 free）。失败返回 NULL。 */
+static wchar_t* sl_win32_utf8_to_wide(const char* s) {
+    if (!s) return NULL;
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0) return NULL;
+    wchar_t* out = (wchar_t*)malloc((size_t)n * sizeof(wchar_t));
+    if (!out) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out, n);
+    return out;
+}
+
+/** UTF-16 → UTF-8（调用方 free）。失败返回 NULL。 */
+static char* sl_win32_utf8_from_wide(const wchar_t* w) {
+    if (!w) return NULL;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (n <= 0) return NULL;
+    char* out = (char*)malloc((size_t)n);
+    if (!out) return NULL;
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, NULL, NULL);
+    return out;
+}
+
+/**
+ * 子键个数。**与 sl_win32_reg_subkey_at 配对使用**：不返回数组，
+ * 从而绕开「数组元素类型推断」这条容易出错的路径（见 BUILTIN_ARRAY_ELEM_TYPES 的注释）。
+ */
+static long long sl_win32_reg_subkey_count(const char* root, const char* path) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExA(sl_win32_reg_root_of(root), path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return 0LL;
+    DWORD idx = 0, cnt = 0;
+    char name[512];
+    for (;;) {
+        DWORD nlen = (DWORD)sizeof(name) - 1;
+        if (RegEnumKeyExA(hk, idx, name, &nlen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+        idx++; cnt++;
+    }
+    RegCloseKey(hk);
+    return (long long)cnt;
+}
+
+/** 第 i 个子键名（i 从 0 起）；越界或失败返回 NULL。UTF-8 编码。 */
+static char* sl_win32_reg_subkey_at(const char* root, const char* path, long long i) {
+    if (i < 0) return NULL;
+    HKEY hk = NULL;
+    if (RegOpenKeyExA(sl_win32_reg_root_of(root), path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return NULL;
+    /* 用 W 版枚举 + 转 UTF-8：中文/日文程序名用 A 版会变乱码。 */
+    wchar_t wname[512];
+    DWORD nlen = (DWORD)(sizeof(wname) / sizeof(wname[0])) - 1;
+    LONG rc = RegEnumKeyExW(hk, (DWORD)i, wname, &nlen, NULL, NULL, NULL, NULL);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS) return NULL;
+    wname[nlen] = L'\0';
+    return sl_win32_utf8_from_wide(wname);
+}
+
+/** 读取 `root\\path` 下 `name` 的字符串值；不存在或类型不是字符串时返回 NULL。UTF-8 编码。 */
+static char* sl_win32_reg_get_string(const char* root, const char* path, const char* name) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExA(sl_win32_reg_root_of(root), path, 0, KEY_READ, &hk) != ERROR_SUCCESS) return NULL;
+    /* W 版取值：DisplayName 里中文/日文很常见，A 版会乱码。 */
+    wchar_t* wname = sl_win32_utf8_to_wide(name);
+    wchar_t wbuf[4096];
+    DWORD blen = (DWORD)sizeof(wbuf);
+    DWORD type = 0;
+    LONG rc = RegQueryValueExW(hk, wname, NULL, &type, (LPBYTE)wbuf, &blen);
+    free(wname);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS) return NULL;
+    if (type != REG_SZ && type != REG_EXPAND_SZ) return NULL;
+    if (blen >= sizeof(wbuf)) blen = (DWORD)sizeof(wbuf) - sizeof(wchar_t);
+    wbuf[blen / sizeof(wchar_t)] = L'\0';
+    return sl_win32_utf8_from_wide(wbuf);
+}
+
+/** 删除子键 `root\\path`（连同其下的值）。返回 1 成功 / 0 失败。 */
+static long long sl_win32_reg_delete_key(const char* root, const char* path) {
+    return RegDeleteKeyA(sl_win32_reg_root_of(root), path) == ERROR_SUCCESS ? 1LL : 0LL;
+}
+
+/** 删除 `root\\path` 下的单个值 `name`。返回 1 成功 / 0 失败。 */
+static long long sl_win32_reg_delete_value(const char* root, const char* path, const char* name) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExA(sl_win32_reg_root_of(root), path, 0, KEY_SET_VALUE, &hk) != ERROR_SUCCESS) return 0LL;
+    LONG rc = RegDeleteValueA(hk, name);
+    RegCloseKey(hk);
+    return rc == ERROR_SUCCESS ? 1LL : 0LL;
+}
+
+/** ShellExecuteA("open")：启动程序 / 打开文件。返回值 > 32 表示成功。 */
+static long long sl_win32_shell_exec(const char* file, const char* params) {
+    HINSTANCE r = ShellExecuteA(NULL, "open", file, params, NULL, SW_SHOWNORMAL);
+    return (long long)(size_t)r;
+}
+#endif /* SL_WIN32_REG_DONE */
+#endif /* _WIN32 */
 
 static char* sl_dateFormat(long long timestamp, const char* fmt) {
     time_t t = (time_t)timestamp;
@@ -3073,6 +3395,23 @@ static SlValue sl_v_readFile(SlValue path) {
     if (path.type == SL_STR && path.sval) return sl_str(sl_readFile(path.sval));
     return sl_str("");
 }
+
+/* CLC lowers the SeedLang builtin `fileExists(p)` to `sl_v_fileExists(p)`. The C-level
+   sl_fileExists() helper already existed but had no SlValue wrapper, so a CLC-compiled
+   program could not test for a file's existence. Needed by the compile-time import
+   inliner (selfhost/clc/clc_cli_full.seed) to report a clear error instead of reading
+   a missing module as an empty string. */
+static SlValue sl_v_fileExists(SlValue path) {
+    if (path.type == SL_STR && path.sval) return sl_bool(sl_fileExists(path.sval));
+    return sl_bool(0);
+}
+
+/* Bootstrap shim. The *checked-in* clc_cli.exe was built from a seed whose builtin table
+   predates `fileExists`, so it emits a bare `fileExists(...)` call; path B's frozen
+   selfhost/clc/clc.seed has the same gap. This alias lets those older compilers link a
+   seed that uses fileExists, so stage0 can be rebuilt in a single pass. Newly built
+   compilers emit sl_v_fileExists(...) instead, which is why both names exist. */
+static SlValue fileExists(SlValue path) { return sl_v_fileExists(path); }
 
 /* CLC lowers the SeedLang builtin `exit(n)` to `sl_exit(n)`, so this runtime must provide it.
    It was missing entirely: any CLC-compiled program that used exit() produced C that failed to
