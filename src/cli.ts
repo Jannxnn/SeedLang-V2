@@ -1656,6 +1656,37 @@ export function compileToC(source: string, options: any = {}): string {
     collectMemberAssignedParams(program);
   }
 
+  /**
+   * 顶层 `name = <字面量>` 的类型表（`char*` / `SlArray*` / `SlMap*` / `long long` / `double`）。
+   *
+   * 为什么需要：`exprType(name)` 对**顶层变量**在类型推断早期**给不出答案** ——
+   * 顶层变量的类型要晚得多才登记（`stringVars` 的填充点在本函数之后很远）。
+   * 于是"实参是顶层变量"的调用点拿不到任何证据，形参会退回默认 `long long`。
+   *
+   * ⚠️ 类与函数**两条**调用点推断都要用它（`inferClassParamTypesFromExpr` 与
+   * `inferFunctionParamTypesFromCalls` 的 `argType`），所以它必须能被**提前**扫描
+   * —— 不能挂在某一条路的入口上（那条路可能比另一条晚得多才跑）。
+   */
+  let topLevelLiteralTypesScanned = false;
+  function ensureTopLevelLiteralTypesScanned(): void {
+    if (topLevelLiteralTypesScanned) return;
+    topLevelLiteralTypesScanned = true;
+    for (const s0 of (((program && program.statements) || []) as any[])) {
+      const st: any = s0 && s0.type === 'Action' ? s0.target : s0;
+      if (!st || (st.type !== 'Assignment' && st.type !== 'Assign')) continue;
+      const t: any = st.target || st.left;
+      const v: any = st.value || st.right;
+      if (!t || t.type !== 'Identifier' || typeof t.name !== 'string' || !v) continue;
+      if (topLevelLiteralTypes.has(t.name)) continue;
+      if (v.type === 'StringLiteral' || v.type === 'TextLiteral') topLevelLiteralTypes.set(t.name, 'char*');
+      else if (v.type === 'ArrayLiteral') topLevelLiteralTypes.set(t.name, 'SlArray*');
+      else if (v.type === 'ObjectLiteral' || v.type === 'Object') topLevelLiteralTypes.set(t.name, 'SlMap*');
+      else if (v.type === 'NumberLiteral' || v.type === 'Number') {
+        topLevelLiteralTypes.set(t.name, String(v.value == null ? '' : v.value).includes('.') ? 'double' : 'long long');
+      }
+    }
+  }
+
   /** 通用 AST 深度遍历（只看对象/数组字段，跳过 type 字段避免误入字符串）。 */
   function walkAst(n: any, visit: (x: any) => void): void {
     if (!n || typeof n !== 'object') return;
@@ -3232,6 +3263,18 @@ export function compileToC(source: string, options: any = {}): string {
         }
         const lvt = funcLocalVarTypes.get(fn);
         if (lvt && lvt.has(expr.name)) return lvt.get(expr.name)!;
+        /**
+         * **顶层变量**：`funcLocalVarTypes` 只含某个函数**自己的**局部量，
+         * 顶层变量不在任何函数里 → 上面必然落空；而 `exprType` 在这一刻也还不知道
+         * （顶层类型登记得晚得多）。于是"传顶层容器变量"完全拿不到证据：
+         *   arr = [1 2 3]
+         *   fn f(nums) { for n in nums { ... } }
+         *   f(arr)          // 形参落成 long long，调用处给 SlArray* → gcc 报错
+         * 回落到顶层字面量赋值表（与类侧 `inferClassParamTypesFromExpr` 同一份数据）。
+         */
+        ensureTopLevelLiteralTypesScanned();
+        const topLit = topLevelLiteralTypes.get(expr.name);
+        if (topLit) return topLit;
         return null;
       }
       // `charAt(...)` / `substring(...)` 之类本身返回 char*
@@ -3575,23 +3618,8 @@ export function compileToC(source: string, options: any = {}): string {
   }
 
   function inferClassParamTypesFromCalls(stmts: any[]) {
-    // 先建"顶层字面量赋值"的类型表（只填一次）。
-    if (topLevelLiteralTypes.size === 0) {
-      for (const s0 of stmts) {
-        const st = s0?.type === 'Action' ? s0.target : s0;
-        if (!st || (st.type !== 'Assignment' && st.type !== 'Assign')) continue;
-        const t = st.target || st.left;
-        const v = st.value || st.right;
-        if (!t || t.type !== 'Identifier' || typeof t.name !== 'string' || !v) continue;
-        if (topLevelLiteralTypes.has(t.name)) continue;
-        if (v.type === 'StringLiteral' || v.type === 'TextLiteral') topLevelLiteralTypes.set(t.name, 'char*');
-        else if (v.type === 'ArrayLiteral') topLevelLiteralTypes.set(t.name, 'SlArray*');
-        else if (v.type === 'ObjectLiteral' || v.type === 'Object') topLevelLiteralTypes.set(t.name, 'SlMap*');
-        else if (v.type === 'NumberLiteral' || v.type === 'Number') {
-          topLevelLiteralTypes.set(t.name, String(v.value ?? '').includes('.') ? 'double' : 'long long');
-        }
-      }
-    }
+    // 顶层字面量赋值表由 ensureTopLevelLiteralTypesScanned() 统一建（函数那条路也要用）。
+    ensureTopLevelLiteralTypesScanned();
     for (const stmt of stmts) {
       const unwrapped = stmt.type === 'Action' ? stmt.target : stmt;
       if (!unwrapped) continue;
@@ -3915,6 +3943,20 @@ export function compileToC(source: string, options: any = {}): string {
     }
     if (!changed && round > 0) break;
   }
+
+  /**
+   * **再跑一次**函数的调用点形参推断 —— 与下面类那次同理。
+   *
+   * 定点循环里的顺序是 `inferFunctionParamTypesFromCalls` → `analyzeFunctionTypes`，
+   * 后者会把前者刚写下的结论**覆盖掉**（回到按"用法"推断的结果）。于是
+   *   fn f(nums) { for n in nums { ... } }
+   *   f([1 2 3])
+   * 里 `nums` 明明有"调用处给的是数组"这条证据，却仍落成 `long long`
+   * （`len(nums)` / `nums[0]` 能work，正是因为它们有**用法**证据）。
+   * 循环结束后再跑一次，让**调用点证据最后落地** —— 回写只在仍是默认
+   * `long long` 时生效，所以只会细化"无信息的默认值"，不会推翻更具体的结论。
+   */
+  inferFunctionParamTypesFromCalls(program.statements);
 
   /**
    * **再跑一次**类的构造调用点推断。

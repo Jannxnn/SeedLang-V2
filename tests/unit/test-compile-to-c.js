@@ -567,6 +567,51 @@ print(c.v)
     if (lines[0] !== '44') return `expected 44 got ${lines[0]}`;
 });
 
+/**
+ * 函数形参：**只有调用点证据、没有"用法"证据**时也必须判对。
+ *
+ * 原缺陷：定点循环里 `inferFunctionParamTypesFromCalls` → `analyzeFunctionTypes`，
+ * 后者会把前者刚写下的结论覆盖掉。于是
+ *   fn f(nums) { for n in nums { ... } }
+ *   f([1 2 3])
+ * 里 `nums` 落成 `long long`，而调用处给的是 `SlArray*` → gcc 报
+ * `passing argument 1 of 'sl_f' makes integer from pointer without a cast`。
+ * （`len(nums)` / `nums[0]` 能work，正因为它们有**用法**证据。）
+ * 修法：定点循环后再跑一次调用点推断，让调用点证据最后落地。
+ */
+test('function param: array literal argument with only for-in usage', () => {
+    const output = compileAndRun(`
+fn f(nums) {
+    s = 0
+    for n in nums {
+        s = s + n
+    }
+    return s
+}
+print(f([1 2 3]))
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== '6') return `expected 6 got ${lines[0]}`;
+});
+
+/** 同上，但实参是**顶层数组变量** —— 它不在任何函数的局部表里，
+ *  `argType()` 因此必须回落到顶层字面量赋值表。 */
+test('function param: top-level array variable argument', () => {
+    const output = compileAndRun(`
+arr = [1 2 3]
+fn f(nums) {
+    s = 0
+    for n in nums {
+        s = s + n
+    }
+    return s
+}
+print(f(arr))
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== '6') return `expected 6 got ${lines[0]}`;
+});
+
 test('object literal with SlMap', () => {
     const output = compileAndRun(`
 obj = { name: "Alice" age: 30 score: 95 }
