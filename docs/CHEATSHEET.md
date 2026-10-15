@@ -312,14 +312,27 @@ type Alias = TypeDefinition
 ## Modules
 
 ```seed
-// Export
+// Export —— 透明标记：`export` 只是把它声明的语句照常执行，不做筛选。
 export fn name() { }
 export var = value
 
-// Import
-import { name } from "module.seed"
-import * as mod from "module.seed"
+// Import —— 路径必须是字符串字面量；相对**进程 cwd** 解析，可省 `.seed` 后缀。
+import "./lib.seed"            // 把 lib 顶层新增的全部全局名引入当前作用域
+import "./lib.seed" as mod     // 把命名空间对象绑到 mod（用 mod.fn() 调用）
+import "./lib.seed" { a, b }   // 只引入列出的名字
 ```
+
+> ⚠️ **不要**写 `import { a } from "x.seed"` / `import * as m from "x.seed"` ——
+> 那种 JS 风格语法**解析器不支持**（报 `Parse Error ... Expected module path`）。
+> 上面的三种形式才是实际可用的（2026-10-15 实测）。
+>
+> 模块导出口径：被 import 的文件顶层执行后**新增的全部全局名**都算导出
+> （不靠 `export` 关键字筛选），同一模块只执行一次。
+>
+> ⚠️ **引擎差异**：普通 `import "./lib.seed"` 之后直接调用 lib 里的函数，在
+> **解释器**与 **CLC** 下可用，在 **VM**（`--vm`）下不可用 —— VM 只把模块对象压栈、
+> 不往当前作用域注入名字，需要写 `import "./lib.seed" as m` 再用 `m.fn()`。
+> 详见 [VM_CHARACTERISTICS.md](./VM_CHARACTERISTICS.md) §3 的 `known:import-binding`。
 
 ## Comments
 

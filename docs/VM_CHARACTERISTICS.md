@@ -117,6 +117,25 @@ npm run diff:engines -- path/to/file.seed
 在那之前，任何依赖 `import` 的语料在 `npm run diff:engines` 里都会落到这一类，
 **属于既定差异，不是缺陷**。
 
+##### 同类的第二处：**命名内置模块只有 VM 支持**
+
+```seed
+import parallel as p
+print(1)
+```
+| 引擎 | 结果 |
+|---|---|
+| VM | ✅ 正常（`this.modules` 注册表，`vm.initModules()` 提供 `parallel` / `regex` / `matrix` 等） |
+| 解释器 | ❌ `Runtime Error: Module not found: 'parallel'` |
+
+解释器**没有内置模块注册表** —— `executeImport` 只做文件解析。CLC 同样只认字符串路径
+（`parseImportStmt` 要求 `import` 后面是 STRING），所以 `import parallel as p` 在 CLC 下
+直接报 `Parse error: expected a string path after 'import'`。
+
+`tests/seed/basic/math_module.seed`（`import math` + `math.pow(2 10)`，注释写 `EXPECT: 1024`）
+就是踩这个：**两个引擎都跑不了**（VM 无 `math` 模块，解释器无注册表）。
+它要的是"内置模块注册表"，与文件 import 是两码事。
+
 **分类器的过度归类是本工具最危险的失效模式**（会把真 bug 洗白成"已知"），
 因此规则被独立测试固定：`tests/unit/test-diff-classifier.js`，其中两条专门要求
 "非内置名报 Undefined variable"与"无缺失内置的值分歧"**必须留在 divergent**。
