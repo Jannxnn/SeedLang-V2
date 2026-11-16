@@ -2346,8 +2346,13 @@ export function compileToC(source: string, options: any = {}): string {
          * 与 exprType 1594 行同一判据，但 conf 标 weak：hints 消费方不收。
          */
         const objT = e.object ? exprType(e.object) : '';
-        if (propName && (objT === 'SlMap*' || varType(objName) === 'SlMap*')
-            && !fieldNumericAnywhere.has(propName)) {
+        if (propName && (objT === 'SlMap*' || varType(objName) === 'SlMap*')) {
+          /**
+           * 数值字面量初始化证据（fieldNumericAnywhere，第二十九轮 argTypeConf
+           * 补强）：有它 → long long 标 **strong**——`parsed.age == "30"` 的
+           * 宽松相等强制（第三十三轮）依赖这一级。
+           */
+          if (fieldNumericAnywhere.has(propName)) return { t: 'long long', conf: 'strong' };
           return { t: 'char*', conf: 'weak' };
         }
         return { t: 'long long', conf: 'unknown' };
@@ -6955,7 +6960,31 @@ export function compileToC(source: string, options: any = {}): string {
          * （该是映射却被推成字符串），比较算子只是把错误暴露出来。
          * 在类型错的前提下"把比较改合法"，只是把错误挪到下游。
          * 因此回退，等类型问题解决后再考虑。
+         *
+         * **第三十三轮解禁（带分级门控）**：早期实验无分级全量强制；现在
+         * argTypeConf（第三十一轮）能区分证据级——数值侧**仅收 strong**
+         * （字面量初始化证据，fieldNumericAnywhere）且字符串侧任意 char*：
+         *   30 == "30" → sl_str_eq(sl_str_from_int(30), "30")  ✓ JS 宽松相等
+         * 误判-map 的场景（numeric 侧 weak/unknown，"该是映射却被推错"）
+         * 不触发强制，保持原样继续暴露——旧回退的理由在分级下不再成立。
          */
+        if (op === '==' || op === '!=') {
+          const eqFn = op === '==' ? 'sl_str_eq' : 'sl_str_ne';
+          const lc = argTypeConf(expr.left);
+          const rc = argTypeConf(expr.right);
+          if (lc.conf === 'strong' && lc.t === 'long long' && rt === 'char*') {
+            return `${eqFn}(sl_str_from_int(${left}), ${right})`;
+          }
+          if (rc.conf === 'strong' && rc.t === 'long long' && lt === 'char*') {
+            return `${eqFn}(sl_str_from_int(${right}), ${left})`;
+          }
+          if (lc.conf === 'strong' && lc.t === 'double' && rt === 'char*') {
+            return `${eqFn}(sl_dtoa(${left}), ${right})`;
+          }
+          if (rc.conf === 'strong' && rc.t === 'double' && lt === 'char*') {
+            return `${eqFn}(sl_dtoa(${right}), ${left})`;
+          }
+        }
         return `${left} ${op} ${right}`;
       }
       case 'UnaryExpr':

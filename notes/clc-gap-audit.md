@@ -1368,6 +1368,39 @@ import 解析的非确定性）**逐个枚举 + 按根因归类**，结论：**�
 | 套件 / bootstrap | — | **1527/1527 + 10/10** |
 | 快照 | — | 9 文件溯源后 --write，回归 0 diff |
 
+## 40. 第三十三轮：混合 ==/!= 宽松相等强制（分级门控版）
+
+### 40.1 背景
+
+§19.3/§22.3 两次记账；早期实验**无分级全量强制被回退**（错误 1538 时代，
+"治症状"——类型错的前提下把比较改合法只是挪错误）。第三十一轮 argTypeConf
+落地后语境已变，按分级门控重做。
+
+### 40.2 实现
+
+cExpr Binary 的 ==/!= 分派尾部（char*-char* 分支之后、裸 C 兜底之前）：
+- 数值侧 **argTypeConf conf=strong**（long long / double）且字符串侧任意
+  char* → `sl_str_eq(sl_str_from_int(num), str)`（double 用 sl_dtoa）；
+- != 镜像 sl_str_ne；
+- argTypeConf Member 补数值字面量初始化证据分支
+  （fieldNumericAnywhere → long long 标 **strong**）——
+  `parsed.age == "30"` 的数值侧即此级。
+
+### 40.3 量测与语义验证
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| 解锁文件总错误 | 612 | **605**（−7） |
+| scn_data_serialization（翻转点） | 8 | 5（`30 == "30"` 两种存储形态均正确） |
+| CLC 输出 vs 解释器（该文件逐行 diff） | 有差异 | **一致** |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 4 文件溯源后 --write，回归 0 diff |
+
+语义验证：`parsed.age == "30"` 生成
+`sl_str_eq(sl_str_from_int(sl_to_int(sl_map_get(...))), "30")`——
+sl_to_int 对 SL_STR（atoll("30")=30）与 SL_INT（.ival=30）两种存储都得到 30，
+两种形态下比较均为真，与解释器宽松相等一致。
+
 目标族净 −11、全局污染 +1（无分级版：局部 −5、污染 +16）——**分级是
 hints 路线成立的前提**这一判断被验证。
 
