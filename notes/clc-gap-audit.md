@@ -837,3 +837,74 @@ spawnSync EBUSY（间歇性拿到 0 条错误）更隐蔽——两者都会把�
 
 **修法**：调 gcc 前把 `/c/msys64/ucrt64/bin` 加进 PATH。修复后复测 §17 基线：
 `clc.seed` 10、`clc_cli_full` 37，与笔记口径完全一致。
+
+## 19. 第十二轮：字段/元素类型推断（§15、§17 遗留三子问题）
+
+### 19.1 三处证据补全 + 一处兜底分派
+
+1. **映射字面量初始化的数值证据**（`ensureFieldLiteralTypesScanned`，新）：
+   全程序扫一次 `{ a: 42 }` / `{ v: 1.5 }`，把字段名登进 `fieldNumericAnywhere`
+   （整数）/ `fieldDoubleAnywhere`（浮点，新集合）。此前数值证据只认"参与过
+   算术/比较"，**字面量初始化这个最直接的正面证据没人收**。字面量与读取点经函数
+   中转会断（`r = identity({ a: 42 })` 后读 `r.a`：identity 返回 Identifier，
+   `funcReturnFields` 只登记返回字面量的函数、`objectFields` 对不上 `r`），只有
+   字段名级证据还能对上——与 `fieldNameHints`（字符串**用法**证据）对称的另一半。
+   第十一轮遗留的 `identity + r.a` 即此：`.sval` + `%s` 把 SL_INT 的 union 位当
+   指针解引用，实测 0xC0000005 → 现退出 0、输出与解释器一致。
+   只认数字字面量 / 一元 ± 套数字字面量；`{ a: someVar }` 不算证据（那是 long long
+   默认值的"没推出来"形态，当数值证据会把真字符串字段读成 atoll 得 0）。
+   浮点按 `.dval` 读（exprType Member 兜底返回 'double' + cExpr 生成
+   `sl_map_get(..., sl_dbl(0)).dval`），两者同时命中时整数优先（sl_to_int 读
+   SL_DBL 只截断，`.dval` 读 SL_INT 是把整数位当 double 解引用）。
+2. **数组字面量初始化的字段证据**：同一扫描里 `{ parts: [] }` 把字段名登进
+   `fieldArrayNameHints`（与 for-in 证据同一张表）。§15 的 `sb.parts` 三条
+   （`strBuilder` 全家死代码从未被调用，`push(sb.parts s)` / `join(sb.parts "")`
+   的 Member 接收者证据没人收集——applyBuiltinArgType 4489 行只认 Identifier）
+   全部清除。
+3. **`: any` 形参按体内用法细化**：`cTypeFromTypeNode` 把 `any` 无条件承载成
+   SlMap*（5246 行）。形参若在函数体内有数组用法（`localArrays`，来自 for-in /
+   len / push），按 SlArray* 落地，否则维持原行为。§15 的 `methodFirst(… mArgs:
+   any)`（体内 `for a in mArgs` + `len(mArgs)`，却被标 `SlMap* sl_mArgs`）清除。
+   只对 `any` 放开，`string`/`int` 等真标注不被用法推翻。
+4. **兜底读取分派接上名字级证据**：cExpr Member 兜底块（对象级 `fieldTypeHints`
+   缺席那条路）原先只按对象级提示分派。修复 2 使 `exprType` 能判出
+   SlArray*（scn_min_heap 的 `heap: [...]`），但对象类型未知时读取仍生成
+   `sl_to_int(...)`，外层下标路径随之丢掉 `(SlArray*)` 强转。现在对象级提示缺席时
+   退到 `exprType(expr)` 的名字级结论（只放行 SlArray*/SlMap*/double——char* 的
+   字符串用法证据不接，对象类型未知时 `mapObjectForField` 拿不到强转依据，会把
+   原本能编过的 `sl_to_int` 读法换成 int-conversion 错误）。
+   连带收益：`stmt.then` / `stmt.alt` / `funcNode.params` / `funcNode.body` 等
+   AST 数组字段改按 `.aval` + retain 读，`clc.seed` **10 → 6**。
+
+### 19.2 量测（相对 §17 基线，PATH 修复后口径）
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| `selfhost/clc/clc.seed` gcc 错误 | 10 | **6** |
+| `selfhost/clc/clc_cli_full.seed` | 37 | **33** |
+| 全量套件 | 1527/1527 | 1527/1527 |
+| bootstrap P0 | 10/10 | 10/10 |
+| 快照基线 | 340 文件 0 diff | 复核后 --write，回归 0 diff |
+
+快照差异共 10 文件，逐条溯源：8 个测试文件全部是"数字字段按整数读 / 数组字段按
+`.aval` 读"的预期语义修正（object_nested 的 `obj.user.age + obj.user.score` 此前
+竟走 `sl_strcat` 字符串拼接）；`scn_min_heap` 22 → 18 条 gcc 错误。
+
+### 19.3 已知语义翻转点与遗留
+
+- **`scn_data_serialization` 的 `parsed.age == "30"`**：源码级多态——`age` 在
+  line 46 初始化为 int（`{ age: 30 }`）、line 51 存的是 querystring 解析出的
+  字符串 "30"。数值证据使读取变 `sl_to_int`（atoll("30")=30，读对），但比较
+  生成 `30 == "30"` 的 **int vs 指针** C（恒 false）；旧路径 `sl_str_eq(.sval,…)`
+  对字符串存储是对的。修它要在 `==` codegen 做 JS 宽松相等的数值↔字符串强制
+  （`sl_str_eq(sl_str_from_int(x), lit)`），牵动共享比较路径，本轮不动，已记账。
+- **`fn f(items: any)` + `for it in items` 迭代整数数组仍崩**（新旧同样崩，非本轮
+  回归）：for-in 元素类型未知时默认 char*，`s + it` 变字符串拼接、返回类型被
+  第十一轮 refine 升成 char*。属「数组形参元素类型」族，与 `any` 细化修完后
+  暴露得更清楚了，是下一候选。
+- `clc.seed` 剩 6 条、`clc_cli_full` 剩 33 条：多为赋值目标容器不一致、
+  map-value 类型（`gClassCtorParams` 存数组值按 int 读）、以及 `expr.args[i]`
+  元素访问的 mapValueTypes 缺口。
+
+验收：套件 1527/1527；bootstrap 10/10；`identity + r.a`、直连字面量、浮点字段
+三个最小案例 exit=0 且与解释器输出一致。

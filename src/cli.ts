@@ -1567,7 +1567,10 @@ export function compileToC(source: string, options: any = {}): string {
           if (cls && cls.properties.has(propName)) return cls.properties.get(propName)!;
           if (cls && cls.methods.has(propName)) return 'long long';
         }
-        /* 按字段名的证据（见 fieldNameHints 的说明）：放在对象级查询之后、兜底之前。 */
+        /* 按字段名的证据（见 fieldNameHints 的说明）：放在对象级查询之后、兜底之前。
+           字面量初始化证据（数值/数组，见 ensureFieldLiteralTypesScanned）同属
+           字段名级，必须在这几条查询前就绪。 */
+        ensureFieldLiteralTypesScanned();
         if (propName && fieldNameHints.has(propName)) return 'char*';
         /* 数组证据：该字段名出现在 for-in 的迭代对象里（见 fieldArrayNameHints）。 */
         if (propName && fieldArrayNameHints.has(propName)) return 'SlArray*';
@@ -1586,12 +1589,14 @@ export function compileToC(source: string, options: any = {}): string {
          * 映射值在 SeedLang 里大多是字符串；`sl_to_int(sl_map_get(...))` 对字符串
          * 恒得 0（C 侧把指针当整数读），而 `sl_result` 之类变量还会被声明成 long long
          * —— 顶层 `result = jsonParse(s).user.name` 于是打印 0 而不是 "Ada"。
-         * 有数值证据（该字段参与过算术/比较）的名字不在此列，保持 long long。
+         * 有数值证据（该字段参与过算术/比较，或 map 字面量里初始化为数字，见
+         * `ensureFieldLiteralTypesScanned`）的名字不在此列，保持 long long；
+         * 初始化为浮点字面量的按 double 读（.dval，与 cExpr 的 Member 兜底配套）。
          */
         const objT0 = expr.object ? exprType(expr.object) : '';
-        if (propName && (objT0 === 'SlMap*' || varType(objName) === 'SlMap*')
-            && !fieldNumericAnywhere.has(propName)) {
-          return 'char*';
+        if (propName && (objT0 === 'SlMap*' || varType(objName) === 'SlMap*')) {
+          if (fieldDoubleAnywhere.has(propName) && !fieldNumericAnywhere.has(propName)) return 'double';
+          if (!fieldNumericAnywhere.has(propName)) return 'char*';
         }
         noteTypeHole('unknown-member', `${objName}.${propName}`);
         return 'long long';
@@ -1999,6 +2004,12 @@ export function compileToC(source: string, options: any = {}): string {
   const topLevelLiteralTypes = new Map<string, string>();
   /** 全程序范围内 `this.<字段>` 是否出现过算术/逻辑用法（一次扫描，全局复用）。 */
   const fieldNumericAnywhere = new Set<string>();
+  /**
+   * 全程序范围内 map 字面量初始化为**浮点字面量**的字段名（正面证据，一次扫描）。
+   * 整数初始化直接进 `fieldNumericAnywhere`；两者同时命中时整数优先 —— sl_to_int
+   * 读 SL_DBL 只会截断，而 .dval 读 SL_INT 是把整数位当 double 解引用。
+   */
+  const fieldDoubleAnywhere = new Set<string>();
   let fieldNumericAnywhereScanned = false;
 
   /** 递归收集 this.<field> = <identifier> 形态里的 identifier 名 */
@@ -2069,6 +2080,63 @@ export function compileToC(source: string, options: any = {}): string {
       if (Array.isArray(v)) v.forEach((e) => walkAst(e, visit));
       else if (v && typeof v === 'object') walkAst(v, visit);
     }
+  }
+
+  /**
+   * **映射字面量初始化的数值证据**（按字段名、全程序扫一次）。
+   *
+   * `{ a: 42 }` 里 a 就是整数、`{ v: 1.5 }` 里 v 就是浮点 —— 字面量初始化是字段
+   * 类型最直接的正面证据，与 `fieldNameHints`（字符串**用法**证据）对称的另一半，
+   * 同样按字段名登记、与对象叫什么名字无关。
+   *
+   * 必要性：字面量与读取点的关联经函数中转会断——`r = identity({ a: 42 })` 后读
+   * `r.a`，identity 返回的是 Identifier 而非字面量，`funcReturnFields` 没有记录
+   * （那里只登记返回字面量的函数），`objectFields` 也对不上 `r`。于是落进
+   * "映射字段默认按 char*"兜底，生成 `sl_map_get(...).sval` + `%s` —— SL_INT 的
+   * union 位被当指针解引用（第十一轮遗留的最小案例，实测 0xC0000005）。
+   *
+   * 只认**本身是数字**的初始化值（数字字面量 / 一元 ± 号套数字字面量）；
+   * `{ a: someVar }` 这类类型未知的值不算证据——那正是 long long 默认值的
+   * "没推出来"形态，当作数值证据会把真字符串字段读成 atoll 得 0。
+   *
+   * ⚠️ 必须独立于 `inferParamTypesFromUsage` 的懒扫描：那个守卫只在程序里**有
+   * 函数/类**时才会触发，而本证据对纯顶层程序同样生效（且 exprType 在分析期
+   * 与 codegen 期都会来查）。挂自己的 once-guard，在 exprType / cExpr 的
+   * Member 兜底处按需触发，与 `ensureTopLevelLiteralTypesScanned` 同一手法。
+   */
+  let fieldLiteralTypesScanned = false;
+  function ensureFieldLiteralTypesScanned(): void {
+    if (fieldLiteralTypesScanned) return;
+    fieldLiteralTypesScanned = true;
+    walkAst(program, (n: any) => {
+      if (n.type !== 'ObjectLiteral' && n.type !== 'Object') return;
+      const entries: any[] = n.entries || n.properties || [];
+      for (const e of entries) {
+        if (!e || e.kind === 'spread') continue;
+        const key = typeof e.key === 'string' ? e.key : (e.key?.name || '');
+        const v = e.value;
+        if (!key || !v) continue;
+        const isNumLit = v.type === 'NumberLiteral' || v.type === 'Number';
+        const isSignedNum = v.type === 'Unary' && (v.operator === '-' || v.operator === '+')
+          && (v.operand?.type === 'NumberLiteral' || v.operand?.type === 'Number');
+        if (!isNumLit && !isSignedNum) {
+          /**
+           * **数组字面量初始化 → 按字段名的数组证据**：`{ parts: [] }` 里 parts
+           * 就是数组，空数组也算（`strBuilder` 的 `return { parts: [] }` 全家都是
+           * 死代码，从未被调用，push/join 的 Member 接收者证据没人收集——字段读取
+           * 落进"映射字段默认按 char*"兜底，`sl_arr_push(char*, …)` 不兼容指针，
+           * 实测 clc_cli_full 3 条）。进 `fieldArrayNameHints`，与 for-in 证据同一张表。
+           */
+          if (v.type === 'ArrayLiteral') fieldArrayNameHints.add(key);
+          continue;
+        }
+        const isFrac = isNumLit
+          && ((typeof v.value === 'number' && !Number.isInteger(v.value))
+              || (typeof v.raw === 'string' && v.raw.includes('.')));
+        if (isFrac) fieldDoubleAnywhere.add(key);
+        else fieldNumericAnywhere.add(key);
+      }
+    });
   }
 
   /**
@@ -3064,7 +3132,27 @@ export function compileToC(source: string, options: any = {}): string {
       if (elemMap.size > 0) funcParamAnnotElemTypes.set(name, elemMap);
     }
     const paramTypes: string[] = params.map((p: any, i: number) => {
-      const declared = cTypeFromTypeNode(declaredParamTypes[i]);
+      const declaredNode = declaredParamTypes[i];
+      const declared = cTypeFromTypeNode(declaredNode);
+      const pname0 = typeof p === 'string' ? p : p.name;
+      /**
+       * **`: any` 只是"类型未知"的占位，不是真约束**——`cTypeFromTypeNode` 把它
+       * 无条件承载成 SlMap*。形参在函数体内若有**数组用法**证据（for-in / len /
+       * push / 下标，对应 `localArrays`），按数组落地，否则维持原行为。
+       *
+       * 实测 `methodFirst(… mArgs: any)`：体内 `for a in mArgs` + `len(mArgs)`，
+       * 却被标成 `SlMap* sl_mArgs`，调用点 `push(mArgs gCExpr(a))` 传 SlArray*，
+       * 函数内 `sl_arr_getval(sl_mArgs, …)` 不兼容指针（§15 点名的
+       * "数组形参的上下文串味"）。
+       *
+       * 只对 `any` 放开：`string` / `int` 等真标注仍是作者写死的约束，
+       * 不被用法推翻。
+       */
+      if (declared === 'SlMap*'
+          && String(declaredNode?.name || '').toLowerCase() === 'any'
+          && pname0 && localArrays.has(pname0)) {
+        return 'SlArray*';
+      }
       if (declared) return declared;
       const pname = typeof p === 'string' ? p : p.name;
       if (localStrings.has(pname)) return 'char*';
@@ -5894,18 +5982,47 @@ export function compileToC(source: string, options: any = {}): string {
          */
         const fallbackFieldT = (objName && propName && fieldTypeHints.get(`${objName}_${propName}`))
           || '';
-        if (fallbackFieldT && fallbackFieldT !== 'long long') {
+        /**
+         * 对象级提示缺席时，退到**字段名级证据**：数组字面量初始化（`heap: [...]`）
+         * 与字面量数值/浮点证据都会体现在 `exprType(expr)` 上。不接上的话
+         * （实测 scn_min_heap）：exprType 已判 SlArray*，读取却仍生成
+         * `sl_to_int(sl_map_get(...))`，外层下标路径随之丢掉 `(SlArray*)` 强转，
+         * 变成 `sl_arr_get(long long, …)`。
+         *
+         * 只接受 SlArray* / SlMap* / double 三个名字级结论；char*（fieldNameHints
+         * 的字符串用法证据、或"映射默认字符串"兜底）不在此放行——对象类型未知时
+         * `mapObjectForField` 拿不到强转依据，会把原本能编过的 `sl_to_int` 读法
+         * 换成 int-conversion 错误。
+         */
+        const propT0 = (!fallbackFieldT && expr.object && propName) ? exprType(expr) : '';
+        const effT = (fallbackFieldT && fallbackFieldT !== 'long long')
+          ? fallbackFieldT
+          : (propT0 === 'SlArray*' || propT0 === 'SlMap*' || propT0 === 'double') ? propT0
+          : '';
+        if (effT) {
           const mapObj = mapObjectForField(expr.object, propName);
-          if (fallbackFieldT === 'char*') return `sl_map_get(${mapObj}, "${propName}", sl_str("")).sval`;
-          if (fallbackFieldT === 'SlArray*') return `sl_arr_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).aval)`;
-          if (fallbackFieldT === 'SlMap*') return `sl_map_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).mval)`;
-          if (fallbackFieldT === 'double') return `sl_map_get(${mapObj}, "${propName}", sl_dbl(0)).dval`;
-          if (fallbackFieldT.startsWith('Sl') && fallbackFieldT.endsWith('*')) {
+          if (effT === 'char*') return `sl_map_get(${mapObj}, "${propName}", sl_str("")).sval`;
+          if (effT === 'SlArray*') return `sl_arr_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).aval)`;
+          if (effT === 'SlMap*') return `sl_map_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).mval)`;
+          if (effT === 'double') return `sl_map_get(${mapObj}, "${propName}", sl_dbl(0)).dval`;
+          if (effT.startsWith('Sl') && effT.endsWith('*')) {
             return `(SlMap*)${mapObj}`;
           }
         }
         // 即使字段本身没有类型提示（布尔字段如 `expr.computed`），只要同一对象上
         // 别的字段有正向提示，就说明它是映射，最后这条兜底也必须带强转。
+        /**
+         * 字面量浮点证据（见 `ensureFieldLiteralTypesScanned` / fieldDoubleAnywhere）：
+         * 字段按 `.dval` 读，与 exprType 对应的 'double' 返回配套——否则下面的
+         * sl_to_int 兜底会把 1.5 截成 1（解释器基准是 1.5）。整数证据命中时仍走
+         * sl_to_int：sl_to_int 读 SL_DBL 只截断，而 .dval 读 SL_INT 是把整数位
+         * 当 double 解引用，所以两者同时命中时整数优先。
+         */
+        ensureFieldLiteralTypesScanned();
+        if (propName && fieldDoubleAnywhere.has(propName)
+            && !fieldNumericAnywhere.has(propName)) {
+          return `sl_map_get(${mapObjectForField(expr.object, propName)}, "${propName}", sl_dbl(0)).dval`;
+        }
         return `sl_to_int(sl_map_get(${mapObjectForField(expr.object, propName)}, "${propName}", sl_int(0)))`;
       }
       case 'LogicalExpr':
