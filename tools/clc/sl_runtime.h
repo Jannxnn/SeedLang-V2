@@ -143,6 +143,7 @@ typedef struct SlArray_s {
 
 static SlArray* sl_arr_retain(SlArray* a);
 static struct SlMap_s* sl_map_retain(struct SlMap_s* m);
+static struct SlSet_s* sl_set_retain(struct SlSet_s* s);
 
 static int sl_enc_size(int enc) {
     switch (enc) {
@@ -1904,6 +1905,11 @@ static SlSet* sl_set_new() {
     s->len = 0;
     s->cap = 8;
     s->refcount = 1;
+    return s;
+}
+
+static SlSet* sl_set_retain(SlSet* s) {
+    if (s) s->refcount++;
     return s;
 }
 

@@ -3719,12 +3719,15 @@ export function compileToC(source: string, options: any = {}): string {
        * 评审成本远高于收益。这里从严：要么全是浮点（min/max/clamp 这类纯浮点
        * 辅助函数），要么保持原样。
        */
-      let allDouble = true;
-      for (const rv of rets) {
-        if (typeOf(rv, pnames, pts) !== 'double') { allDouble = false; break; }
-      }
+      const retTypes = rets.map((rv) => typeOf(rv, pnames, pts));
+      const allDouble = retTypes.length > 0 && retTypes.every((t) => t === 'double');
       if (allDouble) {
         funcReturnTypes.set(stmt.name, 'double');
+      } else {
+        const first = retTypes[0];
+        if (first !== 'long long' && retTypes.every((t) => t === first)) {
+          funcReturnTypes.set(stmt.name, first);
+        }
       }
     }
   }
@@ -7801,6 +7804,18 @@ export function compileToC(source: string, options: any = {}): string {
             && (isStringLiteralVal
                 || ((val.type === 'Member' || val.type === 'MemberExpression') && exprType(val) === 'char*'))) {
           expr = `strdup(${expr})`;
+        }
+        /**
+         * **容器返回值的所有权契约**：函数出口会 `genCleanup` 释放自己的局部容器，
+         * 调用方也会 `release` 返回值。若返回的是**借来的标识符**（形参 / 外层局部），
+         * 两边会释放同一个对象 → 双重释放（实测 `fn identity(x) { return x }` 退出 0xC0000374）。
+         * 返回前 retain 一次，让引用计数配平；Member 读取在 cExpr 里已 retain，不重复。
+         */
+        if (val && val.type === 'Identifier'
+            && (fnRetT === 'SlMap*' || fnRetT === 'SlArray*' || fnRetT === 'SlSet*')) {
+          const retainFn = fnRetT === 'SlMap*' ? 'sl_map_retain'
+            : fnRetT === 'SlArray*' ? 'sl_arr_retain' : 'sl_set_retain';
+          expr = `${retainFn}(${expr})`;
         }
         /**
          * **`return` 必须先跑完挂起的 finally**（JS 语义）。
