@@ -1353,3 +1353,40 @@ incompatible-ptr ×23、ptr-from-int ×21、init-incompat ×11。
 union-find 系剩 41 条等，是既有类型推断家族在新代码上的自然分布
 （ptr-from-int / incompatible-ptr / undeclared / init-incompat 混合），
 按既有打法逐步收敛即可；单文件攻坚性价比开始让位于**按族横向推进**。
+
+## 31. 第二十四轮：闭包变量遮蔽内置（not-a-function/undeclared 横向推进）
+
+### 31.1 修复
+
+按错误形态聚合（109 条 / 15 形态）后，union_find 的 undeclared 族根因是
+**遮蔽失效**：函数内 `find = fn(x){...}`（脱糖产物）的 `find(x)` 调用被内置
+find 抢走 → `sl_arr_find(sl_i, undefined)`。修法：
+
+1. 提取 `isClosureVarName` / `genClosureCall`（function 声明——exprType 在
+   定点循环即被调用，const 箭头实测 TDZ："Cannot access 'isClosureVarName'
+   before initialization"）；
+2. cExpr Call 分支**最前**（内置 if 链之前）判闭包变量遮蔽；深层原站点降为兜底；
+3. exprType Call 同步遮蔽（返回类型按 closureReturnTypes，不落内置 long long）。
+
+### 31.2 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| union_find | 41 | 42（**−4 undeclared 修复** +1 循环推断产物，见下） |
+| consecutive_sequence | 45 | **39** |
+| hell_suite_4 | 198 | **191** |
+| island_problems / backtracking / dfs | 0 / 15 / 22 | 持平 |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 1 文件溯源后 --write，回归 0 diff |
+
+**记账**：union_find 的 +1 是循环推断产物——`root = find(i)` 的
+closureReturnTypes['find'] 经 `find 返回 parent[x]` ↔ `parent[x] = find(...)`
+的环形链落成 SlArray*，把本应是整数的 root 带歪。循环推断的收敛需要
+"return 类型不参与本轮回写"类的守门，单独处理。
+
+### 31.3 流程教训（两次踩中）
+
+**探针 + `git checkout -- src/cli.ts` 与未提交工作不能共存**：本 probe 恢复
+流程把未提交的轮内改动回退了两次（第二次靠 tmp 里的产物对比发现 dist 回退、
+快照"0 diff"暴露）。规则：**探针前先提交**（或 probe 只改 dist 副本）；
+轮内每完成一个可验证单元立即 commit。
