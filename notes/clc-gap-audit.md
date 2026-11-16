@@ -1298,6 +1298,41 @@ import 解析的非确定性）**逐个枚举 + 按根因归类**，结论：**�
 109 = 旧缓存假象）。本轮起统一口径：**35 个解锁文件全量编译 = 611**（当前）。
 套件 1527/1527、bootstrap 10/10 恒定；快照零 diff（本轮零代码改动）。
 
+## 38. 第三十一轮：argTypeConf 证据分级落地（§37.2 规格）
+
+### 38.1 实现
+
+1. **argTypeConf(e)**（exprType 后，function 声明防 TDZ）：轻量镜像 exprType
+   的关键判定点，结论带 conf：
+   - strong：字面量；全局按名集合（字面量赋值/内置表登记）；
+     usage 级字段证据（fieldTypeHints / objectFields / fieldArrayNameHints /
+     fieldNameHints）；BUILTIN_RETURN_TYPES / funcReturnTypes；
+     computed 的 arrayElementTypes / mapValueTypes；
+   - weak：funcLocalVarTypes / funcParamTypes（顺序式推断）；
+     「映射字段默认 char\*」猜猜看兜底；
+   - unknown：long long 默认洞。
+2. **调用点 hints 重接（只收 strong）**：analyzeFunctionTypes 前置两遍扫描
+   （名 → fn 节点；调用点实参 argTypeConf 过滤 + 冲突位作废）→
+   computeClosureTypes(hints) + closureParamHints/Counts/ReturnTypes/varTypes
+   登记；compileClosure 形参三级来源（调用方 hints → closureParamHints →
+   closureVarTypes → varType）。
+3. **computeClosureTypes 补 map for-in 键分支**：`for k in someMap` → k: char\*。
+
+### 38.2 量测（分级前后对照）
+
+| 指标 | 无分级（§37.1 实验 3） | **分级后（本轮）** |
+|---|---:|---:|
+| backtracking | 15→14（+污染） | **11** |
+| dfs_problems | 11→7（+污染） | **7** |
+| union_find | 42→43 | **40** |
+| island | 0 | 0 |
+| 全解锁文件总数 | 611→622（+11 污染） | **612**（+1） |
+| 套件 / bootstrap | — | **1527/1527 + 10/10** |
+| 快照 | — | 9 文件溯源后 --write，回归 0 diff |
+
+目标族净 −11、全局污染 +1（无分级版：局部 −5、污染 +16）——**分级是
+hints 路线成立的前提**这一判断被验证。
+
 ## 29. 第二十二轮：嵌套 fn 脱糖为闭包变量（生成层拒绝 → 可编译）
 
 ### 29.1 方案

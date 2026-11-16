@@ -756,6 +756,8 @@ export function compileToC(source: string, options: any = {}): string {
   let _closureId = 0;
   /** computeClosureTypes 的临时表键计数（见该函数注释） */
   let _clTypesCounter = 0;
+  /** 脱糖闭包的调用点形参提示（名 → 逐位类型；只收 strong 级证据，冲突位 = long long） */
+  const closureParamHints = new Map<string, string[]>();
   let destrCounter = 0;
 
   function ensureClosureWrapper(fnName: string, paramCount: number): string {
@@ -845,6 +847,11 @@ export function compileToC(source: string, options: any = {}): string {
             el = elemTypes.get(n.iterable.name) || arrayElementTypes.get(n.iterable.name) || 'long long';
           }
           if (el !== 'long long' && !elemTypes.has(n.variable)) elemTypes.set(n.variable, el);
+        }
+        else if (itT === 'SlMap*') {
+          /** map 迭代产出键（字符串）——mapKeys 的既有序列 */
+          if (n.iterable.type === 'Identifier') cSetType(n.iterable.name, 'SlMap*');
+          cSetType(n.variable, 'char*');
         }
       }
       if ((n.type === 'Call' || n.type === 'FunctionCall') && (n.arguments || n.args || [])[0]?.type === 'Identifier') {
@@ -1078,7 +1085,9 @@ export function compileToC(source: string, options: any = {}): string {
     for (const p of params) {
       const pname = typeof p === 'string' ? p : p.name;
       const pidx = params.indexOf(p);
-      const pt = (pidx < paramTypeHints.length && paramTypeHints[pidx]) ? paramTypeHints[pidx] : varType(pname);
+      const pt = (pidx < paramTypeHints.length && paramTypeHints[pidx])
+        ? paramTypeHints[pidx]
+        : (closureParamHints.get(fnNode.name)?.[pidx] || closureVarTypes.get(pname) || varType(pname));
       closureParamTypes.push(pt);
       if (pt !== 'long long') {
         closureParams.push(`long long sl_${pname}_arg`);
@@ -2237,6 +2246,105 @@ export function compileToC(source: string, options: any = {}): string {
   }
 
   /**
+   * **实参类型证据分级**（第三十一轮，§37.2 前置）：exprType 的结论无法区分
+   * 「字面量证据 / 用法证据 / 没推出来的默认值」，而 hints 类消费者必须区分
+   * ——三次失败的实测见 §37.1（任何"优先采用分析期结论"的路线都会放大误判：
+   * 名字级 char\* 默认把真数组的形参带歪）。
+   *
+   * 轻量镜像 exprType 的**关键判定点**（不是完整镜像）：
+   * - strong：字面量；全局按名集合（字面量赋值/内置实参表登记）；
+   *   用法级字段证据（fieldTypeHints / fieldNameHints / objectFields /
+   *   fieldArrayNameHints）；builtin 返回表 / funcReturnTypes；
+   * - weak：funcLocalVarTypes / funcParamTypes（顺序式推断结论）；
+   *   「映射字段默认 char\*」猜猜看兜底；
+   * - unknown：字面 long long 默认洞 / 无法判定的形态。
+   * 消费方（脱糖闭包的调用点 hints）只收 strong。与 exprType 漂移的风险由
+   * type-trace 分级统计兜底（后续把 noteTypeHole 扩成分级）。
+   * ⚠️ function 声明（提升）：分析定点循环即调用。
+   */
+  function argTypeConf(e: any): { t: string; conf: 'strong' | 'weak' | 'unknown' } {
+    if (!e) return { t: 'long long', conf: 'unknown' };
+    switch (e.type) {
+      case 'StringLiteral':
+      case 'TextLiteral':
+        return { t: 'char*', conf: 'strong' };
+      case 'NumberLiteral':
+      case 'Number':
+        return {
+          t: (typeof e.value === 'number' && !Number.isInteger(e.value)) || (typeof e.raw === 'string' && e.raw.includes('.')) ? 'double' : 'long long',
+          conf: 'strong',
+        };
+      case 'ArrayLiteral':
+        return { t: 'SlArray*', conf: 'strong' };
+      case 'ObjectLiteral':
+      case 'Object':
+        return { t: 'SlMap*', conf: 'strong' };
+      case 'BooleanLiteral':
+      case 'Boolean':
+        return { t: 'long long', conf: 'strong' };
+      case 'Identifier': {
+        const n = e.name;
+        if (stringVars.has(n) || arrayVars.has(n) || objectVars.has(n) || setVars.has(n)
+            || floatVars.has(n) || instanceVars.has(n) || closureTypeVars.has(n)) {
+          return { t: varType(n), conf: 'strong' };
+        }
+        if (currentFuncName) {
+          const fvt = funcLocalVarTypes.get(currentFuncName);
+          if (fvt && fvt.has(n)) return { t: fvt.get(n)!, conf: 'weak' };
+          const fpt = funcParamTypes.get(currentFuncName);
+          const fpp = currentFuncParams;
+          if (fpt && fpp) {
+            const idx = fpp.indexOf(n);
+            if (idx >= 0 && idx < fpt.length) return { t: fpt[idx], conf: 'weak' };
+          }
+        }
+        return { t: 'long long', conf: 'unknown' };
+      }
+      case 'Member': {
+        if (e.computed) {
+          const on = e.object?.name || '';
+          if (on && arrayElementTypes.has(on)) return { t: arrayElementTypes.get(on)!, conf: 'strong' };
+          if (on && mapValueTypes.has(on)) return { t: mapValueTypes.get(on)!, conf: 'strong' };
+          return { t: 'long long', conf: 'unknown' };
+        }
+        const propName = typeof e.property === 'string' ? e.property : (e.property?.name || '');
+        const objName = e.object?.name
+          || (e.object?.type === 'Member' ? memberChainKey(e.object) : '')
+          || '';
+        if (objName && propName) {
+          if (fieldTypeHints.has(`${objName}_${propName}`)) {
+            return { t: fieldTypeHints.get(`${objName}_${propName}`)!, conf: 'strong' };
+          }
+          const fields = objectFields.get(objName);
+          if (fields && fields.has(propName)) return { t: fields.get(propName)!, conf: 'strong' };
+        }
+        if (propName && fieldArrayNameHints.has(propName)) return { t: 'SlArray*', conf: 'strong' };
+        if (propName && fieldNameHints.has(propName)) return { t: 'char*', conf: 'strong' };
+        /**
+         * 「映射字段默认 char\*」是猜猜看兜底（objT0 是映射 + 无数值证据）——
+         * 与 exprType 1594 行同一判据，但 conf 标 weak：hints 消费方不收。
+         */
+        const objT = e.object ? exprType(e.object) : '';
+        if (propName && (objT === 'SlMap*' || varType(objName) === 'SlMap*')
+            && !fieldNumericAnywhere.has(propName)) {
+          return { t: 'char*', conf: 'weak' };
+        }
+        return { t: 'long long', conf: 'unknown' };
+      }
+      case 'Call':
+      case 'FunctionCall': {
+        const cn = e.callee?.name || (typeof e.callee === 'string' ? e.callee : '');
+        if (cn && BUILTIN_RETURN_TYPES[cn]) return { t: BUILTIN_RETURN_TYPES[cn], conf: 'strong' };
+        const rt = cn ? funcReturnTypes.get(cn) : undefined;
+        if (rt) return { t: rt, conf: 'strong' };
+        return { t: 'long long', conf: 'unknown' };
+      }
+      default:
+        return { t: 'long long', conf: 'unknown' };
+    }
+  }
+
+  /**
    * 形如 `this.<field> = <param>` 中的参数名集合（全局预扫描得到）。
    *
    * 用途：这类参数被存进对象字段，字段类型无法静态得知。此前它们一律被推成
@@ -2949,7 +3057,7 @@ export function compileToC(source: string, options: any = {}): string {
            * 顺带把闭包自有 varTypes 落到 funcLocalVarTypes[aName]——
            * codegen 期 compileClosure 会以同内容重设（幂等）。
            */
-          const ctInfoA = computeClosureTypes(node.value);
+          const ctInfoA = computeClosureTypes(node.value, closureParamHints.get(aName) || []);
           if (ctInfoA.retType !== 'long long') closureReturnTypes.set(aName, ctInfoA.retType);
           funcLocalVarTypes.set(aName, ctInfoA.varTypes);
         }
@@ -3522,6 +3630,52 @@ export function compileToC(source: string, options: any = {}): string {
           continue;
         }
         if (typeof val === 'object' && val !== null) analyzeNode(val);
+      }
+    }
+
+    /**
+     * **脱糖闭包的调用点形参提示**（第三十一轮，§37.2 规格）：形参类型从
+     * 本函数体内的调用点实参推，**只收 strong 级证据**（argTypeConf）——
+     * 第三十轮的三次失败证明无分级的 hints 会被 char* 默认值污染。
+     * 两遍扫描：先收集名 → fn 节点，再收集调用点实参（冲突位作废），
+     * 最后 computeClosureTypes(hints) + 登记（varTypes 提前落地，
+     * codegen 期 compileClosure 以同内容幂等重设）。
+     */
+    {
+      const closureFns = new Map<string, any>();
+      walkAst(stmt.body, (n: any) => {
+        if ((n.type === 'Assignment' || n.type === 'Assign' || n.type === 'VarDecl' || n.type === 'LetDecl')
+            && n.value && (n.value.type === 'Function' || n.value.type === 'ArrowFunction' || n.value.type === 'Arrow')) {
+          const nm = (n.target || n.left)?.name || n.name;
+          if (nm && !closureFns.has(nm)) closureFns.set(nm, n.value);
+        }
+      });
+      if (closureFns.size > 0) {
+        const hintsByName = new Map<string, string[]>();
+        walkAst(stmt.body, (n: any) => {
+          if ((n.type === 'Call' || n.type === 'FunctionCall') && n.callee?.type === 'Identifier') {
+            const fnNode = closureFns.get(n.callee.name);
+            if (!fnNode) return;
+            const hints = hintsByName.get(n.callee.name) || [];
+            const args = n.arguments || n.args || [];
+            const nparams = (fnNode.params || []).length;
+            for (let i = 0; i < args.length && i < nparams; i++) {
+              const ac = argTypeConf(args[i]);
+              if (ac.conf !== 'strong') continue;
+              if (hints[i] && hints[i] !== ac.t) hints[i] = 'long long';
+              else if (!hints[i]) hints[i] = ac.t;
+            }
+            hintsByName.set(n.callee.name, hints);
+          }
+        });
+        for (const [nm, fnNode] of closureFns) {
+          const hints = hintsByName.get(nm) || [];
+          closureParamHints.set(nm, hints);
+          closureParamCounts.set(nm, (fnNode.params || []).length);
+          const ctInfo = computeClosureTypes(fnNode, hints);
+          if (ctInfo.retType !== 'long long') closureReturnTypes.set(nm, ctInfo.retType);
+          funcLocalVarTypes.set(nm, ctInfo.varTypes);
+        }
       }
     }
 
