@@ -1245,3 +1245,24 @@ Unary 是否传染、Conditional 优先序）是第十七轮证明会炸的雷�
   方向、Conditional 优先序）——每条需带守门测试单独评估，不适合批量。
 - 40 个 snapshot compile failures 未盘点（与 tcc bool 隐患可能有交集，值得
   单独一轮统计归类）。
+
+## 28. 第二十一轮：compile failures 归类盘点（只读，零改动）
+
+全语料 340 文件里 40 个 compile failures（实际枚举 46 个，差异是 scratch 内
+import 解析的非确定性）**逐个枚举 + 按根因归类**，结论：**没有一个可修的
+编译器 bug**——全部是刻意拒绝或有意为之的测试夹具。
+
+| 族 | 数量 | 性质 |
+|---|---:|---|
+| 嵌套函数定义被拒（`fn` 写在函数体内） | ~24 | **strict 模式刻意拒绝**，报错自带修法指引（"请把嵌套函数提升到顶层"）。支持嵌套 fn 是特性工程不是 bug；这些文件存在是为了测解释器/VM 的闭包语义（closure_counter、dfs 系、backtracking 系） |
+| 柯里化/高阶调用被拒 | ~3 | 同上，刻意拒绝（closure_adder_chain 等） |
+| import 目标缺失 | ~6 | 有意的失败夹具（scratch/imptest2/missing.seed、tests/seed/basic/math_module.seed 引用不存在的 math.seed）——测 import 失败路径 |
+| 解析器不认的 VM 宏语法 | ~4 | `src/runtime/vm/macros/*.seed` 是 **VM 运行时内部件**（`||` 宏体、计算属性键），从不该被 CLC 编译；tests/features 两件是特性测试非 CLC 目标 |
+
+**判读**：snapshot 的 compile failures 基线是「这些文件编不过也要被记录」的
+设计（注释原话："编译失败也纳入基线……'突然能编了'也会被发现"）——它的价值
+是守住"意外修复/意外退化"，不是待修清单。§27.3 记账的"与 tcc bool 隐患可能
+有交集"**证伪**：40 个失败全是解析/strict 拒绝层，与 C 产物层无关。
+
+盘点工具已固化为 `tools/list-compile-rejects.js`（与 `classify-build-fails.js`
+的 gcc 错误层互补：一个管生成层拒绝、一个管 C 产物层编译）。
