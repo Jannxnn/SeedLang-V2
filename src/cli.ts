@@ -2560,7 +2560,25 @@ export function compileToC(source: string, options: any = {}): string {
         }
         if (cname === 'len') return 'long long';
         if (cname === 'charAt' || cname === 'substring' || cname === 'upper' || cname === 'lower' || cname === 'trim' || cname === 'replace' || cname === 'repeat' || cname === 'str' || cname === 'toString' || cname === 'strIndexOf' || cname === 'strIncludes' || cname === 'strLen') return 'char*';
-        if (cname === 'split' || cname === 'map' || cname === 'filter' || cname === 'flat' || cname === 'fill' || cname === 'range' || cname === 'rangeRev' || cname === 'withCapacity') return 'SlArray*';
+        if (cname === 'split' || cname === 'filter' || cname === 'flat' || cname === 'fill' || cname === 'range' || cname === 'rangeRev' || cname === 'withCapacity') return 'SlArray*';
+        /**
+         * `map()` / `set()` 与 exprType 的同名分支**对齐**（1743 / 1748 行）：
+         * 0 参 `map()` 是建图 → SlMap*、0 参 `set()` 是建集 → SlSet*。
+         * 此前 localExprType 把 `map` 一律当数组映射 → SlArray*、`set` 整个
+         * 不认识 → long long——函数内 `gFuncReturns = map()` 被登记成数组、
+         * `savedDeclared = set()` 落 long long（实测 clc.seed 最后 1 条 +
+         * clc_cli_full 的 save/restore 错型，§22.3/§23.3）。
+         */
+        if (cname === 'map' && !classDefs.has('Map')) {
+          const margs = expr.arguments || expr.args || [];
+          if (margs.length <= 1) return 'SlMap*';
+          return 'SlArray*';
+        }
+        if (cname === 'set' && !classDefs.has('set') && !classDefs.has('Set')) {
+          const sargs = expr.arguments || expr.args || [];
+          if (sargs.length === 0) return 'SlSet*';
+          return 'long long';
+        }
         // 矩阵内置（与 exprType 的同名分支保持一致；matDet 是标量，不在此列）。
         if (cname === 'matmul' || cname === 'matAdd' || cname === 'matSub' || cname === 'matScale' ||
             cname === 'matTranspose' || cname === 'matZeros' || cname === 'matIdentity') return 'SlArray*';
@@ -3022,7 +3040,13 @@ export function compileToC(source: string, options: any = {}): string {
            * 只在局部结论是"没推出来"默认值时回退：任何已有局部结论（localXxx
            * 集合）都不会走到这里，不会推翻影子变量等既有判定。
            */
-          if ((et === 'long long' || !et) && v.type === 'Identifier') {
+          if ((et === 'long long' || !et)
+              && (v.type === 'Identifier' || v.type === 'Call' || v.type === 'FunctionCall')) {
+            /**
+             * Call 源也回退：`savedDeclared = set()` 的源是 0 参内置，localExprType
+             * 原先不认识 `set`（→ long long），只有 Identifier 源能走全局回退——
+             * 顶层 `= set()`（exprType 路径）能对、函数内同样的写法不对。
+             */
             const etG = exprType(v);
             if (etG && etG !== 'long long') et = etG;
           }

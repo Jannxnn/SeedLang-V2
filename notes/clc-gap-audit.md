@@ -1131,3 +1131,48 @@ localExprType 与 exprType 的 Member 语义（一个函数收编另一个，而
 兜底），再谈 mapGet 值类型——工程量是一个独立轮次以上，且必须带
 "部分登记 = 混合态"的守门测试（本轮回退的 +21 就是它的模样）。
 本轮零改动提交，基线 1/16 保持，套件 1527/1527。
+
+## 25. 第十八轮：两套 exprType 差异清单（前置分析）+ 表对齐首笔
+
+### 25.1 差异清单（exprType 1399 行 / localExprType 2454 行，26 个消费点全在 analyzeFunctionTypes 生态）
+
+| 分支 | exprType 有、localExprType 缺/错 |
+|---|---|
+| Member 非计算 | `fieldTypeHints`（跨函数对象级提示）、`returnFieldsOf`（调用结果字段）、`objectFields`（顶层字面量字段表）、instanceVars 类属性、**映射默认 char\*/double**（§24.1 实测它被需要的反面）、memberChainKey（`a.b.c` 链） |
+| Member 计算 | 数组字面量内层元素推断（1483 行） |
+| BinaryExpr | **比较 → bool**（local 落 long long）、`+` 数组分支 |
+| Logical | **整个分支缺失**（local 落 long long，exprType → bool） |
+| Call 内置 | `map()` 0 参错判 SlArray*（exprType → SlMap*，1743 行）——**历史 bug 残留**；`set()` 整个不认识（→ long long）；join/reverse/sort/slice/concat/unique/flat/fill/pop/shift 等约 10 项 |
+| Unary | `-`/`+` local 传染操作数类型，exprType 落默认 long long——**方向相反的不一致** |
+| Conditional | char\*/bool 优先序不同（then=bool, else=char\* 时两边答案不同） |
+| Identifier | forInElemTypes / boolVars / classDefs 只有 exprType 查（local 靠 localXxx 六集合 + 顶层委托） |
+
+**已咬人的三处**（本轮修）：`map()` 0 参错判（`gFuncReturns = map()` 登记成数组，
+save/restore 包装错型，clc.seed 最后 1 条 + clc_cli_full 2 条）；`set()` 不认识
+（`savedDeclared = set()` 落 long long，§22.3 遗留）；赋值全局回退只认 Identifier
+源（Call 源享受不到）。
+
+### 25.2 本轮代码改动（表对齐，非新规则）
+
+1. localExprType 的 `map` 拆出 0 参建图 → SlMap*、`set` 0 参 → SlSet*（守卫与
+   exprType 1743/1748 行一致：用户类 Set/Map 撞名时不表态）。
+2. 赋值登记的全局回退（§22.1 加的）从 Identifier 源扩到 Call 源——
+   `x = set()` 函数内写法与顶层同权。
+
+### 25.3 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| `clc.seed` | 1 | **0（自举冲刺开始以来首次清零）** |
+| `clc_cli_full` | 16 | **14** |
+| 场景语料抽测（10 文件） | — | 合计 −8、零回归（sequence_dp −4、advanced_sorting −2） |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 12 文件溯源后 --write，回归 0 diff |
+
+### 25.4 统一工程的路线判断（供立项）
+
+差异清单里**机械对齐**（内置表逐项补齐、比较→bool、Logical 分支）是低风险
+批量活，可分批做、每批带语料抽测；**语义分歧**（映射默认 char\* 是否进 local、
+Unary 是否传染、Conditional 优先序）是第十七轮证明会炸的雷区——必须逐项带
+"部分登记=混合态"守门测试单独评估。建议顺序：先机械对齐（预计还能清 5-10 条），
+再评估语义分歧的每一条是否值得动。
