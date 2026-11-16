@@ -2950,9 +2950,21 @@ export function compileToC(source: string, options: any = {}): string {
          * 既然没有可观测收益，就不保留这段复杂度。
          */
       }
-      if (node.type === 'Assignment' || node.type === 'Assign') {
-        const t = node.target || node.left;
-        const v = node.value || node.right;
+      /**
+       * `let s = "hi"`（VarDecl/LetDecl）与 `s = "hi"`（Assignment）走同一条
+       * 初始化登记路径。此前只收 Assignment——函数内 let 的**字面量初始化**
+       * 没人登记：变量不进 `funcLocalVarTypes` → 声明缺失（`sl_s = "hi";` 没有
+       * `long long sl_s` 那行）、`return s` 落 long long 孔（实测
+       * `fn t() { let s = "hi"  return s }` → `static inline long long sl_t()`，
+       * 新旧编译器逐字节同错）。语料里大量 let 靠**后续用法**（len/push/比较/
+       * 内置实参表）补救，只有"初始化是唯一证据"的形态会踩中——同
+       * `ensureFieldLiteralTypesScanned`（§19.1 字段证据）的函数内变量同构缺口。
+       */
+      if (node.type === 'Assignment' || node.type === 'Assign'
+          || node.type === 'VarDecl' || node.type === 'LetDecl') {
+        const t = node.target || node.left
+          || (node.name ? { type: 'Identifier', name: node.name } : null);
+        const v = node.value || node.right || node.init;
         /**
          * `m[k] = v` → 登记映射的**值类型**（对应数组侧的 `arrayElementTypes`）。
          * 只登记 Identifier 形态的目标；闭包字段（`_c->m`）等形态暂不覆盖。

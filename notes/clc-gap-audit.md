@@ -955,3 +955,46 @@ spawnSync EBUSY（间歇性拿到 0 条错误）更隐蔽——两者都会把�
 - **套件 flaky 一次**：本轮首跑 1521/1528（7 失败且总数 +1），随后 3 连跑
   全干净。未溯源到具体用例，疑似条件用例/环境负载；后续复现需留日志。
 - §19.3 的 `==` 宽松相等强制仍在待办。
+
+## 21. 第十四轮：函数内 `let` 字面量初始化（§20.4 遗留）
+
+### 21.1 根因：一行守卫
+
+`analyzeFunctionTypes` 的初始化登记只处理 `Assignment || Assign`（§20.1 的
+`setType(tName, et)` 那条路），**`VarDecl`/`LetDecl` 语句整类没人管**。函数内
+`let s = "hi"` 于是：变量不进 `funcLocalVarTypes` → `case 'FunctionDef'` 的
+`localVarDecls`（7851 行起）不给它发声明 → `sl_s = "hi";` 悬空；`return s` 落
+long long 孔。探针 `fn t(){ let s = "hi" return s }` 新旧编译器逐字节同错
+（§20.4 记账的预先存在缺口）。
+
+语料没大面积炸是因为大量 let 靠**后续用法**补救（len/push/比较/内置实参表/
+赋值链），只有"初始化是唯一证据"的形态踩中——而 `tests/unit/clc_regression/`
+的 5 个 `test_let_*.seed` 恰好全是这种形态，旧编译器合计 **10 条 gcc 错误**
+（basic 2 / int 3 / mixed 1 / scope 3 / while 1），一直带着伤。
+
+### 21.2 修复
+
+把 `VarDecl`/`LetDecl` 归入同一条登记路径：target 归一化为
+`node.target || node.left || (node.name ? Identifier : null)`，value 归一化为
+`node.value || node.right || node.init`。其余逻辑（ObjectLiteral →
+`localObjectFields`、mapValueTypes、数组解构）不动，自动惠及 let 形态。
+
+### 21.3 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| 5 个 `test_let_*` gcc 错误合计 | 10 | **0** |
+| `clc.seed` / `clc_cli_full` | 6 / 33 | 6 / 33（持平） |
+| 全量套件 / bootstrap P0 | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照基线 | 0 diff | 5 文件差异（恰为 test_let_*）溯源后 --write，回归 0 diff |
+
+diff 方向全部正确：`char* sl_s = strdup("hello")` + `%s`（此前
+`printf("%lld", (long long)(sl_s))` 把 char* 当整数打印）、`SlMap* sl_obj` 正确
+声明 + 字段预取、释放配对补齐。
+
+### 21.4 记账
+
+- `joinAll` 人工多态用例（同一形参既喂字符串数组又喂整数数组）：本轮后
+  **编译干净**，字符串调用点运行正确，整数调用点仍垃圾值/崩溃（elem 冲突作废
+  → char* 默认读整数箱）。源码级多态在 CLC 无解， Interpreter 语义正确即验收。
+  §19.3 的 `==` 宽松相等强制仍在待办。

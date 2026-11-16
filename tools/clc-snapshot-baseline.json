@@ -337,10 +337,10 @@
     "tests/unit/clc_regression/regression_clc_map_local_arrays.seed": "19fd563c11793357",
     "tests/unit/clc_regression/regression_clc_map_nested_slmap.seed": "5fd4b59d5b79d641",
     "tests/unit/clc_regression/regression_clc_map_set_replace_array.seed": "afb776388caac229",
-    "tests/unit/clc_regression/test_let_basic.seed": "3c1ebd7b07395da4",
-    "tests/unit/clc_regression/test_let_int.seed": "32e4ca748b4ebe3c",
-    "tests/unit/clc_regression/test_let_mixed.seed": "a24275fabf324041",
-    "tests/unit/clc_regression/test_let_scope.seed": "f9acba87930bce4c",
-    "tests/unit/clc_regression/test_let_while.seed": "eb0bc3db9d3e8730"
+    "tests/unit/clc_regression/test_let_basic.seed": "e752099c9518052c",
+    "tests/unit/clc_regression/test_let_int.seed": "9fcac9e490f485eb",
+    "tests/unit/clc_regression/test_let_mixed.seed": "ab9dc98c180fd5f5",
+    "tests/unit/clc_regression/test_let_scope.seed": "4546ce4222b5aff6",
+    "tests/unit/clc_regression/test_let_while.seed": "c0ca0283e2e7c15d"
   }
 }
