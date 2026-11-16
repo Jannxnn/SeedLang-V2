@@ -803,3 +803,37 @@ int/pointer **1504 → 904**、gcc 干净文件 **177 → 181**。
 （返回 map 的释放契约、数组形参的上下文串味、字段数组类型）。继续在 CLC 侧补转型
 的边际收益已很低且风险上升。建议暂停自举冲刺，先建回滚点（当前 45+ 文件未提交），
 再决定是否单独攻「返回值所有权契约」这一族。
+
+## 17. 第十一轮：返回值所有权契约（已提交 a57a7b3）
+
+1. **返回类型收尾升级**：`refineReturnTypesFromFinalParams` 里，若所有 return 都推成
+   同一具体类型（char*/SlMap*/SlArray*），就按它升级返回类型。此前 `fn f(x){return x}`
+   的返回类型永远 long long。
+2. **借用返回 retain**：返回 `SlMap*/SlArray*/SlSet*` 且值是 Identifier（形参/外层局部）
+   时，返回前 retain 一次。函数出口 genCleanup 与调用方 release 不再双重释放。
+   最小案例 `fn identity(x){return x}` 此前退出 0xC0000374（堆损坏），现退出 0。
+   Member 读取在 cExpr 里已 retain，不重复。
+3. **运行时补 `sl_set_retain`**：`return sl_found`（SlSet*）会生成该调用但运行时没有。
+   注意前向声明必须用 `struct SlSet_s*`——`SlSet` typedef 在 1894 行，声明区（146 行）
+   直接用别名会报 unknown type name，表现为各文件错误数 +2。
+4. **快照基线对齐**：7 文件 diff（physics2d*、uninstall_browser、inl_*）溯源为
+   **已提交的第十轮 localExprType 修复**（当时漏跑快照）。本轮改动经哈希对比确认
+   在语料上零输出变化。--write 后全语料 340 文件 0 diff。
+
+**遗留**：`fn identity(x){return x}` + 读数字字段 `r.a` 仍崩——字段类型推断把
+数字字段当 char* 打印（`sl_map_get(...).sval` + `%s`），是另一族问题（字段类型），
+不是所有权。所有权契约本身已闭环。
+
+验收：套件 1527/1527；clc.seed 10、clc_cli_full 37（本轮改动语料不可见，预期内）。
+
+## 18. 环境备忘：Git Bash 下 gcc 静默失败（2026-11-16）
+
+复测 §17 基线时发现：在 Git Bash（非 MSYS2 shell）里调 `C:/msys64/ucrt64/bin/gcc.exe`，
+会 **exit=1 且零输出**——连 `int main(void){return 0;}` 都编不过。根因：`cc1.exe`
+加载不了 `libmpfr-6.dll`（DLL 在 `C:/msys64/ucrt64/bin/`，但该目录不在 Git Bash 的
+PATH 里；直接运行 cc1.exe 可见 `error while loading shared libraries`）。gcc 把子进程
+的失败吞掉，表现为静默 exit 1，比 `tools/scan-clc-errors.js` 头注释警告的
+spawnSync EBUSY（间歇性拿到 0 条错误）更隐蔽——两者都会把「gcc 坏了」误读成「0 错误」。
+
+**修法**：调 gcc 前把 `/c/msys64/ucrt64/bin` 加进 PATH。修复后复测 §17 基线：
+`clc.seed` 10、`clc_cli_full` 37，与笔记口径完全一致。
