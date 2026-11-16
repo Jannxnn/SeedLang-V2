@@ -1045,3 +1045,47 @@ diff 全部是 `sl_to_int(sl_map_get(...))` → `sl_map_get(..., sl_str("")).sva
 - **套件 flaky 已两次，签名固定**：`Published Package Usability` 300s 超时
   （内部 npm pack/install 涉网络），7 = 它的子用例数，总数同步少 7。复现时
   重跑即可，勿误读为回归。
+
+## 23. 第十六轮：顶层容器定型预登记（§22.3 遗留的结构顺序）
+
+### 23.1 结构问题与修法
+
+流水线顺序是死的：**函数分析定点循环（`MAX_ANALYZE_ROUNDS`）在前，顶层全量
+登记（元素类型/对象字段/内置实参传播/求解器采纳）在后**——分析期 exprType
+对顶层容器一律 long long。类的构造调用推断早先就踩过同一顺序坑（注释原话
+"跑得太早：那时顶层全局的类型还没被登记"），解法是补跑；本循用同一思路做
+**预登记**：在定点循环前，按 `topInitExprs` 把顶层容器类型加进
+stringVars/arrayVars/objectVars/setVars/floatVars。
+
+守卫三条：
+1. **加法**：名字已有任何具体结论就跳过（与 `declareTop` 同一口径）；
+2. **不碰精细表**（`arrayElementTypes` / `objectFields` / 形参表）——避免
+   "先写下的粗糙值被 `!has` 冻住"（4902 行区预登记注释的老教训）；
+3. **只认本身可靠的形态：字面量 + 0 参内置**（`set()` / `map()`）。
+   首版用 `exprType(init)` 通吃，实测 3 文件 +4 条回归：scn_observable_pattern
+   的 `doubled = counter.map(f)` 在定点前 `funcReturnTypes` 还空着，exprType
+   误落 arrayMethods 兜底成 SlArray*；scn_complex_json_pipeline 的
+   `result = decoded.sum + decoded.count` 经级联把 char* 推错。方法调用/二元
+   表达式的类型要等后续轮次才可靠——收紧后回归全部消除（三文件回到基线）。
+
+### 23.2 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| `clc.seed` | 3 | **1** |
+| `clc_cli_full` | 24 | **16** |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 7 文件溯源后 --write，回归 0 diff |
+
+快照 7 文件：两自举文件（save/restore 家族清除）+ 5 个 physics2d* 变体——
+**精度改善**：物理半宽/半高（bHW/bHH/hx/hy/hw/hh）从 long long（小数截断）
+变 double，预登记让浮点初始化在分析期可见、函数返回类型随之升级。
+
+### 23.3 记账
+
+- `clc.seed` 剩 1 条：`gFuncReturns` 在某函数被局部误判成 SlArray*（源码里它
+  恒为 map，`{ SlArray* _old = ... }` 保存/恢复包装随之错型）——一次性上下文
+  误判，未修。
+- `clc_cli_full` 剩 16 条构成：gClass\* 映射的 mapValueTypes（cur/superName 作
+  键）、`expr.args[i]` 元素类型、sbBuild 返回类型、若干一次性形态。下一候选
+  仍是 `==` 宽松相等强制（牵动共享比较路径）与 mapValueTypes 收集补全。

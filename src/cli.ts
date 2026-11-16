@@ -4736,6 +4736,47 @@ export function compileToC(source: string, options: any = {}): string {
   }
 
   const typeSignatures = new Map<string, string>();
+  /**
+   * **顶层容器类型预登记（加法）——必须先于函数分析定点循环。**
+   *
+   * 全量登记（元素类型 / 对象字段 / 内置实参传播，4880 行起）在定点循环**之后**
+   * 才跑；而 `analyzeFunctionTypes` 在循环里，函数体内的 exprType 完全看不到
+   * 顶层容器类型。缺口实测形态：保存/恢复对
+   *   saved = gDeclaredVars   // 顶层 `gDeclaredVars = set()`
+   *   ... gDeclaredVars = saved
+   * 分析期 `exprType(gDeclaredVars)` = long long → `savedDeclared` 被声明成
+   * long long，两个方向各报一条 int-conversion（§22.3）。
+   *
+   * 只做**加法**：名字已有任何具体结论就跳过（与 `declareTop` 同一守卫口径）；
+   * **不碰** `arrayElementTypes` / `objectFields` / 形参表——那些的精细推断仍归
+   * 后面的全量登记，避免"先写下的粗糙值被 `!has` 冻住"（见 4902 行区预登记注释
+   * 的教训）。
+   *
+   * ⚠️ 只认**本身可靠**的初始化形态：字面量 + 0 参内置（`set()` / `map()`）。
+   * 首版用 `exprType(init)` 通吃，实测两处回归（scn_observable_pattern 的
+   * `doubled = counter.map(f)` 在定点前 `funcReturnTypes` 还空着，exprType 误落
+   * arrayMethods 兜底成 SlArray*；scn_complex_json_pipeline 的
+   * `result = decoded.sum + decoded.count` 经级联把 char* 推错）——方法调用/
+   * 二元表达式的类型要等后续分析轮次才可靠，一律留给全量登记。
+   */
+  for (const v of topLocals) {
+    if (stringVars.has(v) || arrayVars.has(v) || objectVars.has(v) || setVars.has(v)
+        || floatVars.has(v) || instanceVars.has(v) || closureTypeVars.has(v)) continue;
+    const init0 = topInitExprs.get(v);
+    if (!init0) continue;
+    const isLit = init0.type === 'StringLiteral' || init0.type === 'TextLiteral'
+      || init0.type === 'ArrayLiteral' || init0.type === 'ObjectLiteral' || init0.type === 'Object';
+    const isZeroArgBuiltin = (init0.type === 'Call' || init0.type === 'FunctionCall')
+      && (init0.arguments || init0.args || []).length === 0;
+    if (!isLit && !isZeroArgBuiltin) continue;
+    const et0 = exprType(init0);
+    if (et0 === 'char*') stringVars.add(v);
+    else if (et0 === 'SlArray*') arrayVars.add(v);
+    else if (et0 === 'SlMap*') objectVars.add(v);
+    else if (et0 === 'SlSet*') setVars.add(v);
+    else if (et0 === 'double') floatVars.add(v);
+  }
+
   const MAX_ANALYZE_ROUNDS = 4;
   for (let round = 0; round < MAX_ANALYZE_ROUNDS; round++) {
     inferFunctionParamTypesFromCalls(program.statements);
