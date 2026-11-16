@@ -227,6 +227,36 @@ function acaeI32ShadowVars(bodyCode: string, arrayVarNames?: Set<string>): strin
  * outer rewrite would corrupt that inner init and/or nest `{ int _wl_x = (int)_wl_x }` shadows.
  * Skip the optimization on this while when the body AST contains any nested loop.
  */
+/**
+ * 循环体里是否调用了**用户函数**。
+ *
+ * 顶层 while 会把循环体内被赋值的全局整型变量提升成 `_wl_x` 本地副本，循环结束后
+ * 才写回（见 `loopVarShadow`）。只要循环体里出现函数调用，这个优化就是错的：
+ *
+ *     gShown = 0
+ *     while i < 3 { gShown = gShown + 1  print(render())  i = i + 1 }
+ *
+ * 生成 `render()` 读的是全局 `sl_gShown`（仍是 0），循环体写的却是 `_wl_gShown`
+ * （1/2/3）—— 实测输出 `0 0 0`，解释器是 `1 2 3`。Win32 HUD "按键后数字不刷新"
+ * 就是这条（当时的规避办法是把状态塞进 wDiag 数组）。
+ *
+ * 有用户函数调用时不提升，正确性优先；纯计算循环仍保留优化。
+ */
+function clcBodyCallsUserFunction(nodes: any, isUserFn: (n: string) => boolean): boolean {
+  if (!nodes || typeof nodes !== 'object') return false;
+  if (Array.isArray(nodes)) return nodes.some((n) => clcBodyCallsUserFunction(n, isUserFn));
+  if (nodes.type === 'Call' || nodes.type === 'CallExpression') {
+    const callee = nodes.callee;
+    if (callee && callee.type === 'Identifier' && isUserFn(callee.name)) return true;
+  }
+  for (const k of Object.keys(nodes)) {
+    if (k === 'type' || k === 'line' || k === 'loc' || k === 'range') continue;
+    const v = (nodes as any)[k];
+    if (v && typeof v === 'object' && clcBodyCallsUserFunction(v, isUserFn)) return true;
+  }
+  return false;
+}
+
 function clcWhileBodyContainsNestedLoop(stmts: any[]): boolean {
   if (!Array.isArray(stmts)) return false;
   for (const s of stmts) {
@@ -249,15 +279,28 @@ function clcWhileBodyContainsNestedLoop(stmts: any[]): boolean {
  *
  * 语义对齐 VM 的文件模块（src/runtime/vm/import_policy.js 的 resolveFileModule）：
  * 模块顶层执行后新增的全部定义都成为导出，`export` 只是透明标记。CLC 只生成单个
- * .c，所以 import 在编译期解析：相对**源文件**目录（不是 cwd），自动补 `.seed`，
- * `seen` 做循环 import 检测与重复去重（同一模块只内联一次）。
+ * .c，所以 import 在编译期解析：**相对源文件目录优先、cwd 兜底**（2026-11-16 与
+ * 解释器统一），自动补 `.seed`，`seen` 做循环 import 检测与重复去重（同一模块只内联一次）。
  */
 function resolveImportPath(basePath: string | undefined, raw: string): string {
   let rel = raw;
   if (!rel.endsWith('.seed')) rel += '.seed';
   if (path.isAbsolute(rel)) return path.normalize(rel);
-  const dir = basePath ? path.dirname(basePath) : process.cwd();
-  return path.normalize(path.join(dir, rel));
+  // [2026-11-16] 与解释器统一：**源文件目录优先，cwd 兜底**。
+  // 只按 cwd 解析时，`node dist/cli.js examples/clc/demo.seed` 里的
+  // `import "physics2d"` 会被拼成 `<cwd>/physics2d.seed`；只按源文件目录时，
+  // 从仓库根写的 `import "scratch/lib.seed"` 会被拼成 `scratch/scratch/lib.seed`。
+  // 两个候选都做存在性检查，按顺序取第一个存在的，两种写法都能成立。
+  // basePath 可能是相对路径（CLI 传的是用户给的值），必须先 resolve 再取 dirname。
+  const dir = basePath ? path.dirname(path.resolve(basePath)) : process.cwd();
+  const candidates = [
+    path.normalize(path.join(dir, rel)),
+    path.normalize(path.resolve(process.cwd(), rel)),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
 }
 
 function expandImports(
@@ -425,6 +468,39 @@ export function compileToC(source: string, options: any = {}): string {
    * 推出来的），但 `t.type` 落成 `long long`，生成整数比较，解析器第一步就失败。
    */
   const fieldTypeHints = new Map<string, string>();
+
+  /**
+   * **顶层语句的嵌套成员链也要登记字段类型。**
+   *
+   * `scanAnyMember` 住在 `analyzeFunctionTypes` 里，只扫函数体；于是顶层的
+   *   o = jsonParse(s)
+   *   result = o.user.name          // o.user 是嵌套映射
+   * 拿不到 `o_user → SlMap*`，编译后运行时 0xC0000005（实测 scn_json_pipeline）。
+   * 必须**早于顶层变量类型登记**调用，否则 `sl_result` 仍被声明成 long long。
+   *
+   * 遇到函数/类定义就停，避免与函数内那条 pass 重复登记。
+   */
+  function scanTopLevelMemberChains(): void {
+    const visit = (n: any): void => {
+      if (!n || typeof n !== 'object') return;
+      if (n.type === 'FunctionDef' || n.type === 'ClassDef' || n.type === 'Class') return;
+      if (n.type === 'Member' && !n.computed && n.object?.type === 'Member' && !n.object.computed) {
+        const key = memberChainKey(n.object);
+        const base = memberChainBase(n.object);
+        // 顶层扫描里 base 本来就是全局名，不需要 !topLocals.has(base) 那道护栏
+        if (key && base && !fieldTypeHints.has(key)) fieldTypeHints.set(key, 'SlMap*');
+      }
+      for (const k of Object.keys(n)) {
+        if (k === 'type' || k === 'line' || k === 'loc' || k === 'range') continue;
+        const ch = (n as any)[k];
+        if (Array.isArray(ch)) ch.forEach(visit);
+        else if (ch && typeof ch === 'object') visit(ch);
+      }
+    };
+    for (const st of program.statements) visit(st);
+  }
+  scanTopLevelMemberChains();
+
   /**
    * **按字段名**收集的"字符串字段"证据（不同于 `fieldTypeHints` 的"对象名_字段名"键）。
    *
@@ -507,6 +583,17 @@ export function compileToC(source: string, options: any = {}): string {
    *   循环变量被声明成 `SlArray* sl_n = sl_arr_getval(sl_sub,_i).aval;`。
    */
   const funcLocalArrayElemTypes = new Map<string, Map<string, string>>();
+  /**
+   * **函数形参的数组元素类型**（`函数名 -> 形参名 -> 元素类型`），由调用点推断。
+   *
+   * 此前只有"类型标注"（`fn f(xs: [string])`）会登记元素类型，普通写法
+   *   fn joinAll(words) { out = ""  for w in words { out = out + w } }
+   *   joinAll(["a", "b"])
+   * 里 `words` 只被推成 `SlArray*`，元素类型无从得知 → 循环变量被声明成
+   * `long long`，`out + w` 生成 `sl_strcat(out, sl_itoa(w))`，输出一串数字；
+   * 或者直接 gcc 报 `passing argument 2 of 'sl_strcat_inplace' makes pointer from integer`。
+   */
+  const funcParamElemTypes = new Map<string, Map<string, string>>();
   const classDefs = new Map<string, { properties: Map<string, string>; methods: Map<string, { params: string[]; returnType: string }>; superClass?: string }>();
   const instanceVars = new Map<string, string>();
   const macroDefs = new Map<string, { params: string[]; hasReturn: boolean }>();
@@ -516,12 +603,41 @@ export function compileToC(source: string, options: any = {}): string {
   let currentClassName: string | null = null;
   let currentFuncName: string | null = null;
   let currentFuncParams: string[] = [];
+  /**
+   * 当前**词法上**包着这条语句的 `finally` 块（由内向外逆序无关，按栈序存）。
+   *
+   * 用途只有一个：`return` 必须先把挂起的 finally 跑完再返回。
+   * C 里的 `return` 是直接跳函数出口，而 finally 是**拼在 try 块后面**的一段顺序代码，
+   * 于是 `try { r = match v { 1 => { return 7 } ... } } finally { print("fin") }`
+   * 在 CLC 下打印 `7` 而解释器打印 `fin`（实测 2026-11-16）。
+   *
+   * 语义顺序按 JS：先求返回值（存 `_ret`），再跑 finally（由内向外），最后 return。
+   * 因此 finally 里改的变量**不会**影响已求出的返回值。
+   */
+  let activeFinallys: any[][] = [];
   let currentFuncInitExprs: Map<string, any> | null = null;
   const closureTypeVars = new Set<string>();
   const closureParamCounts = new Map<string, number>();
   const generatedWrappers = new Set<string>();
   const capturedTopVars = new Set<string>();
   const arrayElementTypes = new Map<string, string>();
+  /**
+   * 数组表达式 → 元素类型（给闭包形参当类型提示用）。
+   *
+   * `SlClosure.fn` 的形参固定是 `long long`，元素若是字符串 / 浮点 / 映射，
+   * 就靠这个提示在闭包体内还原成 `(char*)sl_x_arg` 之类。缺少提示时形参被推成
+   * `long long`，于是
+   *   words.forEach(fn(w) { out = out + w })
+   * 生成 `sl_strcat(out, sl_itoa(w))` —— 字符串被当整数打印（实测输出 18 位数字）。
+   */
+  const elemTypeOfArrayNode = (n: any): string => {
+    if (!n) return 'long long';
+    // 复用已有的 `arrayElemTypeOf`：它已经会查「本函数的参数标注」与
+    // 「本函数的局部数组元素类型」，只用全局表的话，函数内 `nums.map(fn(x){…})`
+    // 里 `x` 会被推成 long long（元素其实是字符串 → 输出一串数字）。
+    if (n.type === 'Identifier') return arrayElemTypeOf(n.name);
+    return 'long long';
+  };
   /**
    * 映射变量的**值类型**（`m[k] = v` 里 v 的类型）。
    *
@@ -576,8 +692,20 @@ export function compileToC(source: string, options: any = {}): string {
     return parentHasProperty(parentCls.superClass, propName);
   }
 
-  function compileClosure(fnNode: any, isReduce: boolean = false, paramTypeHints: string[] = [], sourceArrayName: string = ''): string {
+  /**
+   * @param captureLocalsByRef
+   *   「这个闭包**不会逃逸**」—— 只在作为数组方法回调（`map/filter/forEach/…`）时传 true。
+   *   那种调用是同步的，回调在调用返回前就结束，所以把捕获的**函数局部变量**改成
+   *   存指针（`_ctx.total = &sl_total`）是安全的，闭包体里的赋值才能写穿。
+   *
+   *   不能无条件这么做：闭包可能被返回 / 存进容器而活过栈帧，那时指针就悬空。
+   *   而「嵌套 fn + 返回」本来就被严格预检拒掉（`validateStrictSupport`），
+   *   所以只有这一条路需要显式标注。
+   */
+  function compileClosure(fnNode: any, isReduce: boolean = false, paramTypeHints: string[] = [], sourceArrayName: string = '', captureLocalsByRef: boolean = false): string {
     const cid = ++_closureId;
+    /** 闭包体后面会把 currentClassName 清掉，先记下"这个闭包写在哪个类的方法里" */
+    const thisClass = currentClassName;
     const params = fnNode.params || [];
     let rawBody = fnNode.body || [];
     if (rawBody.type === 'Block' || rawBody.type === 'BlockStatement') rawBody = rawBody.statements || [];
@@ -598,7 +726,15 @@ export function compileToC(source: string, options: any = {}): string {
         const n = node.name;
         if (!localScope.has(n) && !['print','len','push','reserve','withCapacity','pop','shift','map','filter','reduce','abs','sqrt','floor','ceil','round','pow','min','max','sin','cos','tan','log','exp','range','rangeRev','sort','reverse','indexOf','includes','join','sum','avg','upper','lower','trim','replace','substring','split','charAt','startsWith','endsWith','repeat','toString','str','num','int','float','toFloat','parseInt','parseFloat','type','typeof','keys','values','has','time','random','PI','E','clamp','slice','concat','unique','find','findIndex','every','some','forEach','flat','fill','strIndexOf','strIncludes','strLen','asin','acos','atan','atan2','log2','log10'].includes(n)) {
           const topLevel = topLocals.has(n) || stringVars.has(n) || arrayVars.has(n) || objectVars.has(n) || instanceVars.has(n) || objectFields.has(n);
-          const funcLevel = currentFuncInitExprs && currentFuncInitExprs.has(n);
+          /**
+           * **类方法体没有 `currentFuncInitExprs`**（那是普通 `fn` 那条路设的），
+           * 方法局部量只记在 `funcLocalVarTypes` 里。此前闭包里引用方法局部量
+           * （`fn make() { y = 7  return fn() { return y } }`）一律看不见 →
+           * 生成 `sl_y` 未声明（实测 mcl1.seed）。
+           */
+          const methodLocals = currentFuncName ? funcLocalVarTypes.get(currentFuncName) : undefined;
+          const funcLevel = (currentFuncInitExprs && currentFuncInitExprs.has(n))
+            || (methodLocals && methodLocals.has(n));
           const paramLevel = currentFuncParams && currentFuncParams.includes(n);
           if (topLevel) { capturedVars.set(n, 'top'); capturedTopVars.add(n); }
           else if (funcLevel || paramLevel) capturedVars.set(n, 'local');
@@ -621,27 +757,55 @@ export function compileToC(source: string, options: any = {}): string {
     if (currentFuncInitExprs) {
       for (const k of currentFuncInitExprs.keys()) parentScopeVars.add(k);
     }
+    {
+      const methodLocals = currentFuncName ? funcLocalVarTypes.get(currentFuncName) : undefined;
+      if (methodLocals) for (const k of methodLocals.keys()) parentScopeVars.add(k);
+    }
     if (currentFuncParams) {
       for (const p of currentFuncParams) parentScopeVars.add(p);
     }
+    /**
+     * 「这个名字是**程序顶层**变量，不是闭包自己的局部」。
+     *
+     * 与 `scanCaptured` 里的 `topLevel` 判据同一集合 —— 那边早就按这个把
+     * 顶层变量登记成捕获（`_c->x`），但**赋值**这条路上漏了：
+     *
+     *   s = 0
+     *   nums.forEach(fn(x) { s = s + x })
+     *
+     * 闭包体里的 `s = s + x` 被 `scanBodyLocals` 当成"闭包自己的局部"（因为
+     * 顶层作用域不是 `currentFuncInitExprs`），于是生成
+     *   static long long sl_closure__cl_1_1(void* _ctx, long long sl_x) {
+     *       long long sl_s = 0;      // ← 全新局部，外面的 sl_s 永远是 0
+     *       sl_s += sl_x;
+     * 与解释器（`Environment.assign` 沿作用域链找到顶层 `s` 并写穿）不一致。
+     *
+     * 这也正是审计里记的「闭包捕获是值复制，赋值不回传」的真因之一：
+     * 捕获机制本身（`kind === 'top'` → ctx 里存指针）是好的，是压根没被登记为捕获。
+     */
+    const isProgramTopVar = (n: string): boolean =>
+      topLocals.has(n) || stringVars.has(n) || arrayVars.has(n)
+      || objectVars.has(n) || instanceVars.has(n) || objectFields.has(n);
+    const isFreeName = (tname: string): boolean =>
+      !parentScopeVars.has(tname) && !paramNames.has(tname) && !isProgramTopVar(tname);
     const scanBodyLocals = (node: any) => {
       if (!node || typeof node !== 'object') return;
       if ((node.type === 'Assignment' || node.type === 'VarDecl') && node.target?.name) {
         const tname = node.target.name;
-        if (!parentScopeVars.has(tname) && !paramNames.has(tname)) {
+        if (isFreeName(tname)) {
           bodyLocalVars.add(tname);
         }
       }
       if (node.type === 'For' || node.type === 'ForStmt' || node.type === 'ForStatement') {
         if (node.init?.target?.name) {
           const tname = node.init.target.name;
-          if (!parentScopeVars.has(tname) && !paramNames.has(tname)) {
+          if (isFreeName(tname)) {
             bodyLocalVars.add(tname);
           }
         }
       }
       if (node.type === 'ForIn' && node.variable) {
-        if (!parentScopeVars.has(node.variable) && !paramNames.has(node.variable)) {
+        if (isFreeName(node.variable)) {
           bodyLocalVars.add(node.variable);
         }
       }
@@ -656,11 +820,33 @@ export function compileToC(source: string, options: any = {}): string {
     const allLocal: Set<string> = new Set([...paramNames, ...bodyLocalVars]);
     body.forEach((s: any) => scanCaptured(s, allLocal));
 
+    /**
+     * **闭包体里用 `this`**：C 里 `this` 就是方法形参 `self`，而闭包函数是独立函数，
+     * 没有 `self` 形参 → `'self' undeclared`（实测 `fn make() { return fn() { return this.x } }`）。
+     * 把 `self` 当成一个捕获字段放进 ctx（类实例是堆对象，值复制即可，不悬空）。
+     */
+    const usesThis = (node: any): boolean => {
+      if (!node || typeof node !== 'object') return false;
+      if (node.type === 'ThisExpression' || node.type === 'This'
+          || (node.type === 'Identifier' && node.name === 'this')) return true;
+      for (const k of Object.keys(node)) {
+        if (k === 'type' || k === 'loc' || k === 'range') continue;
+        const v = (node as any)[k];
+        if (Array.isArray(v)) { if (v.some(usesThis)) return true; }
+        else if (v && typeof v === 'object' && usesThis(v)) return true;
+      }
+      return false;
+    };
+    const captureThis = !!thisClass && body.some(usesThis);
+
     const ctxStructName = `SlCtx_${fnName}_${cid}`;
     const ctxFields: string[] = [];
+    if (captureThis) ctxFields.push(`    Sl${thisClass}* self;`);
+    /** local 捕获是否按引用（只有不逃逸的数组回调才允许） */
+    const localByRef = (kind: string): boolean => kind === 'top' || captureLocalsByRef;
     for (const [v, kind] of capturedVars) {
       const vt = varType(v);
-      if (kind === 'top') {
+      if (localByRef(kind)) {
         ctxFields.push(`    ${vt}* ${v};`);
       } else {
         ctxFields.push(`    ${vt} ${v};`);
@@ -672,7 +858,15 @@ export function compileToC(source: string, options: any = {}): string {
     }
 
     const closureFnName = `sl_closure_${fnName}_${cid}`;
+    /**
+     * `SlClosure.fn` 的固定形状是 `long long (*)(void*, long long)`，`SlClosure2.fn2`
+     * 是 `long long (*)(void*, long long, long long)` —— 调用统经 `sl_closure_call0/1/2`。
+     * 所以**零参数闭包也必须留一个 `long long` 形参**占位，否则
+     *   static long long sl_closure__cl_1_1(void* _ctx) { … }
+     * 赋给 `.fn` 时 gcc 报 incompatible pointer type（实测 makeCounter 形态）。
+     */
     const closureParams = ['void* _ctx'];
+    if (params.length === 0) closureParams.push('long long _unused_arg');
     const closureParamTypes: string[] = [];
     for (const p of params) {
       const pname = typeof p === 'string' ? p : p.name;
@@ -730,9 +924,9 @@ export function compileToC(source: string, options: any = {}): string {
     currentFuncName = null;
     currentFuncParams = [];
 
-    const bodyCode = body.map((s: any) => {
+    const bodyCode = withoutPendingFinally(() => body.map((s: any) => {
       return cStmt(s, 1);
-    }).join('\n');
+    }).join('\n'));
 
     /**
      * **闭包体自己的局部变量必须声明。**
@@ -800,6 +994,18 @@ export function compileToC(source: string, options: any = {}): string {
       const pname = typeof params[i] === 'string' ? params[i] : params[i].name;
       const pt = closureParamTypes[i] || 'long long';
       if (pt !== 'long long') {
+        /**
+         * 闭包形参统一是 `long long`（`SlClosure.fn` 的固定形状），这里按提示类型还原。
+         *
+         * 指针（`char*` / `SlArray*` / `SlMap*` / `Sl<Class>*`）是位级还原，正确；
+         * **浮点是数值转换 —— 小数会被截断**（`1.5` 传进来已是 `1`）。
+         *
+         * 试过改成位级传真（`sl_dbl_bits` + 运行时 `sl_arr_arg_bits`），但对齐不了
+         * 全部调用点：`reduce` / `map` 是内联展开、直接把 C 表达式塞进 `.fn(...)`，
+         * 不走统一转型，于是 `_acc` 这类真实 double 被位解释成天文数字 ——
+         * 实测把原本"截断但仍能算"的 30 变成 0。宁可保留截断，也不要引入错值。
+         * 要彻底修需要把闭包 ABI 改成逐形参签名，属独立课题。
+         */
         paramCastLines.push(`    ${pt} sl_${pname} = (${pt})sl_${pname}_arg;`);
       }
     }
@@ -812,8 +1018,9 @@ export function compileToC(source: string, options: any = {}): string {
 
     if (ctxFields.length > 0) {
       bodyWithCtx = `    ${ctxStructName}* _c = (${ctxStructName}*)_ctx;\n` + bodyWithCtx;
+      if (captureThis) bodyWithCtx = bodyWithCtx.replace(/\bself\b/g, '_c->self');
       for (const [v, kind] of capturedVars) {
-        const access = kind === 'top' ? `(*_c->${v})` : `_c->${v}`;
+        const access = localByRef(kind) ? `(*_c->${v})` : `_c->${v}`;
         bodyWithCtx = bodyWithCtx.replace(new RegExp(`(long long |char\\* |double |SlArray\\* |SlMap\\* )sl_${v} = `, 'g'), `${access} = `);
         bodyWithCtx = bodyWithCtx.replace(new RegExp(`(long long |char\\* |double |SlArray\\* |SlMap\\* )sl_${v};`, 'g'), `/* captured: ${v} */;`);
         bodyWithCtx = bodyWithCtx.replace(new RegExp(`\\bsl_${v}\\b`, 'g'), access);
@@ -837,8 +1044,9 @@ export function compileToC(source: string, options: any = {}): string {
     if (useClosure2) {
       if (ctxFields.length > 0) {
         const initFields: string[] = [];
+        if (captureThis) initFields.push('    _ctx.self = self;');
         for (const [v, kind] of capturedVars) {
-          if (kind === 'top') {
+          if (localByRef(kind)) {
             initFields.push(`    _ctx.${v} = &sl_${v};`);
           } else {
             initFields.push(`    _ctx.${v} = sl_${v};`);
@@ -851,8 +1059,9 @@ export function compileToC(source: string, options: any = {}): string {
 
     if (ctxFields.length > 0) {
       const initFields: string[] = [];
+      if (captureThis) initFields.push('    _ctx.self = self;');
       for (const [v, kind] of capturedVars) {
-        if (kind === 'top') {
+        if (localByRef(kind)) {
           initFields.push(`    _ctx.${v} = &sl_${v};`);
         } else {
           initFields.push(`    _ctx.${v} = sl_${v};`);
@@ -864,6 +1073,17 @@ export function compileToC(source: string, options: any = {}): string {
     return `(SlClosure){ .fn = ${closureFnName}, .ctx = NULL }`;
   }
 
+  /**
+   * 模式**条件**的 C 代码。`matchType` 是 `matchVar` 的 C 类型：
+   * `long long` / `double` / `char*` / `SlArray*` / `SlMap*`。
+   *
+   * 修复（2026-11-16）：
+   *   1. `rest` 模式（`[a, ...rest]`）的长度条件必须是 `>=`，原来写死 `==`，
+   *      于是 `[a, ...rest]` 永远匹配不上（静默落到 `_` 分支）。
+   *   2. 嵌套模式（`[[p, q]]`、`{q: {x}}`）原来**完全不生成内层条件**，绑定阶段
+   *      拿到的是野指针（`sl_arr_get` 的第一参数被塞了整数）—— 生成非法 C。
+   *      现在先判运行时 type tag，再递归判内层。
+   */
   function compileMatchPattern(pattern: any, matchVar: string, matchType: string): string {
     if (!pattern) return '1';
     switch (pattern.kind) {
@@ -879,22 +1099,38 @@ export function compileToC(source: string, options: any = {}): string {
       case 'or':
         return (pattern.patterns || []).map((p: any) => `(${compileMatchPattern(p, matchVar, matchType)})`).join(' || ');
       case 'type': {
-        const tn = pattern.typeName;
-        if (tn === 'string' || tn === 'str') return matchType === 'char*' ? '1' : '0';
-        if (tn === 'number' || tn === 'num') return (matchType === 'long long' || matchType === 'double') ? '1' : '0';
-        if (tn === 'array') return matchType === 'SlArray*' ? '1' : '0';
-        if (tn === 'object') return matchType === 'SlMap*' ? '1' : '0';
+        /**
+         * 修复（2026-11-16）：原来只认 `string`/`str` 与 `number`/`num` 四个名字，
+         * `n is int` 里的 `int` 落到最后的 `return '1'` —— **条件恒真**，于是
+         * `n is int` 会抢走它前面/后面的所有分支。实测：
+         *   v = "hi"; match v { n is int => "int"  s is string => "str" }
+         * 两个分支的条件都编成 `if (1)`，永远命中第一个。
+         * 现在按别名集合判定；未知类型名仍返回 '1'（与解释器的宽松一致）。
+         */
+        const tn = String(pattern.typeName || '').toLowerCase();
+        const numeric = ['int', 'integer', 'number', 'num', 'long', 'float', 'double', 'i32', 'i64', 'f64', 'bool', 'boolean'];
+        const stringy = ['string', 'str', 'text', 'char'];
+        if (stringy.includes(tn)) return matchType === 'char*' ? '1' : '0';
+        if (numeric.includes(tn)) return (matchType === 'long long' || matchType === 'double' || matchType === 'bool') ? '1' : '0';
+        if (tn === 'array' || tn === 'list') return matchType === 'SlArray*' ? '1' : '0';
+        if (tn === 'object' || tn === 'map' || tn === 'dict') return matchType === 'SlMap*' ? '1' : '0';
         return '1';
       }
       case 'array': {
         const elems = pattern.elements || [];
-        const conds: string[] = [`${matchVar}->len == ${elems.length}`];
+        // rest 模式只要长度不短于固定元素个数即可；没有 rest 时必须精确相等。
+        const conds: string[] = [`${matchVar}->len ${pattern.rest ? '>=' : '=='} ${elems.length}`];
         for (let i = 0; i < elems.length; i++) {
           const elemPattern = elems[i];
           if (elemPattern.kind === 'literal') {
             conds.push(`sl_arr_get(${matchVar}, ${i}) == ${elemPattern.value}`);
           } else if (elemPattern.kind === 'range') {
             conds.push(`sl_arr_get(${matchVar}, ${i}) >= ${elemPattern.start} && sl_arr_get(${matchVar}, ${i}) <= ${elemPattern.end}`);
+          } else if (elemPattern.kind === 'array' || elemPattern.kind === 'object') {
+            const asValue = `sl_arr_getval(${matchVar}, ${i})`;
+            const isArr = elemPattern.kind === 'array';
+            conds.push(`${asValue}.type == ${isArr ? 'SL_ARR' : 'SL_MAP'}`);
+            conds.push(compileMatchPattern(elemPattern, `${asValue}.${isArr ? 'aval' : 'mval'}`, isArr ? 'SlArray*' : 'SlMap*'));
           }
         }
         return conds.join(' && ');
@@ -904,10 +1140,17 @@ export function compileToC(source: string, options: any = {}): string {
         const conds: string[] = [];
         for (const p of props) {
           const key = p.key;
+          const asValue = `sl_map_get(${matchVar}, "${key}", sl_int(0))`;
           if (p.pattern?.kind === 'literal') {
-            conds.push(`sl_map_has(${matchVar}, "${key}") && sl_to_int(sl_map_get(${matchVar}, "${key}", sl_int(0))) == ${p.pattern.value}`);
+            conds.push(`sl_map_has(${matchVar}, "${key}") && sl_to_int(${asValue}) == ${p.pattern.value}`);
           } else {
             conds.push(`sl_map_has(${matchVar}, "${key}")`);
+            // 嵌套子容器：先判 type tag 再递归，否则绑定阶段拿野指针。
+            if (p.pattern?.kind === 'array' || p.pattern?.kind === 'object') {
+              const isArr = p.pattern.kind === 'array';
+              conds.push(`${asValue}.type == ${isArr ? 'SL_ARR' : 'SL_MAP'}`);
+              conds.push(compileMatchPattern(p.pattern, `${asValue}.${isArr ? 'aval' : 'mval'}`, isArr ? 'SlArray*' : 'SlMap*'));
+            }
           }
         }
         return conds.length > 0 ? conds.join(' && ') : '1';
@@ -917,30 +1160,68 @@ export function compileToC(source: string, options: any = {}): string {
     }
   }
 
+  /**
+   * 模式**绑定**的 C 代码。
+   *
+   * 修复（2026-11-16）：`matchType` 这个参数以前**在函数体里一次都没用到** ——
+   * 所有绑定都写死成 `long long`，于是：
+   *   - `s is string` 把 `char*` 塞进 `long long`，后续 `strlen` 直接拿到错值；
+   *   - 嵌套解构 `[[p, q]]` 把 `SlArray*` 当整数传给 `sl_arr_get`，gcc 报
+   *     "passing argument 1 makes pointer from integer"。
+   * 现在按 `matchType` 声明绑定变量，子容器用 `sl_arr_getval(...).aval` /
+   * `sl_map_get(...).mval` 取出，与 `compileMatchPattern` 的类型检查配套。
+   */
   function generateMatchBindingCode(pattern: any, matchVar: string, matchType: string): string {
     if (!pattern) return '';
     const parts: string[] = [];
+    const cTypeOf = (t: string) => (t === 'char*' ? 'char*'
+      : t === 'SlArray*' ? 'SlArray*'
+        : t === 'SlMap*' ? 'SlMap*'
+          : t === 'double' ? 'double'
+            : 'long long');
     switch (pattern.kind) {
       case 'identifier':
-        parts.push(`long long sl_${pattern.name} = ${matchVar};`);
+        parts.push(`${cTypeOf(matchType)} sl_${pattern.name} = ${matchVar};`);
         break;
       case 'or':
         for (const p of (pattern.patterns || [])) {
           parts.push(generateMatchBindingCode(p, matchVar, matchType));
         }
         break;
-      case 'type':
-        parts.push(generateMatchBindingCode(pattern.pattern, matchVar, matchType));
+      case 'type': {
+        const tn = String(pattern.typeName || '').toLowerCase();
+        const sub = ['string', 'str', 'text', 'char'].includes(tn) ? 'char*'
+          : ['array', 'list'].includes(tn) ? 'SlArray*'
+            : ['object', 'map', 'dict'].includes(tn) ? 'SlMap*'
+              : ['int', 'integer', 'number', 'num', 'long', 'float', 'double', 'i32', 'i64', 'f64', 'bool', 'boolean'].includes(tn) ? 'long long'
+                : matchType;
+        /**
+         * 条件侧已经按编译期类型判定了这个分支是否可能命中。**类型不符的分支
+         * 永远不执行**，此时如果照旧生成绑定，会把 `const char*` 赋给
+         * `long long`（或反过来），gcc 直接拒绝整份 C：
+         *   `n is int`（被匹配值是 char*）→ `long long sl_n = _match_1;`
+         *   → error: initialization of 'long long int' from 'const char *'
+         * 所以恒假分支干脆不生成绑定。
+         */
+        if (compileMatchPattern(pattern, matchVar, matchType) === '0') break;
+        parts.push(generateMatchBindingCode(pattern.pattern, matchVar, sub));
         break;
+      }
       case 'array': {
         const elems = pattern.elements || [];
         for (let i = 0; i < elems.length; i++) {
           const elemPattern = elems[i];
+          const asValue = `sl_arr_getval(${matchVar}, ${i})`;
           if (elemPattern.kind === 'identifier') {
-            parts.push(`long long sl_${elemPattern.name} = sl_arr_get(${matchVar}, ${i});`);
+            parts.push(`long long sl_${elemPattern.name} = sl_to_int(${asValue});`);
           } else if (elemPattern.kind === 'literal' || elemPattern.kind === 'range' || elemPattern.kind === 'wildcard') {
+            // 条件已在 compileMatchPattern 里判定，这里无需绑定
+          } else if (elemPattern.kind === 'array') {
+            parts.push(generateMatchBindingCode(elemPattern, `${asValue}.aval`, 'SlArray*'));
+          } else if (elemPattern.kind === 'object') {
+            parts.push(generateMatchBindingCode(elemPattern, `${asValue}.mval`, 'SlMap*'));
           } else {
-            parts.push(generateMatchBindingCode(elemPattern, `sl_arr_get(${matchVar}, ${i})`, 'long long'));
+            parts.push(generateMatchBindingCode(elemPattern, `sl_to_int(${asValue})`, 'long long'));
           }
         }
         if (pattern.rest) {
@@ -952,12 +1233,17 @@ export function compileToC(source: string, options: any = {}): string {
         const props = pattern.properties || [];
         for (const p of props) {
           const key = p.key;
+          const asValue = `sl_map_get(${matchVar}, "${key}", sl_int(0))`;
           if (p.pattern?.kind === 'identifier') {
-            parts.push(`long long sl_${p.pattern.name} = sl_to_int(sl_map_get(${matchVar}, "${key}", sl_int(0)));`);
+            parts.push(`long long sl_${p.pattern.name} = sl_to_int(${asValue});`);
           } else if (p.pattern?.kind === 'literal' || p.pattern?.kind === 'wildcard') {
             // no binding needed
+          } else if (p.pattern?.kind === 'array') {
+            parts.push(generateMatchBindingCode(p.pattern, `${asValue}.aval`, 'SlArray*'));
+          } else if (p.pattern?.kind === 'object') {
+            parts.push(generateMatchBindingCode(p.pattern, `${asValue}.mval`, 'SlMap*'));
           } else {
-            parts.push(generateMatchBindingCode(p.pattern, `sl_to_int(sl_map_get(${matchVar}, "${key}", sl_int(0)))`, 'long long'));
+            parts.push(generateMatchBindingCode(p.pattern, `sl_to_int(${asValue})`, 'long long'));
           }
         }
         break;
@@ -984,6 +1270,34 @@ export function compileToC(source: string, options: any = {}): string {
     if (t === 'SlMap*') return 'sl_map';
     if (t === 'double') return 'sl_dbl';
     return 'sl_int';
+  }
+
+  /**
+   * **字段读取时的映射对象表达式**：对象静态类型常被推错
+   * （自举产物里 `isIntExpr(expr)` 的 `expr` 是 `char*`、实际却是映射），
+   * 各条生成路径必须统一补 `SlMap*` 强转，否则同一变量在比较路径能用、
+   * 在赋值路径又编不过（实测 clc.seed 剩余 27 条 `sl_map_get` pointer-from-integer）。
+   *
+   * 有正向字段提示（`x.type == "字面量"` / `includes(x.value, "…")` 等）时才补，
+   * 没有证据时原样返回，避免把真正的字符串对象误当映射。
+   */
+  function mapObjectForField(objNode: any, propName: string): string {
+    const raw = cExpr(objNode);
+    const ot = exprType(objNode);
+    if (ot === 'SlMap*') return raw;
+    const objName = objNode?.type === 'Identifier' ? objNode.name : '';
+    const hint = objName && propName ? fieldTypeHints.get(`${objName}_${propName}`) : undefined;
+    // for-in 的迭代对象字段：字段本身是数组，说明它一定来自某个对象（=映射）的字段
+    const isArrayField = !!propName && fieldArrayNameHints.has(propName);
+    /**
+     * 同一个对象变量上**任何**字段有正向提示，就说明它是映射 —— 布尔字段
+     * （`expr.computed`）没有自己的类型提示，但 `expr.type` / `expr.value` 有，
+     * 取值路径必须和那些字段一致地补强转，否则同一变量一半能编过一半编不过。
+     */
+    const hasAnyFieldHint = objName && [...fieldTypeHints.keys()].some(k => k.startsWith(`${objName}_`));
+        if ((hint && hint !== 'long long') || isArrayField || ot === 'long long'
+        || (ot === 'char*' && hasAnyFieldHint)) return `(SlMap*)${raw}`;
+    return raw;
   }
 
   function getContainerRawExpr(argExpr: any): string | null {
@@ -1158,6 +1472,21 @@ export function compileToC(source: string, options: any = {}): string {
                   const innerElemT = arrayElementTypes.has(innerArrName) ? arrayElementTypes.get(innerArrName)! : '';
                   if (innerElemT) return innerElemT;
                 }
+                /**
+                 * 内层是**字面量**而非具名数组：`m = [[1.5 2.5] [3.5 4.5]]`。
+                 *
+                 * 上面只处理 `outerElements[0].type === 'Identifier'`，字面量内层会一路
+                 * 落到 `long long`，于是 `m[0][0]` 生成整数读取器 `sl_arr_get()`，
+                 * 1.5 在乘法之前就被截成 1（实测 `[[1.5 2.5] [3.5 4.5]]` → 1.0 / 4.0）。
+                 * 元素类型直接看内层字面量首元素即可，与上面同一假设（同构数组）。
+                 */
+                if (outerElements.length > 0 && outerElements[0].type === 'ArrayLiteral') {
+                  const innerElements = outerElements[0].elements || [];
+                  if (innerElements.length > 0) {
+                    const innerElemT = exprType(innerElements[0]);
+                    if (innerElemT) return innerElemT;
+                  }
+                }
               }
             }
           }
@@ -1251,6 +1580,19 @@ export function compileToC(source: string, options: any = {}): string {
             if (cls2 && cls2.methods.has(propName)) return 'long long';
           }
         }
+        /**
+         * **无类型证据的映射字段按字符串取，不要按整数取。**
+         *
+         * 映射值在 SeedLang 里大多是字符串；`sl_to_int(sl_map_get(...))` 对字符串
+         * 恒得 0（C 侧把指针当整数读），而 `sl_result` 之类变量还会被声明成 long long
+         * —— 顶层 `result = jsonParse(s).user.name` 于是打印 0 而不是 "Ada"。
+         * 有数值证据（该字段参与过算术/比较）的名字不在此列，保持 long long。
+         */
+        const objT0 = expr.object ? exprType(expr.object) : '';
+        if (propName && (objT0 === 'SlMap*' || varType(objName) === 'SlMap*')
+            && !fieldNumericAnywhere.has(propName)) {
+          return 'char*';
+        }
         noteTypeHole('unknown-member', `${objName}.${propName}`);
         return 'long long';
       }
@@ -1274,6 +1616,36 @@ export function compileToC(source: string, options: any = {}): string {
         const name = calleeObj?.name || (typeof calleeObj === 'string' ? calleeObj : 'unknown');
         if (calleeObj?.type === 'Member') {
           const methodProp = typeof calleeObj.property === 'string' ? calleeObj.property : (calleeObj.property?.name || '');
+          /**
+           * **类方法必须先于内置表判。**
+           *
+           * 原先 `mapMethods` / `stringMethods` / `arrayMethods` 三张表排在类方法查找之前，
+           * 于是用户类里同名方法一律"抢不过内置"：
+           *   class Observable { get() { … }  map(mapper) { … } }
+           *   counter.get()       → mapMethods.get  → long long
+           *   doubled = counter.map(f) → arrayMethods.map → SlArray*
+           * 接着 `doubled` 被登记成数组，`doubled.get()` 生成
+           *   sl_to_int(sl_map_get(sl_doubled, undefined, sl_int(0)))   // 'undefined' undeclared
+           * （实测 scn_observable_pattern）。
+           *
+           * 只在接收者**确定是用户类实例**时提前返回；数组、映射、字符串等内置容器
+           * 不会命中，三张表的行为完全不变。
+           */
+          {
+            const recvName = calleeObj.object?.type === 'Identifier' ? calleeObj.object.name : '';
+            const objType = exprType(calleeObj.object);
+            const isBuiltinContainer = objType === 'SlArray*' || objType === 'SlMap*'
+              || objType === 'SlSet*' || objType === 'SlClosure*' || objType === 'SlClosure2*';
+            const clsName = (recvName && instanceVars.has(recvName))
+              ? instanceVars.get(recvName)!
+              : (objType.startsWith('Sl') && !isBuiltinContainer
+                  ? objType.replace(/^Sl/, '').replace(/\*$/, '') : '');
+            const cls = clsName ? classDefs.get(clsName) : undefined;
+            if (cls && cls.methods.has(methodProp)) {
+              const rt = cls.methods.get(methodProp)!.returnType || 'long long';
+              if (rt !== 'long long') return rt;
+            }
+          }
           const stringMethods: Record<string, string> = {
             upper: 'char*', lower: 'char*', trim: 'char*', replace: 'char*',
             substring: 'char*', split: 'SlArray*', charAt: 'char*',
@@ -2004,6 +2376,18 @@ export function compileToC(source: string, options: any = {}): string {
       if (!expr) return 'long long';
       if (expr.type === 'Identifier') {
         const n = expr.name;
+        /**
+         * **形参不在 `localXxx` 集合里**（`analyzeFunctionTypes` 末尾会把它们删掉），
+         * 于是 `fn f(x) { return x }` 的返回类型永远是 long long，即使 x 是
+         * `SlMap*` / `char*` —— 函数体 `return x` 生成整数返回，gcc 报
+         * `returning 'SlMap*' from a function with return type 'long long'`。
+         * 先从本函数已推断好的形参类型表查，再走局部/全局集合。
+         */
+        if (paramNameSet.has(n) && name) {
+          const pts = funcParamTypes.get(name);
+          const pidx = params.findIndex((p0: any) => (typeof p0 === 'string' ? p0 : p0.name) === n);
+          if (pts && pidx >= 0 && pts[pidx] && pts[pidx] !== 'long long') return pts[pidx];
+        }
         if (localStrings.has(n)) return 'char*';
         if (localArrays.has(n)) return 'SlArray*';
         if (localObjects.has(n)) return 'SlMap*';
@@ -2570,6 +2954,19 @@ export function compileToC(source: string, options: any = {}): string {
                   || BUILTIN_ARRAY_ELEM_TYPES[calleeName];
                 if (funcRetElemType) {
                   localArrayElementTypes.set(tName, funcRetElemType);
+                } else if (['sort', 'reverse', 'slice', 'filter', 'unique', 'flat'].includes(calleeName)) {
+                  /**
+                   * 传播：这些内置返回的数组与第一个实参的元素类型相同。
+                   * 缺这条，`sorted = sort(lines)` 的元素类型退成 long long，
+                   * 下标读取走 sl_arr_get（i64 访问器）→ 字符串数组生成非法 C。
+                   * 实测：AI模型测试实验 清洗管道 probe_clean.seed（NOTES.md 坑 1.7）。
+                   */
+                  const firstArg = (v.arguments || v.args || [])[0];
+                  if (firstArg && firstArg.type === 'Identifier') {
+                    const srcElem = localArrayElementTypes.get(firstArg.name)
+                      ?? arrayElementTypes.get(firstArg.name);
+                    if (srcElem) localArrayElementTypes.set(tName, srcElem);
+                  }
                 }
               }
               if (calleeObj?.type === 'Member') {
@@ -3183,6 +3580,32 @@ export function compileToC(source: string, options: any = {}): string {
             : (callee?.type === 'Member' ? String(callee.property ?? '') : '');
           const args = n.args || n.arguments || [];
           const first = args[0];
+          /**
+           * **字符串内置的首参是 `对象.字段` 时，把该字段登记成字符串。**
+           *
+           * 上面那条规则只认首参是 `Identifier`；字段访问（`includes(expr.value, ".")`）
+           * 完全漏掉，于是 `expr.value` 落成 `long long`，生成
+           *   sl_arr_includes(sl_to_int(sl_map_get(sl_expr,"value",…)), ".")  ← 两处类型错
+           * 自举产物 selfhost/clc/clc.seed 里 isIntExpr(expr) 一次就复现几十条。
+           *
+           * 只对"确定是字符串"的内建登记；includes / indexOf 需要第二实参是字符串
+           * 字面量才登记（否则可能是字符串数组）。已有更具体结论时不覆盖。
+           */
+          {
+            const STRICT_STR = new Set(['upper', 'lower', 'trim', 'split', 'charAt',
+              'startsWith', 'endsWith', 'repeat', 'strIndexOf', 'strIncludes', 'strLen',
+              'substring', 'replace']);
+            const LIT_STR = new Set(['includes', 'indexOf']);
+            const isLit = (x: any) => !!x && (x.type === 'StringLiteral' || x.type === 'TextLiteral');
+            const takesString = STRICT_STR.has(name) || (LIT_STR.has(name) && isLit(args[1]));
+            if (takesString && first?.type === 'Member' && !first.computed
+                && first.object?.type === 'Identifier') {
+              const on = first.object.name;
+              const pr = typeof first.property === 'string' ? first.property : (first.property?.name || '');
+              const key = on && pr ? `${on}_${pr}` : '';
+              if (key && !topLocals.has(on) && !fieldTypeHints.has(key)) fieldTypeHints.set(key, 'char*');
+            }
+          }
           if (first?.type === 'Identifier' && pset.has(first.name)) {
             if (STRING_BUILTINS.has(name)) assign.set(first.name, 'char*');
             else if (ARRAY_BUILTINS.has(name)) assign.set(first.name, 'SlArray*');
@@ -3227,6 +3650,82 @@ export function compileToC(source: string, options: any = {}): string {
       pnames.forEach((_p: string, i: number) => {
         if (ts[i] !== 'long long') provisionalParamTypes.set(`${s.name}#${i}`, ts[i]);
       });
+    }
+  }
+
+  /**
+   * 返回类型细化（收尾）：只把默认的 `long long` 升级为更具体的类型。
+   *
+   * 为什么需要：`analyzeFunctionTypes` 在定点循环里跑，那时形参类型可能还是默认
+   * `long long`；而形参的最终结论要到循环之后那次 `inferFunctionParamTypesFromCalls`
+   * 才落地。于是
+   *     fn fmin(a b) { if a < b { return a } return b }
+   * 的参数最终是 double（C 签名 `double sl_a`），返回类型却停在 `long long`
+   * —— `return sl_a` 把 1.5 截成 1。这里用**最终形参类型**重看一遍 return，
+   * 只在当前结论仍是默认值时升级，不推翻任何已有推断。
+   *
+   * 刻意不调用 `exprType`：那个函数依赖 currentFuncName 等全局状态，在收尾阶段
+   * 调用容易串味。只认「形参标识符 / 数字字面量 / 二元运算」，推不出就保持原样。
+   */
+  function refineReturnTypesFromFinalParams(stmts: any[]) {
+    const typeOf = (e: any, pnames: string[], pts: string[]): string => {
+      if (!e) return 'long long';
+      if (e.type === 'Identifier') {
+        const i = pnames.indexOf(e.name);
+        if (i >= 0 && pts[i]) return pts[i];
+        return 'long long';
+      }
+      if (e.type === 'NumberLiteral' || e.type === 'Number') {
+        if (!Number.isInteger(e.value)) return 'double';
+        if (e.raw && String(e.raw).includes('.')) return 'double';
+        return 'long long';
+      }
+      if (e.type === 'BinaryOp' || e.type === 'Binary') {
+        const l = typeOf(e.left, pnames, pts);
+        const r = typeOf(e.right, pnames, pts);
+        if (l === 'double' || r === 'double') return 'double';
+        return 'long long';
+      }
+      if (e.type === 'UnaryExpr' || e.type === 'Unary' || e.type === 'UnaryOp') {
+        return typeOf(e.operand || e.argument || e.value, pnames, pts);
+      }
+      return 'long long';
+    };
+    const collectReturns = (n: any, out: any[]): void => {
+      if (!n || typeof n !== 'object') return;
+      if (n.type === 'FunctionDef' || n.type === 'Function' || n.type === 'ArrowFunction' || n.type === 'Arrow') return;
+      if ((n.type === 'Return' || n.type === 'ReturnStatement') && n.value) { out.push(n.value); return; }
+      for (const k of Object.keys(n)) {
+        if (k === 'type' || k === 'line' || k === 'loc' || k === 'range') continue;
+        const ch = n[k];
+        if (Array.isArray(ch)) ch.forEach((c) => collectReturns(c, out));
+        else if (ch && typeof ch === 'object') collectReturns(ch, out);
+      }
+    };
+    for (const stmt of stmts) {
+      if (stmt.type !== 'FunctionDef' || !stmt.name) continue;
+      if ((funcReturnTypes.get(stmt.name) || 'long long') !== 'long long') continue;
+      const pts: string[] = funcParamTypes.get(stmt.name) || [];
+      if (!pts.some((t) => t && t !== 'long long')) continue;
+      const pnames: string[] = (stmt.params || []).map((p: any) => (typeof p === 'string' ? p : p.name));
+      const rets: any[] = [];
+      collectReturns(stmt.body, rets);
+      if (rets.length === 0) continue;
+      /**
+       * **只有「所有 return 都是浮点」才升级。**
+       *
+       * 只按第一条 return 升级会把大量混合返回（`return n` 与 `return -1`）的函数
+       * 一并改成 double，生成差异会扩散到几乎全部语料（实测 331/333 个文件），
+       * 评审成本远高于收益。这里从严：要么全是浮点（min/max/clamp 这类纯浮点
+       * 辅助函数），要么保持原样。
+       */
+      let allDouble = true;
+      for (const rv of rets) {
+        if (typeOf(rv, pnames, pts) !== 'double') { allDouble = false; break; }
+      }
+      if (allDouble) {
+        funcReturnTypes.set(stmt.name, 'double');
+      }
     }
   }
 
@@ -3334,6 +3833,34 @@ export function compileToC(source: string, options: any = {}): string {
         if (ts[i] === 'long long') ts[i] = t;
       }
     }
+
+    /**
+     * **数组形参的元素类型**也从调用点拿。
+     *
+     * 只推断"容器类型"（`SlArray*`）是不够的 —— 元素类型决定循环变量 /
+     * 回调形参怎么声明。`joinAll(["a","b"])` 的元素是 `char*`，`sumAll([1,2,3])`
+     * 的是 `long long`，两者 C 代码完全不同。取不到证据就保持默认，不猜。
+     */
+    for (const c of calls) {
+      for (let i = 0; i < c.args.length && i < c.params.length; i++) {
+        const a = c.args[i];
+        if (!a) continue;
+        let et: string | null = null;
+        if (a.type === 'ArrayLiteral') {
+          const els = a.elements || [];
+          if (els.length > 0) et = exprType(els[0]);
+        } else if (a.type === 'Identifier') {
+          et = arrayElementTypes.get(a.name)
+            || funcParamElemTypes.get(c.caller)?.get(a.name)
+            || null;
+        }
+        if (!et || et === 'long long' || et === 'SlArray*') continue;
+        let m = funcParamElemTypes.get(c.fn);
+        if (!m) { m = new Map<string, string>(); funcParamElemTypes.set(c.fn, m); }
+        const pname = c.params[i];
+        if (pname && !m.has(pname)) m.set(pname, et);
+      }
+    }
   }
 
   function inferArrayElemTypesFromPush(stmts: any[]) {
@@ -3421,6 +3948,16 @@ export function compileToC(source: string, options: any = {}): string {
           }
           if (v.type === 'Call' || v.type === 'FunctionCall') {
             const calleeName = v.callee?.name || '';
+            // 内置返回数组的元素类型：表查询 + 透传传播（sort 等与首实参一致）。
+            // 缺这条，while/for 循环体内的 `sorted = sort(lines)` 元素类型丢失，
+            // 下标读取与 for-in 迭代都退回 long long → 非法 C（NOTES.md 坑 1.7）。
+            const beInner = BUILTIN_ARRAY_ELEM_TYPES[calleeName];
+            if (beInner) {
+              refine(targetName, beInner);
+            } else if (['sort', 'reverse', 'slice', 'filter', 'unique', 'flat'].includes(calleeName)) {
+              const a0 = (v.arguments || v.args || [])[0];
+              if (a0 && a0.type === 'Identifier') refine(targetName, arrayElementTypes.get(a0.name));
+            }
             if (funcReturnTypes.get(calleeName) === 'SlArray*') {
               const funcRetElemType = funcReturnArrayElemTypes.get(calleeName);
               if (funcRetElemType && !arrayElementTypes.has(targetName)) {
@@ -3443,7 +3980,7 @@ export function compileToC(source: string, options: any = {}): string {
     const name = classDef.name;
     const superClassName = classDef.superClass;
     const props = new Map<string, string>();
-    const methods = new Map<string, { params: string[]; returnType: string }>();
+    const methods = new Map<string, { params: string[]; returnType: string; fieldForParam?: Map<string, string> }>();
 
     if (superClassName && classDefs.has(superClassName)) {
       const parent = classDefs.get(superClassName)!;
@@ -3551,6 +4088,27 @@ export function compileToC(source: string, options: any = {}): string {
           const args = node.arguments || node.args || [];
           if (cname === 'len' && args.length > 0 && args[0].type === 'Identifier') mSetType(args[0].name, 'SlArray*');
           if (cname === 'push' && args.length > 0 && args[0].type === 'Identifier') mSetType(args[0].name, 'SlArray*');
+          /**
+           * **被调用 ⇒ 它是闭包（函数值）**，不是整数。
+           *
+           * `fn` 那条路早就有这条规则（见 2629 行 `localInts.has(cname) → SlClosure`），
+           * 但**类方法**这条路（`analyzeMethodNode`）没有 —— 方法形参默认全进 `localInts2`，
+           * 于是
+           *   class TreeNode { find(pred) { return pred(this.value) } }
+           * 生成
+           *   long long sl_TreeNode_find(SlTreeNode* self, long long sl_pred) {
+           *       return sl_pred(self->value);      // error: called object is not a function
+           *   }
+           * 调用点 `root.find(fn(v) { … })` 传的是 `SlClosure` →
+           *   error: incompatible type for argument 2 of 'sl_TreeNode_find'
+           * （实测 2026-11-16；scn_tree_traversal / scn_observable_pattern 一直栽在这里）。
+           *
+           * 判据与 `fn` 那条路一致：当前仍被当作整数（`localInts2`）且被当函数调用。
+           * 已经推成 char* / SlArray* / 类指针的名字不会被误改。
+           */
+          if (calleeObj?.type === 'Identifier' && localInts2.has(cname) && !localClassPtrs.has(cname)) {
+            mSetType(cname, 'SlClosure');
+          }
         }
         for (const val of Object.values(node)) {
           if (typeof val === 'object' && val !== null) analyzeMethodNode(val);
@@ -3586,29 +4144,77 @@ export function compileToC(source: string, options: any = {}): string {
       funcParamTypes.set(methodFuncName, paramTypes);
       funcLocalVarTypes.set(methodFuncName, methodLocalVarTypes);
 
+      /**
+       * **方法返回类型要用方法自己的符号表来判**。
+       *
+       * 原先一律走全局 `exprType`，而 `analyzeClassDef` 阶段 `currentFuncName` 是 null，
+       * 方法局部量（如 `obs = Observable(...)`）与 `this.<字段>` 全都看不见 →
+       * 一律 `long long`。后果是连锁的：
+       *   class Observable { map(mapper) { obs = Observable(...)  return obs } }
+       * 生成 `long long sl_Observable_map(...)`，调用点 `doubled = counter.map(...)` 把
+       * `doubled` 推成数组，于是 `doubled.get()` 落到内置的 `sl_map_get(sl_doubled, undefined, …)`
+       * —— `'undefined' undeclared`（实测 scn_observable_pattern）。
+       *
+       * 同理 `TreeNode.find()` 里 `return this.value` 是 char*，签名却是 long long。
+       */
+      const methodReturnExprType = (v: any): string => {
+        if (!v) return 'long long';
+        if (v.type === 'Identifier') {
+          if (mParams.includes(v.name)) return mGetType(v.name);
+          const lt = methodLocalVarTypes.get(v.name);
+          if (lt) return lt;
+        }
+        if (v.type === 'Member' && !v.computed
+            && v.object?.type === 'Identifier' && v.object.name === 'this') {
+          const pn = typeof v.property === 'string' ? v.property : (v.property?.name || '');
+          if (pn && props.has(pn)) return props.get(pn)!;
+        }
+        if ((v.type === 'Call' || v.type === 'FunctionCall') && v.callee?.type === 'Identifier') {
+          const cn = v.callee.name;
+          if (classDefs.has(cn)) return `Sl${cn}*`;
+        }
+        return exprType(v);
+      };
       let mReturnType = 'long long';
       for (const s of (method.body || [])) {
         const unwrapped = s.type === 'Action' ? s.target : s;
         if (unwrapped && (unwrapped.type === 'Return' || unwrapped.type === 'ReturnStatement') && unwrapped.value) {
-          mReturnType = exprType(unwrapped.value);
-          break;
+          const rt = methodReturnExprType(unwrapped.value);
+          // 只有拿到比默认更具体的结论才升级，别用一个"看不出来"推翻前面的结论
+          if (rt !== 'long long') { mReturnType = rt; break; }
         }
       }
-      methods.set(method.name, { params: mParams, returnType: mReturnType });
-
+      /**
+       * `init(a, b) { this.first = a  this.second = b }` —— 形参名与字段名**不一定同名**。
+       *
+       * 构造调用点（`Pair(7, "x")`）推断出的类型只按「形参序号」落地，
+       * 原先直接拿 `initInfo.params[i]` 当字段名去查 `props`：不同名时查不到，
+       * 字段就保持默认 `long long`，而形参被改成 `char*` —— 生成
+       *   typedef struct { long long first; long long second; } SlPair;
+       *   sl_Pair_init(SlPair* self, long long sl_a, char* sl_b) { self->second = sl_b; }
+       * gcc: assignment to 'long long int' from 'char *'（实测 2026-11-16）。
+       *
+       * 这张表把「形参 → 它被写进的字段」记下来，供调用点那条路使用。
+       */
+      const fieldForParam = new Map<string, string>();
       for (const s of (method.body || [])) {
         const unwrapped = s.type === 'Action' ? s.target : s;
         if (unwrapped && (unwrapped.type === 'Assignment' || unwrapped.type === 'Assign') && unwrapped.target) {
           const t = unwrapped.target;
           if (t.type === 'Member' && t.object?.type === 'Identifier' && t.object.name === 'this') {
             const propName = typeof t.property === 'string' ? t.property : (t.property?.name || '');
+            const v = unwrapped.value || unwrapped.right;
+            if (propName && v && v.type === 'Identifier' && mParams.includes(v.name) && !fieldForParam.has(v.name)) {
+              fieldForParam.set(v.name, propName);
+            }
             if (propName && !props.has(propName)) {
-              const v = unwrapped.value || unwrapped.right;
               props.set(propName, v ? exprType(v) : 'long long');
             }
           }
         }
       }
+
+      methods.set(method.name, { params: mParams, returnType: mReturnType, fieldForParam });
     }
 
   }
@@ -3685,9 +4291,16 @@ export function compileToC(source: string, options: any = {}): string {
             if (argType === 'long long' && !numericLiteral && !litType) continue;
             const effType = (argType === 'long long' && litType) ? litType : argType;
             const paramName = initInfo.params[i];
-            const propType = cls.properties.get(paramName);
-            if (propType === 'long long') {
-              cls.properties.set(paramName, effType);
+            /**
+             * 形参名 ≠ 字段名时（`init(a, b) { this.first = a }`）要落到真正的字段上，
+             * 否则这里改的是一个不存在的属性，字段依旧是 `long long` → 与形参打架。
+             */
+            const fieldForParam = (initInfo as any).fieldForParam as Map<string, string> | undefined;
+            const mappedField = fieldForParam ? fieldForParam.get(paramName) : undefined;
+            const propName = mappedField || (cls.properties.has(paramName) ? paramName : undefined);
+            const propType = propName ? cls.properties.get(propName) : undefined;
+            if (propName && propType === 'long long') {
+              cls.properties.set(propName, effType);
             }
             const pts = funcParamTypes.get(`${calleeName}_init`);
             if (pts && i < pts.length && pts[i] !== effType) pts[i] = effType;
@@ -3958,6 +4571,9 @@ export function compileToC(source: string, options: any = {}): string {
    */
   inferFunctionParamTypesFromCalls(program.statements);
 
+  // 形参类型最终落地后再看一遍返回类型（只升级默认的 long long）
+  refineReturnTypesFromFinalParams(program.statements);
+
   /**
    * **再跑一次**类的构造调用点推断。
    *
@@ -4096,6 +4712,16 @@ export function compileToC(source: string, options: any = {}): string {
     const cn = init.callee?.name || (typeof init.callee === 'string' ? init.callee : '');
     const be = cn ? BUILTIN_ARRAY_ELEM_TYPES[cn] : undefined;
     if (be) arrayElementTypes.set(v, be);
+    // 传播：sort/reverse/slice/filter/unique/flat 返回数组与第一个实参元素类型相同
+    // （与函数内路径同因，见 2568 行附近注释；NOTES.md 坑 1.7）
+    if (!be && cn
+        && ['sort', 'reverse', 'slice', 'filter', 'unique', 'flat'].includes(cn)) {
+      const firstArg = (init as any).arguments?.[0] ?? (init as any).args?.[0];
+      if (firstArg && firstArg.type === 'Identifier') {
+        const srcElem = arrayElementTypes.get(firstArg.name);
+        if (srcElem) arrayElementTypes.set(v, srcElem);
+      }
+    }
   }
   inferArrayElemTypesFromPush(program.statements);
 
@@ -4596,6 +5222,9 @@ export function compileToC(source: string, options: any = {}): string {
     if (currentFuncName) {
       const arr = funcParamAnnotElemTypes.get(currentFuncName);
       if (arr && arr.has(name)) return arr.get(name)!;
+      // 调用点推断出来的元素类型（没有标注时的主力）
+      const fromCalls = funcParamElemTypes.get(currentFuncName);
+      if (fromCalls && fromCalls.has(name)) return fromCalls.get(name)!;
       /**
        * **本函数的数组元素类型**优先。
        *
@@ -5108,6 +5737,18 @@ export function compileToC(source: string, options: any = {}): string {
                     else if (innerElemT === 'SlArray*') elemT = 'SlArray*';
                     else if (innerElemT === 'SlMap*') elemT = 'SlMap*';
                   }
+                  /**
+                   * 内层是**字面量**：`m = [[1.5 2.5] [3.5 4.5]]`。
+                   * 上面只认具名内层数组，字面量会落到整数读取器 `sl_arr_get()`，
+                   * 1.5 在乘法前被截成 1（实测 → 1.0 / 4.0）。与 exprType 的同名分支对齐。
+                   */
+                  if (outerElements.length > 0 && outerElements[0].type === 'ArrayLiteral') {
+                    const innerEls = outerElements[0].elements || [];
+                    if (innerEls.length > 0) {
+                      const t = exprType(innerEls[0]);
+                      if (t === 'double' || t === 'SlArray*' || t === 'SlMap*' || t === 'char*') elemT = t;
+                    }
+                  }
                 }
               }
             }
@@ -5235,7 +5876,34 @@ export function compileToC(source: string, options: any = {}): string {
           if (arrElemType === 'double') return `sl_arr_get_dbl(${obj}, (int)(${prop}))`;
           return `sl_arr_get(${obj}, (long long)${prop})`;
         }
-        return `sl_to_int(sl_map_get(${obj}, "${propName}", sl_int(0)))`;
+        /**
+         * **兜底也要按字段类型分派**（不只是"对象是 SlMap*"那条路）。
+         *
+         * 对象的静态类型常被推错（自举产物里 `isIntExpr(expr)` 的 `expr` 是 char*，
+         * 实际却是映射），这时上面所有按对象类型的分支都不命中，落到这一行：
+         *   sl_to_int(sl_map_get(sl_expr, "type", sl_int(0))) == "NumberLiteral"
+         * —— 映射取值被 `sl_to_int` 成 0，与字符串指针比较恒 false，
+         * 并级联出成百上千条 int/pointer 类型错（bootstrap 上单文件 312 条）。
+         *
+         * 字段提示（`x.type == "字面量"` / `includes(x.value, "…")`）是正向证据：
+         * 有它就按字段类型取 `.sval` / `.mval` / `.aval` / `.dval`；
+         * 对象静态类型不是 SlMap* 时补一次强转。没有证据时保持原兜底行为。
+         */
+        const fallbackFieldT = (objName && propName && fieldTypeHints.get(`${objName}_${propName}`))
+          || '';
+        if (fallbackFieldT && fallbackFieldT !== 'long long') {
+          const mapObj = mapObjectForField(expr.object, propName);
+          if (fallbackFieldT === 'char*') return `sl_map_get(${mapObj}, "${propName}", sl_str("")).sval`;
+          if (fallbackFieldT === 'SlArray*') return `sl_arr_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).aval)`;
+          if (fallbackFieldT === 'SlMap*') return `sl_map_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).mval)`;
+          if (fallbackFieldT === 'double') return `sl_map_get(${mapObj}, "${propName}", sl_dbl(0)).dval`;
+          if (fallbackFieldT.startsWith('Sl') && fallbackFieldT.endsWith('*')) {
+            return `(SlMap*)${mapObj}`;
+          }
+        }
+        // 即使字段本身没有类型提示（布尔字段如 `expr.computed`），只要同一对象上
+        // 别的字段有正向提示，就说明它是映射，最后这条兜底也必须带强转。
+        return `sl_to_int(sl_map_get(${mapObjectForField(expr.object, propName)}, "${propName}", sl_int(0)))`;
       }
       case 'LogicalExpr':
       case 'Logical': {
@@ -5403,16 +6071,15 @@ export function compileToC(source: string, options: any = {}): string {
       case 'FunctionCall': {
         const calleeObj = expr.callee;
         const calleeName = calleeObj?.name || calleeObj || '';
-        const closureArgTypes = new Set(['ArrowFunction', 'Arrow', 'Function', 'FunctionDef']);
-        const args = (expr.arguments || expr.args || []).map((a: any) => {
-          if (closureArgTypes.has(a.type) && calleeObj?.type === 'Member') {
-            const mp = typeof calleeObj.property === 'string' ? calleeObj.property : (calleeObj.property?.name || '');
-            if (['map', 'filter', 'reduce', 'find', 'findIndex', 'every', 'some', 'forEach', 'sort'].includes(mp)) {
-              return '__CLOSURE_ARG__';
-            }
-          }
-          return cExpr(a);
-        });
+        /**
+         * 这里曾经对「闭包实参 + 方法名在 map/filter/…/sort 里」的情况返回占位符
+         * `__CLOSURE_ARG__`。它**从来没有消费方**，而且判据只看方法名、不看接收者类型 ——
+         * 用户类里同名方法（`Observable.map(f)` / `TreeNode.find(f)`）会把占位符原样写进 C：
+         *   sl_Observable_map(sl_counter, __CLOSURE_ARG__);   // error: undeclared
+         * 实测 2 个语料文件踩中（scn_observable_pattern / scn_tree_traversal）。
+         * 数组那批方法各自从 `expr.arguments` 直接取闭包，本来就不需要这个占位符。
+         */
+        const args = (expr.arguments || expr.args || []).map((a: any) => cExpr(a));
         const name = typeof calleeName === 'string' ? calleeName : (calleeName.name || 'unknown');
         if (calleeObj?.type === 'Member') {
           const methodProp = typeof calleeObj.property === 'string' ? calleeObj.property : (calleeObj.property?.name || '');
@@ -5738,12 +6405,35 @@ export function compileToC(source: string, options: any = {}): string {
               }
             }
           }
+          /**
+           * **数组回调的形参类型必须跟着元素类型走。**
+           *
+           * `SlClosure.fn` 的形参固定是 `long long`，元素若是字符串 / 浮点 / 映射，
+           * 就靠这个提示在闭包体内还原成 `(char*)sl_x_arg` 之类。提示缺失时形参被推成
+           * `long long`，于是
+           *   words.forEach(fn(w) { out = out + w })
+           * 生成 `sl_strcat(out, sl_itoa(w))` —— 字符串被当整数打印（实测输出一串 18 位数字）。
+           *
+           * 同理 `find / findIndex / every / some / 函数式 map/filter/reduce` 此前都是
+           * 空提示（`[]`），只有方法式 map/filter/reduce 传了 elemType。
+           */
+          const callbackElemType = (): string => {
+            // 接收者的 AST 字段不一定是 `object`（方法式调用有 `objName` 兜底），
+            // 只读 `expr.object` 时 forEach 常常拿到 undefined → 白推成 long long。
+            const nm = expr.object?.name || objName;
+            // 走 `arrayElemTypeOf`：它会查本函数的形参元素类型（调用点推断来的），
+            // 只查全局表的话，`fn joinAll(words)` 里的 `words` 会退回 long long。
+            return nm ? arrayElemTypeOf(nm) : 'long long';
+          };
+
           if (methodProp === 'map') {
             const fnArg = (expr.arguments || expr.args || [])[0];
             const arrName = expr.object?.name || objName;
-            const elemType = arrayElementTypes.get(arrName) || 'long long';
+            // 走 arrayElemTypeOf：函数内的数组形参（fn joinAll(words)）元素类型
+            // 只能从调用点推断出来，全局表里没有。
+            const elemType = arrayElemTypeOf(arrName);
             if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-              const closureCode = compileClosure(fnArg, false, [elemType], arrName);
+              const closureCode = compileClosure(fnArg, false, [elemType], arrName, true);
               const retType = inferClosureReturnType(fnArg, elemType, arrName);
               let pushExpr: string;
               if (retType === 'char*') pushExpr = `sl_arr_push(_mr, sl_str((char*)${closureCode}.fn(${closureCode}.ctx, sl_arr_get(${objExpr}, _mi))))`;
@@ -5763,9 +6453,11 @@ export function compileToC(source: string, options: any = {}): string {
           if (methodProp === 'filter') {
             const fnArg = (expr.arguments || expr.args || [])[0];
             const arrName = expr.object?.name || objName;
-            const elemType = arrayElementTypes.get(arrName) || 'long long';
+            // 走 arrayElemTypeOf：函数内的数组形参（fn joinAll(words)）元素类型
+            // 只能从调用点推断出来，全局表里没有。
+            const elemType = arrayElemTypeOf(arrName);
             if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-              const closureCode = compileClosure(fnArg, false, [elemType], arrName);
+              const closureCode = compileClosure(fnArg, false, [elemType], arrName, true);
               return `({SlArray* _fr = sl_arr_new(${objExpr}->len > 0 ? ${objExpr}->len : 16); for (int _fi = 0; _fi < ${objExpr}->len; _fi++) if (${closureCode}.fn(${closureCode}.ctx, sl_arr_get(${objExpr}, _fi))) sl_arr_push(_fr, sl_value_retain(sl_arr_getval(${objExpr}, _fi))); _fr;})`;
             }
             if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
@@ -5776,23 +6468,54 @@ export function compileToC(source: string, options: any = {}): string {
             return `sl_arr_filter(${objExpr}, ${args[0]})`;
           }
           if (methodProp === 'reduce') {
-            const fnArg = (expr.arguments || expr.args || [])[1];
+            const rawArgs = (expr.arguments || expr.args || []);
             const arrName = expr.object?.name || objName;
-            const elemType = arrayElementTypes.get(arrName) || 'long long';
-            if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-              const closureCode = compileClosure(fnArg, true, [elemType, elemType], arrName);
-              const initArg = args.length > 0 ? args[0] : '0';
-              const accType = args.length > 0 && (args[0].includes('sl_dbl') || args[0].includes('.') || args[0].includes('sl_to_dbl')) ? 'double' : 'long long';
-              const accInit = accType === 'double' ? (args.length > 0 ? args[0] : '0.0') : initArg;
+            // 走 arrayElemTypeOf：函数内的数组形参（fn joinAll(words)）元素类型
+            // 只能从调用点推断出来，全局表里没有。
+            const elemType = arrayElemTypeOf(arrName);
+            /**
+             * `arr.reduce(fn)` —— **不带初始值**的常见写法。
+             *
+             * 原先这里只认 `arguments[1]` 是闭包，单实参形态直接落到最后的
+             * `sl_arr_reduce(obj, args[0], 0)`；而 `args[0]` 是闭包占位符
+             * （`__CLOSURE_ARG__`，见上面 args 的构造）—— 生成的 C 里就出现
+             * 未声明的标识符，gcc 报 `'__CLOSURE_ARG__' undeclared`（实测）。
+             *
+             * 语义按 JS：累加器取第一个元素，从下标 1 开始。
+             */
+            const isClosureNode = (n: any) => !!n && (n.type === 'FunctionDef' || n.type === 'Function'
+              || n.type === 'ArrowFunction' || n.type === 'Arrow');
+            /**
+             * 两种实参顺序都要支持：
+             *   方法式 `arr.reduce(fn)` / `arr.reduce(fn, init)`  ← 第一个实参是闭包
+             *   函数式 `reduce(arr, init, fn)`（历史写法）        ← 第二个实参是闭包
+             * 判据只看"闭包在第几个位置"，不猜。
+             */
+            const methodStyle = isClosureNode(rawArgs[0]);
+            const fnArg = methodStyle ? rawArgs[0] : rawArgs[1];
+            const initNode = methodStyle ? rawArgs[1] : rawArgs[0];
+            if (fnArg && isClosureNode(fnArg)) {
+              const closureCode = compileClosure(fnArg, true, [elemType, elemType], arrName, true);
+              const getExpr = elemType === 'double' ? `sl_arr_get_dbl(${objExpr}, _ri)` : `sl_arr_get(${objExpr}, _ri)`;
+              if (!initNode) {
+                // 无初始值：累加器取首元素，从下标 1 开始（JS 语义）
+                const elemExpr = elemType === 'double' ? `sl_arr_get_dbl(${objExpr}, 0)` : `sl_arr_get(${objExpr}, 0)`;
+                return `({${elemType} _acc = ${objExpr}->len > 0 ? ${elemExpr} : 0; for (int _ri = 1; _ri < ${objExpr}->len; _ri++) _acc = ${closureCode}.fn2(${closureCode}.ctx, _acc, ${getExpr}); _acc;})`;
+              }
+              const initCode = cExpr(initNode);
+              const accType = (exprType(initNode) === 'double'
+                || initCode.includes('sl_dbl') || initCode.includes('.') || initCode.includes('sl_to_dbl')) ? 'double' : 'long long';
+              const accInit = accType === 'double' ? `(double)(${initCode})` : initCode;
               const accCast = accType === 'double' ? '(double)' : '';
-              return `({${accType} _acc = ${accInit}; for (int _ri = 0; _ri < ${objExpr}->len; _ri++) _acc = ${accCast}${closureCode}.fn2(${closureCode}.ctx, _acc, sl_arr_get(${objExpr}, _ri)); _acc;})`;
+              return `({${accType} _acc = ${accInit}; for (int _ri = 0; _ri < ${objExpr}->len; _ri++) _acc = ${accCast}${closureCode}.fn2(${closureCode}.ctx, _acc, ${getExpr}); _acc;})`;
             }
             if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
               const fnName = cFuncName(fnArg.name);
               const wn = ensureClosureWrapper(fnName, 2);
-              return `sl_arr_reduce_closure(${objExpr}, ${args.length > 0 ? args[0] : '0'}, (SlClosure2){ .fn2 = ${wn}, .ctx = NULL })`;
+              const seed = initNode ? cExpr(initNode) : '0';
+              return `sl_arr_reduce_closure(${objExpr}, ${seed}, (SlClosure2){ .fn2 = ${wn}, .ctx = NULL })`;
             }
-            return `sl_arr_reduce(${objExpr}, ${args[0]}, ${args.length > 1 ? args[1] : '0'})`;
+            return `sl_arr_reduce(${objExpr}, ${initNode ? cExpr(initNode) : '0'}, ${fnArg ? cExpr(fnArg) : '0'})`;
           }
           if (methodProp === 'push') {
             const pushValExpr = (expr.arguments || expr.args || [])[0];
@@ -5819,20 +6542,48 @@ export function compileToC(source: string, options: any = {}): string {
           if (methodProp === 'unique') return `sl_arr_unique(${objExpr})`;
           if (methodProp === 'find') {
             const fnArg = (expr.arguments || expr.args || [])[0];
+            /**
+             * **`sl_arr_find_closure` 返回的是"单元素数组"，不是元素本身。**
+             *
+             * 运行时里它是 `static SlArray* sl_arr_find_closure(SlArray*, SlClosure)`
+             * —— 因为元素的静态类型可能是 char* / SlMap* / double，C 的函数返回类型
+             * 没法多态，作者用"装进一个长度 1 的数组"来传递。
+             * 但代码生成端直接把返回值当元素用：
+             *   sl_f = sl_arr_find_closure(sl_nums, (SlClosure){…});
+             * gcc: assignment to 'long long int' from 'SlArray *'（实测 2026-11-16）。
+             *
+             * 这里按元素类型拆箱；空数组（没找到）返回类型零值，与解释器的 null
+             * 在数值/字符串上下文中表现一致。
+             */
+            const findArrName = expr.object?.name || objName;
+            const findElemType = arrayElementTypes.get(findArrName) || 'long long';
+            const unboxFind = (call: string): string => {
+              const tmp = `_fa_${++_tempIdCounter}`;
+              if (findElemType === 'char*') {
+                return `({SlArray* ${tmp} = ${call}; ${tmp}->len > 0 ? sl_arr_getval(${tmp}, 0).sval : "";})`;
+              }
+              if (findElemType === 'double') {
+                return `({SlArray* ${tmp} = ${call}; ${tmp}->len > 0 ? sl_arr_getval(${tmp}, 0).dval : 0.0;})`;
+              }
+              if (findElemType === 'SlMap*') {
+                return `({SlArray* ${tmp} = ${call}; ${tmp}->len > 0 ? sl_arr_getval(${tmp}, 0).mval : 0;})`;
+              }
+              return `({SlArray* ${tmp} = ${call}; ${tmp}->len > 0 ? sl_arr_get(${tmp}, 0) : 0;})`;
+            };
             if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-              return `sl_arr_find_closure(${objExpr}, ${compileClosure(fnArg)})`;
+              return unboxFind(`sl_arr_find_closure(${objExpr}, ${compileClosure(fnArg, false, [callbackElemType()], '', true)})`);
             }
             if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
               const fnName = cFuncName(fnArg.name);
               const wn = ensureClosureWrapper(fnName, 1);
-              return `sl_arr_find_closure(${objExpr}, (SlClosure){ .fn = ${wn}, .ctx = NULL })`;
+              return unboxFind(`sl_arr_find_closure(${objExpr}, (SlClosure){ .fn = ${wn}, .ctx = NULL })`);
             }
             return `sl_arr_find(${objExpr}, ${args[0]})`;
           }
           if (methodProp === 'findIndex') {
             const fnArg = (expr.arguments || expr.args || [])[0];
             if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-              return `sl_arr_findIndex_closure(${objExpr}, ${compileClosure(fnArg)})`;
+              return `sl_arr_findIndex_closure(${objExpr}, ${compileClosure(fnArg, false, [callbackElemType()], '', true)})`;
             }
             if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
               const fnName = cFuncName(fnArg.name);
@@ -5844,7 +6595,7 @@ export function compileToC(source: string, options: any = {}): string {
           if (methodProp === 'every') {
             const fnArg = (expr.arguments || expr.args || [])[0];
             if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-              return `sl_arr_every_closure(${objExpr}, ${compileClosure(fnArg)})`;
+              return `sl_arr_every_closure(${objExpr}, ${compileClosure(fnArg, false, [callbackElemType()], '', true)})`;
             }
             if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
               const fnName = cFuncName(fnArg.name);
@@ -5856,7 +6607,7 @@ export function compileToC(source: string, options: any = {}): string {
           if (methodProp === 'some') {
             const fnArg = (expr.arguments || expr.args || [])[0];
             if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-              return `sl_arr_some_closure(${objExpr}, ${compileClosure(fnArg)})`;
+              return `sl_arr_some_closure(${objExpr}, ${compileClosure(fnArg, false, [callbackElemType()], '', true)})`;
             }
             if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
               const fnName = cFuncName(fnArg.name);
@@ -5868,7 +6619,7 @@ export function compileToC(source: string, options: any = {}): string {
           if (methodProp === 'forEach') {
             const fnArg = (expr.arguments || expr.args || [])[0];
             if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-              return `(sl_arr_forEach_closure(${objExpr}, ${compileClosure(fnArg)}), 0)`;
+              return `(sl_arr_forEach_closure(${objExpr}, ${compileClosure(fnArg, false, [callbackElemType()], '', true)}), 0)`;
             }
             if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
               const fnName = cFuncName(fnArg.name);
@@ -5947,12 +6698,36 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'cudaSum' && options.cuda) return `sl_cuda_arr_sum(${args[0]})`;
         if (name === 'cudaMatmul' && options.cuda) return `sl_cuda_matmul(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'})`;
         if (name === 'print') {
+          /**
+           * **表达式"是不是布尔"**，不能只看 `exprType`。
+           *
+           * `exprType` 对比较运算返回 `'bool'`，但对**返回布尔的内置调用**一律给
+           * `long long`（`some/every/includes/startsWith/endsWith/has/…`）——
+           * 于是 `print(nums.some(f))` 打 `0` 而解释器打 `false`（实测）。
+           *
+           * 这里补一层"看调用名"的判断，只影响打印格式，不动类型系统：
+           * 把这些值当 `long long` 用的地方（算术、下标）行为完全不变。
+           */
+          const BOOL_CALLS = new Set(['some', 'every', 'includes', 'startsWith', 'endsWith',
+            'has', 'isString', 'isNumber', 'isMap', 'isArray', 'setHas', 'mapHas', 'strEq',
+            'strNe', 'strLt', 'strGt', 'strLe', 'strGe']);
+          const isBoolish = (n: any): boolean => {
+            const t = exprType(n);
+            if (t === 'bool') return true;
+            if (n && (n.type === 'Call' || n.type === 'FunctionCall')) {
+              const c = n.callee;
+              const nm = c?.name || (typeof c === 'string' ? c : '')
+                || (typeof c?.property === 'string' ? c.property : '');
+              if (nm && BOOL_CALLS.has(nm)) return true;
+            }
+            return false;
+          };
           if (args.length === 1) {
             const argExpr = (expr.arguments || expr.args || [])[0];
             const at = exprType(argExpr);
             if (at === 'char*') return `printf("%s\\n", ${args[0]})`;
             if (at === 'double') return `printf("%.10g\\n", (double)(${args[0]}))`;
-            if (at === 'bool') return `printf("%s\\n", (${args[0]}) ? "true" : "false")`;
+            if (isBoolish(argExpr)) return `printf("%s\\n", (${args[0]}) ? "true" : "false")`;
             if (at === 'SlArray*') return `printf("%s\\n", sl_json_stringify_arr(${args[0]}))`;
             if (at === 'SlMap*') return `printf("%s\\n", sl_json_stringify(${args[0]}))`;
             return `printf("%lld\\n", (long long)(${args[0]}))`;
@@ -5963,7 +6738,7 @@ export function compileToC(source: string, options: any = {}): string {
             const at = exprType(argExprs[i]);
             if (at === 'char*') parts.push(`printf("%s", ${args[i]})`);
             else if (at === 'double') parts.push(`printf("%.10g", (double)(${args[i]}))`);
-            else if (at === 'bool') parts.push(`printf("%s", (${args[i]}) ? "true" : "false")`);
+            else if (isBoolish(argExprs[i])) parts.push(`printf("%s", (${args[i]}) ? "true" : "false")`);
             else if (at === 'SlArray*') parts.push(`printf("%s", sl_json_stringify_arr(${args[i]}))`);
             else if (at === 'SlMap*') parts.push(`printf("%s", sl_json_stringify(${args[i]}))`);
             else parts.push(`printf("%lld", (long long)(${args[i]}))`);
@@ -6002,7 +6777,7 @@ export function compileToC(source: string, options: any = {}): string {
           }
           const fnArg = (expr.arguments || expr.args || [])[1];
           if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-            return `sl_arr_map_closure(${args[0]}, ${compileClosure(fnArg)})`;
+            return `sl_arr_map_closure(${args[0]}, ${compileClosure(fnArg, false, [elemTypeOfArrayNode((expr.arguments || expr.args || [])[0])], '', true)})`;
           }
           if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
             const fnName = cFuncName(fnArg.name);
@@ -6018,7 +6793,7 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'filter') {
           const fnArg = (expr.arguments || expr.args || [])[1];
           if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-            return `sl_arr_filter_closure(${args[0]}, ${compileClosure(fnArg)})`;
+            return `sl_arr_filter_closure(${args[0]}, ${compileClosure(fnArg, false, [elemTypeOfArrayNode((expr.arguments || expr.args || [])[0])], '', true)})`;
           }
           if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
             const fnName = cFuncName(fnArg.name);
@@ -6030,7 +6805,7 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'reduce') {
           const fnArg = (expr.arguments || expr.args || [])[2];
           if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function' || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
-            return `sl_arr_reduce_closure(${args[0]}, ${args[1]}, ${compileClosure(fnArg, true)})`;
+            return `sl_arr_reduce_closure(${args[0]}, ${args[1]}, ${compileClosure(fnArg, true, [elemTypeOfArrayNode((expr.arguments || expr.args || [])[0]), elemTypeOfArrayNode((expr.arguments || expr.args || [])[0])], '', true)})`;
           }
           if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
             const fnName = cFuncName(fnArg.name);
@@ -6103,7 +6878,15 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'includes') {
           const a0 = (expr.arguments || expr.args || [])[0];
           if (a0 && exprType(a0) === 'char*') return `sl_str_includes(${args[0]}, ${args[1]})`;
-          return `sl_arr_includes(${args[0]}, ${args[1]})`;
+          /**
+           * `sl_arr_includes` 的第二参是**装箱后的 `long long`（SlValue 位模式）**。
+           * 此前直接把 `args[1]` 传进去，字符串元素就是裸 `char*` →
+           * `passing argument 2 of 'sl_arr_includes' makes integer from pointer`
+           * （实测 clc_cli_full 9 条）。按实参类型装箱。
+           */
+          const arg1 = (expr.arguments || expr.args || [])[1];
+          const t1 = arg1 ? exprType(arg1) : 'long long';
+          return `sl_arr_includes_val(${args[0]}, ${boxFnForType(t1)}(${args[1]}))`;
         }
         if (name === 'join') return `sl_arr_join(${args[0]}, ${args.length > 1 ? args[1] : '" "'})`;
         if (name === 'range') {
@@ -6269,33 +7052,52 @@ export function compileToC(source: string, options: any = {}): string {
           if (crt === 'SlMap*') return `(SlMap*)(${call})`;
           return call;
         }
+        /**
+         * `SlClosure.fn` 的第二个形参是 `long long`，而闭包实参可能是
+         * `char*` / `SlArray*` / `SlMap*` / `SlTreeNode*` —— 必须显式转成 `long long`，
+         * 否则 gcc 报 `passing argument 2 of 'sl_closure_call1' makes integer from pointer`
+         * （实测：`root.depthFirst((v) => { … })` 传字符串实参）。
+         *
+         * `closureTypeVars` 那条路一直是对的（见上面 castArgs），这里三处漏了。
+         */
+        const castClosureArgs = (): string[] => args.map((a: string, i: number) => {
+          const argExpr = (expr.arguments || expr.args || [])[i];
+          const at = argExpr ? exprType(argExpr) : 'long long';
+          if (at === 'char*' || at === 'SlArray*' || at === 'SlMap*'
+              || (at.endsWith('*') && at.startsWith('Sl'))) {
+            return `(long long)(${a})`;
+          }
+          return a;
+        });
         const calleeType = exprType(calleeObj);
         if (calleeType === 'SlClosure') {
-          if (args.length === 0) return `sl_closure_call0(sl_${name})`;
-          if (args.length >= 2) return `sl_closure_call2(*(SlClosure2*)&sl_${name}, ${args.join(', ')})`;
-          return `sl_closure_call1(sl_${name}, ${args[0]})`;
+          const cargs = castClosureArgs();
+          if (cargs.length === 0) return `sl_closure_call0(sl_${name})`;
+          if (cargs.length >= 2) return `sl_closure_call2(*(SlClosure2*)&sl_${name}, ${cargs.join(', ')})`;
+          return `sl_closure_call1(sl_${name}, ${cargs[0]})`;
         }
         if (calleeType === 'SlClosure2') {
-          return `sl_closure_call2(*(SlClosure2*)&sl_${name}, ${args.join(', ')})`;
+          return `sl_closure_call2(*(SlClosure2*)&sl_${name}, ${castClosureArgs().join(', ')})`;
         }
         if (currentFuncName) {
           const ptypes = funcParamTypes.get(currentFuncName);
           if (ptypes) {
             const pidx = currentFuncParams.indexOf(name);
             if (pidx >= 0 && ptypes[pidx] === 'SlClosure') {
-              if (args.length >= 2) return `sl_closure_call2(*(SlClosure2*)&sl_${name}, ${args.join(', ')})`;
-              if (args.length === 0) return `sl_closure_call0(sl_${name})`;
-              return `sl_closure_call1(sl_${name}, ${args[0]})`;
+              const cargs = castClosureArgs();
+              if (cargs.length >= 2) return `sl_closure_call2(*(SlClosure2*)&sl_${name}, ${cargs.join(', ')})`;
+              if (cargs.length === 0) return `sl_closure_call0(sl_${name})`;
+              return `sl_closure_call1(sl_${name}, ${cargs[0]})`;
             }
           }
         }
         const calleeFuncName = cFuncName(name);
         const calleePTypes = funcParamTypes.get(calleeFuncName);
         if (calleePTypes) {
+          const rawArgs = expr.arguments || expr.args || [];
           const wrappedArgs = args.map((a: string, i: number) => {
             const ptype = calleePTypes[i];
             if (ptype === 'SlClosure' || ptype === 'SlClosure2') {
-              const rawArgs = expr.arguments || expr.args || [];
               const rawArg = rawArgs[i];
               if (rawArg && rawArg.type === 'Identifier' && userFuncNames.has(rawArg.name)) {
                 const fnName = cFuncName(rawArg.name);
@@ -6306,6 +7108,31 @@ export function compileToC(source: string, options: any = {}): string {
                 return `(SlClosure){ .fn = ${wn}, .ctx = NULL }`;
               }
             }
+            /**
+             * **被调形参是 `long long`、实参却是指针时补位级转型。**
+             *
+             * 函数形参类型推断拿不到证据时会停在 long long，但函数体里其实把它
+             * 当映射用（`gCExpr(expr)` → `sl_map_get((SlMap*)sl_expr, …)`）；调用点
+             * 传的是 `expr.left` 这类字符串/映射字段。C 侧 `char*` → `long long` 是
+             * 隐式截断，gcc 报 `makes integer from pointer without a cast`。
+             *
+             * 显式 `(long long)` 保留指针位模式，被调函数再强转回来即可正确工作
+             * （与闭包调用 `castClosureArgs()` 同一约定）。
+             */
+            const at = rawArgs[i] ? exprType(rawArgs[i]) : '';
+            const isPtr = at === 'char*' || at === 'SlArray*' || at === 'SlMap*'
+              || at === 'SlClosure' || at === 'SlClosure2'
+              || (at.startsWith('Sl') && at.endsWith('*'));
+            if (ptype === 'long long' && isPtr) return `(long long)(${a})`;
+            // 反向：形参推成了 char*，实际传的是映射/数组/类指针。函数体往往
+            // 自己再强转回 SlMap*（如 gCCall），补一次位级转型即可；不补则
+            // gcc 报 incompatible pointer type。
+            const pIsPtr = ptype === 'char*' || ptype === 'SlArray*' || ptype === 'SlMap*'
+              || (ptype.startsWith('Sl') && ptype.endsWith('*'));
+            if (pIsPtr && isPtr && ptype !== at) return `(${ptype})(${a})`;
+            // `long long` 在 CLC 里常是"没推出来"的默认，实参位模式其实是指针
+            // （同一变量在函数体里被 `(SlMap*)sl_x` 用）。按被调形参转型。
+            if (pIsPtr && at === 'long long') return `(${ptype})(${a})`;
             return a;
           });
           return `sl_${calleeFuncName}(${wrappedArgs.join(', ')})`;
@@ -6549,6 +7376,37 @@ export function compileToC(source: string, options: any = {}): string {
     return lines.join('\n');
   }
 
+  /**
+   * 生成"return 之前必须执行的 finally 链"：由内向外，逐块展开。
+   *
+   * 生成某一块时要把它自己从栈里摘掉 —— 否则该 finally 体内的 `return`
+   * 会再展开一遍自己（自引用递归）；而它的**外层** finally 仍然应该被展开，
+   * 所以只摘掉 `slice(0, i)` 之后的部分。
+   */
+  function emitPendingFinally(indent: number): string {
+    const saved = activeFinallys;
+    const blocks: string[] = [];
+    for (let i = saved.length - 1; i >= 0; i--) {
+      const block = saved[i];
+      if (!block || block.length === 0) continue;
+      activeFinallys = saved.slice(0, i);
+      blocks.push(block.map((s: any) => cStmt(s, indent)).join('\n'));
+    }
+    activeFinallys = saved;
+    return blocks.join('\n');
+  }
+
+  /**
+   * 函数/闭包/方法体在**自己的作用域**里生成：词法上包着它的 try/finally 与它的
+   * `return` 无关（`try { fn f() { return 1 } } finally { print("x") }` 里
+   * 调用 f 绝不该打印 x）。所有"进入函数体"的生成点都要清空这张栈。
+   */
+  function withoutPendingFinally<T>(fn: () => T): T {
+    const saved = activeFinallys;
+    activeFinallys = [];
+    try { return fn(); } finally { activeFinallys = saved; }
+  }
+
   function genReleaseBeforeAssign(name: string): string {
     if (
       currentFuncName &&
@@ -6765,7 +7623,7 @@ export function compileToC(source: string, options: any = {}): string {
               }
               continue;
             }
-            methodBody.push(cStmt(s, 1));
+            methodBody.push(withoutPendingFinally(() => cStmt(s, 1)));
           }
           const hasReturn = body.some((s: any) => s.type === 'Return' || s.type === 'ReturnStatement');
           const methodCleanup = genCleanup(
@@ -6866,7 +7724,7 @@ export function compileToC(source: string, options: any = {}): string {
             const prevMemoParam = currentMemoParam;
             currentMemoFn = stmt.name;
             currentMemoParam = pname;
-            const bodyCode = body.map((s: any) => cStmt(s, 1)).join('\n');
+            const bodyCode = withoutPendingFinally(() => body.map((s: any) => cStmt(s, 1)).join('\n'));
             currentMemoFn = prevMemoFn;
             currentMemoParam = prevMemoParam;
             const hasReturn = body.some((s: any) => s.type === 'Return' || s.type === 'ReturnStatement');
@@ -6882,7 +7740,7 @@ export function compileToC(source: string, options: any = {}): string {
           }
         }
 
-        const bodyCode = body.map((s: any) => cStmt(s, 1)).join('\n');
+        const bodyCode = withoutPendingFinally(() => body.map((s: any) => cStmt(s, 1)).join('\n'));
         const hasReturn = body.some((s: any) => s.type === 'Return' || s.type === 'ReturnStatement');
         const funcCleanup = genCleanup(
           funcLocalVarTypes.get(stmt.name) || new Map(),
@@ -6928,10 +7786,42 @@ export function compileToC(source: string, options: any = {}): string {
          * 被调函数就必须交出自有内存。借用 → 复制，代价是一次 `strdup`。
          */
         const fnRetT = currentFuncName ? funcReturnTypes.get(currentFuncName) : undefined;
+        /**
+         * **字符串字面量同样必须 strdup**（同一条"返回值是自有内存"契约）。
+         *
+         * 赋值那边一直是对的（`r = "R"` 生成 `sl_r = strdup("R")`），只有 return 漏了。
+         * 后果是调用方按自有指针保存、程序结束时 `sl_release_str` 去 `free` 一个
+         * **只读段里的字面量** —— 实测崩溃：
+         *   fn f() { return "R" }   v = f()   print(v)
+         *   → exit 3221226356 (0xC0000374, 堆损坏)，stdout 全空
+         * 与 try/finally 无关，是独立缺陷（t1 与 t2 的对照实验暴露出来）。
+         */
+        const isStringLiteralVal = !!val && (val.type === 'TextLiteral' || val.type === 'StringLiteral');
         if (fnRetT === 'char*' && val
-            && (val.type === 'Member' || val.type === 'MemberExpression')
-            && exprType(val) === 'char*') {
+            && (isStringLiteralVal
+                || ((val.type === 'Member' || val.type === 'MemberExpression') && exprType(val) === 'char*'))) {
           expr = `strdup(${expr})`;
+        }
+        /**
+         * **`return` 必须先跑完挂起的 finally**（JS 语义）。
+         * 求值顺序：先把返回值算进 `_ret_N`，再跑 finally（由内向外），最后 return ——
+         * 这样 finally 里对变量的修改不会污染已算出的返回值。
+         */
+        const finallyChain = activeFinallys.length > 0 ? emitPendingFinally(indent + 1) : '';
+        if (finallyChain) {
+          const retVar = `_ret_${++_tempIdCounter}`;
+          const valT0 = exprType(val);
+          // 函数声明返回 char* 但该分支返回的是数字（常见 `return 0` 表示假）：
+          // 统一按 char* 声明临时量并转型，否则生成 `long long _r = 0; return _r;`
+          // 在 char* 函数里 gcc 报 makes pointer from integer。
+          const retType = fnRetT === 'char*' && valT0 !== 'char*' ? 'char*' : valT0;
+          const retExpr0 = fnRetT === 'char*' && valT0 !== 'char*' ? `(char*)(${expr})` : expr;
+          const retExclude = new Set<string>(currentFuncParams || []);
+          if (val?.type === 'Identifier' && val.name) retExclude.add(val.name);
+          const cleanup = currentFuncName
+            ? genCleanup(funcLocalVarTypes.get(currentFuncName) || new Map(), retExclude, true)
+            : '';
+          return `${pad}{ ${retType} ${retVar} = ${retExpr0};\n${finallyChain}\n${cleanup ? cleanup + '\n' : ''}${pad}  return ${retVar}; }`;
         }
         if (currentMemoFn && currentMemoParam) {
           const rtype = funcType(currentMemoFn);
@@ -6943,8 +7833,10 @@ export function compileToC(source: string, options: any = {}): string {
           ? genCleanup(funcLocalVarTypes.get(currentFuncName) || new Map(), retExclude, true)
           : '';
         if (cleanup) {
-          const retType = exprType(val);
-          return `${pad}${retType} _r = ${expr};\n${cleanup}\n${pad}return _r;`;
+          const valT1 = exprType(val);
+          const retType = fnRetT === 'char*' && valT1 !== 'char*' ? 'char*' : valT1;
+          const retExpr1 = fnRetT === 'char*' && valT1 !== 'char*' ? `(char*)(${expr})` : expr;
+          return `${pad}${retType} _r = ${retExpr1};\n${cleanup}\n${pad}return _r;`;
         }
         return `${pad}return ${expr};`;
       }
@@ -7151,7 +8043,9 @@ export function compileToC(source: string, options: any = {}): string {
             if (__cn === 'mapGet') {
               const __a = v.arguments || v.args || [];
               if (__a.length >= 2) {
-                const __src = `sl_map_get(${cExpr(__a[0])}, ${cExpr(__a[1])}, sl_null()).sval`;
+                const __key = __a[1]?.type === 'StringLiteral' || __a[1]?.type === 'TextLiteral'
+                ? String(__a[1].value ?? '') : '';
+              const __src = `sl_map_get(${mapObjectForField(__a[0], __key)}, ${cExpr(__a[1])}, sl_null()).sval`;
                 return `${pad}{ char* _old = sl_${name}; char* _src = ${__src}; sl_${name} = _src ? strdup(_src) : NULL; sl_release_str(_old); }`;
               }
             }
@@ -7159,7 +8053,7 @@ export function compileToC(source: string, options: any = {}): string {
           if (v && v.type === 'Member' && !v.computed) {
             const __pn = typeof v.property === 'string' ? v.property : (v.property?.name || '');
             if (__pn) {
-              const __src = `sl_map_get(${cExpr(v.object)}, "${__pn}", sl_str("")).sval`;
+              const __src = `sl_map_get(${mapObjectForField(v.object, __pn)}, "${__pn}", sl_str("")).sval`;
               return `${pad}{ char* _old = sl_${name}; char* _src = ${__src}; sl_${name} = _src ? strdup(_src) : NULL; sl_release_str(_old); }`;
             }
           }
@@ -7350,6 +8244,10 @@ export function compileToC(source: string, options: any = {}): string {
           const vt = varType(name);
           if (vt === 'double' || vt === 'char*' || vt === 'SlArray*' || vt === 'SlMap*' || vt.startsWith('Sl')) continue;
           loopVarShadow.add(name);
+        }
+        // 循环体里有用户函数调用时放弃提升：函数会读到写回前的旧全局（见 clcBodyCallsUserFunction）
+        if (loopVarShadow.size > 0 && clcBodyCallsUserFunction(body, (n) => funcReturnTypes.has(n))) {
+          loopVarShadow.clear();
         }
         if (strBufVars.size > 0 && !currentForcedEnc) {
           if (clcWhileBodyContainsNestedLoop(body)) {
@@ -7611,8 +8509,21 @@ export function compileToC(source: string, options: any = {}): string {
           const objExpr = iterExpr.object;
           const propNm = typeof iterExpr.property === 'string' ? iterExpr.property : (iterExpr.property?.name || '');
           const objT = objExpr ? exprType(objExpr) : 'long long';
-          const materialized = (objT === 'SlMap*' && propNm)
-            ? `sl_map_get(${cExpr(objExpr)}, "${propNm}", sl_null()).aval`
+          /**
+           * **对象静态类型不可信时，看字段提示决定是否按映射字段迭代。**
+           *
+           * `for el in expr.elements` 里 `expr` 常被推成 char*，于是 objT 不是 SlMap*，
+           * materialize 落到 `cExpr(iterExpr)` → Member 兜底生成
+           *   `sl_to_int(sl_map_get(sl_expr, "elements", sl_int(0)))`
+           * 把整个数组读成整数再当 SlArray* 用（实测 clc.seed 25 条同类错误）。
+           */
+          const iterHint = objExpr?.type === 'Identifier' && propNm
+            ? fieldTypeHints.get(`${objExpr.name}_${propNm}`) : undefined;
+          const iterIsMapField = objT === 'SlMap*'
+            || (!!iterHint && iterHint !== 'long long')
+            || (!!propNm && fieldArrayNameHints.has(propNm));
+          const materialized = iterIsMapField && propNm
+            ? `sl_map_get(${mapObjectForField(objExpr, propNm)}, "${propNm}", sl_null()).aval`
             : cExpr(iterExpr);
           const elemT = _elemForBody && _elemForBody !== 'long long' ? _elemForBody : 'SlMap*';
           const itName = `_fit_${keyVar}`;
@@ -8056,10 +8967,29 @@ export function compileToC(source: string, options: any = {}): string {
         return `${pad}continue;`;
       case 'Try':
       case 'TryStmt': {
-        const tryBody = (stmt.body || []).map((s: any) => cStmt(s, indent + 1)).join('\n');
         const catchClause = stmt.catchClause;
         const finallyBlock = stmt.finallyBlock;
-        let code = `${pad}{\n${pad}    int _saved_depth = sl_catch_depth++;\n${pad}    if (setjmp(sl_catch_buf[_saved_depth]) == 0) {\n${tryBody}\n${pad}    } else {\n`;
+        /**
+         * try / catch 体内出现的 `return`，出口必须补跑 finally。
+         * 压栈只覆盖**生成这两段体**的时间窗 —— finally 自己的代码在出栈后再生成，
+         * 所以 finally 里的 return 只会展开外层的 finally（语义正确）。
+         */
+        const hasFinally = Array.isArray(finallyBlock) && finallyBlock.length > 0;
+        if (hasFinally) activeFinallys.push(finallyBlock);
+        const tryBody = (stmt.body || []).map((s: any) => cStmt(s, indent + 1)).join('\n');
+        const _tryId = ++_tempIdCounter;
+        const depthVar = `_saved_depth_${_tryId}`;
+        const hadVar = `_had_exc_${_tryId}`;
+        const excVar = `_pending_exc_${_tryId}`;
+        /**
+         * 修复（2026-11-16）：`try/finally`（**没有 catch**）以前会吞掉异常 ——
+         * longjmp 落到本层 else 分支，那里什么都不做，执行完 finally 就继续往下走，
+         * 外层 catch 永远收不到。实测：
+         *   try { try { throw "inner" } finally { print("fin") } } catch(e) { print("outer: " + e) }
+         * 解释器输出 `fin` + `outer: inner`，CLC 只输出 `fin`。
+         * 现在用 _had_exc 记下本层未处理的异常，finally 之后重新抛给外层。
+         */
+        let code = `${pad}{\n${pad}    int ${depthVar} = sl_catch_depth++;\n${pad}    int ${hadVar} = 0;\n${pad}    char* ${excVar} = 0;\n${pad}    if (setjmp(sl_catch_buf[${depthVar}]) == 0) {\n${tryBody}\n${pad}    } else {\n`;
         if (catchClause) {
           const catchParam = catchClause.param || 'e';
           /**
@@ -8074,11 +9004,18 @@ export function compileToC(source: string, options: any = {}): string {
           integerVars.delete(catchParam);
           const catchBody = (catchClause.body || []).map((s: any) => cStmt(s, indent + 2)).join('\n');
           code += `${pad}        char* sl_${catchParam} = sl_exception_val;\n${catchBody}\n`;
+        } else {
+          // 没有 catch：先把异常存起来，finally 执行完再决定抛给谁。
+          code += `${pad}        ${hadVar} = 1; ${excVar} = sl_exception_val;\n`;
         }
-        code += `${pad}    }\n${pad}    sl_catch_depth = _saved_depth;\n`;
+        code += `${pad}    }\n${pad}    sl_catch_depth = ${depthVar};\n`;
+        if (hasFinally) activeFinallys.pop();
         if (finallyBlock && finallyBlock.length > 0) {
           const finallyCode = finallyBlock.map((s: any) => cStmt(s, indent + 1)).join('\n');
           code += `${finallyCode}\n`;
+        }
+        if (!catchClause) {
+          code += `${pad}    if (${hadVar}) { if (${depthVar} <= 0) { fprintf(stderr, "Runtime Error: %s\\n", ${excVar} ? ${excVar} : ""); exit(1); } sl_exception_val = ${excVar}; longjmp(sl_catch_buf[${depthVar} - 1], 1); }\n`;
         }
         code += `${pad}}`;
         return code;
@@ -8100,7 +9037,18 @@ export function compileToC(source: string, options: any = {}): string {
           vt === 'double' ? `sl_dbl(${val})` :
           (vt.startsWith('Sl') && vt.endsWith('*')) ? `sl_ptr((void*)(${val}))` :
           `sl_int(${val})`;
-        return `${pad}sl_exception_val = strdup(sl_to_str(${boxed})); longjmp(sl_catch_buf[sl_catch_depth - 1], 1);`;
+        /**
+         * 修复（2026-11-16）：`sl_catch_depth == 0` 时原来照样
+         * `longjmp(sl_catch_buf[-1], 1)` —— 越界访问 jmp_buf 数组，实测**段错误**
+         * （exit 139，stderr 只有 shell 的 "Segmentation fault"）。
+         * ROADMAP 里写的"未捕获时写 stderr + exit(1)"其实一直没实现。
+         * 现在按解释器同样的文案 `Runtime Error: <值>` 退出。
+         */
+        const _throwId = ++_tempIdCounter;
+        const excLocal = `_ex_${_throwId}`;
+        return `${pad}{ char* ${excLocal} = strdup(sl_to_str(${boxed}));
+${pad}  if (sl_catch_depth <= 0) { fprintf(stderr, "Runtime Error: %s\\n", ${excLocal}); exit(1); }
+${pad}  sl_exception_val = ${excLocal}; longjmp(sl_catch_buf[sl_catch_depth - 1], 1); }`;
       }
       case 'Switch':
       case 'SwitchStmt': {
@@ -8418,6 +9366,17 @@ export function compileToC(source: string, options: any = {}): string {
     for (const name of new Set(topConstPending.keys())) {
       if (isReassigned(allFuncCode, name, topConstPending.get(name)!)) topConstPending.delete(name);
     }
+    /**
+     * **被闭包按引用捕获的顶层变量绝不能提成 const。**
+     *
+     * 闭包捕获顶层的写法是在 ctx 里存指针（`.s = &sl_s`），闭包体里写入被改写成
+     * `(*_c->s) += …` —— 上面的文本扫描只看 `sl_s = …` / `sl_s++`，看不见这种写。
+     * 于是 `s = 0` 被误判成"初始化一次后不再变"，生成
+     *   const long long sl_s = 0;              // 写保护
+     *   SlCtx _ctx; _ctx.s = &sl_s;            // 取到 const 指针
+     * 运行时闭包一写就崩（实测 clo1：exit != 0，stdout 全空）。
+     */
+    for (const name of capturedTopVars) topConstPending.delete(name);
     clcWarnings.push(`CONST: promoted ${topConstPending.size} globals to const`);
     for (const [name, val] of topConstPending) {
       const ctype = varType(name);

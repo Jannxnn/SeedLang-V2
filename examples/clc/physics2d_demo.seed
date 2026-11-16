@@ -1,0 +1,171 @@
+// =============================================================================
+// physics2d_demo.seed —— physics2d 引擎的演示 + 可机器判定的自检
+// 主判据：解释器 / VM / CLC 原生三条路径都能运行且全部 CHECK 通过。
+// 已知差异：稳态场景（S1/S2）各后端逐位一致；多接触混沌场景（S3 摆链 / S4 多球）
+//   的末态数值会因后端浮点/类型推断而分叉，CHECK 只判定物理不变量（不穿透、链长、
+//   能量有界），不承诺逐位一致。
+//   实测（2026-11-16）：解释器与 VM 现在**逐行一致**（含 S1~S4 全部数值），
+//   见 tests/unit/test-vm-physics2d-demo.js；CLC 原生仍可能出现末位差。
+// -----------------------------------------------------------------------------
+// 运行（import 按脚本所在目录解析，cwd 兜底；任意目录都能跑）：
+//   node dist/cli.js examples/clc/physics2d_demo.seed
+//   node dist/cli.js --vm examples/clc/physics2d_demo.seed
+//   node dist/cli.js --compile-c examples/clc/physics2d_demo.seed -o build/physics2d_demo.c
+//
+// 输出约定：所有浮点指标都用 floor(x*1000+0.5) 转成整数再打印。
+//   CLC 的 str() 用 %g（6 位有效数字），解释器用 JS 完整数字，直接打印浮点
+//   会"看起来不一致"；整数化后三条执行路径可逐行比对。布尔一律用 1/0。
+//
+// ⚠️ 本文件【故意不含 ASCII 渲染】：renderFrame() 里同时有字符串与浮点局部变量，
+//   CLC 的「整数数组编码快路径」会把它们全部声明成 int，导致生成的 C 编译失败
+//   （char* / int 混用，见 scratch/physics2d_demo.c:4838）。图形化请看：
+//     examples/clc/physics2d_ascii.seed   —— 终端动画（解释器 / VM）
+//     examples/clc/physics2d_win32.seed   —— Win32 原生窗口（CLC --subsystem windows）
+// =============================================================================
+
+import "physics2d"
+
+fn runFrames(n) {
+    gT = 0
+    while gT < n {
+        step()
+        gT = gT + 1
+    }
+    return 0
+}
+
+fn metric(v) {
+    return floor(v * 1000.0 + 0.5)
+}
+
+worldInit()
+print("=== SeedLang physics2d :: 2D rigid body engine ===")
+print("ENGINE bodies_cap=" + str(wMaxBodies) + " contacts_cap=" + str(wMaxContacts))
+print("")
+
+// =============================================================================
+// 场景 1：弹性落球 —— 检验 restitution / 能量耗散 / 不穿透
+// =============================================================================
+sceneReset()
+addBox(60.0 100.0 60.0 4.0 0.0 0.0 0.2 0.8 0)
+addCircle(30.0 18.0 5.0 1.0 0.62 0.5 1)
+gBounce = 0
+gPrevVy = 0.0
+gF = 0
+while gF < 240 {
+    step()
+    if gPrevVy > 0.0 and bVY[1] < 0.0 { gBounce = gBounce + 1 }
+    gPrevVy = bVY[1]
+    gF = gF + 1
+}
+print("[S1 drop] y=" + str(metric(bY[1])) + " vy=" + str(metric(bVY[1])))
+print("[S1 drop] bounces=" + str(gBounce) + " energy=" + str(metric(wDiag[6])))
+print("[S1 drop] contacts=" + str(contactCount()) + " maxpen=" + str(metric(wDiag[0])))
+// 断言只判定物理不变量：不穿透地面、末态静止、动能耗散到有界。
+// 不用「反弹次数」做判据：它依赖单帧 vy 符号翻转，不同后端的接触求解
+// 可能在同一帧内把分离速度再次消掉，计数不可靠（仍打印供观察）。
+gOk = 1
+if bY[1] + 5.0 > 97.0 { gOk = 0 }
+if bVY[1] > 1.0 { gOk = 0 }
+if bVY[1] < 0.0 - 1.0 { gOk = 0 }
+if wDiag[6] > 100.0 { gOk = 0 }
+print("CHECK S1 " + str(gOk))
+print("")
+
+// =============================================================================
+// 场景 2：盒堆叠 + 球 —— 检验 SAT / 双接触点 / 摩擦 / 静止收敛
+// =============================================================================
+sceneReset()
+addBox(60.0 100.0 60.0 4.0 0.0 0.0 0.02 0.9 0)
+addBox(2.0 50.0 2.0 50.0 0.0 0.0 0.02 0.9 0)
+addBox(118.0 50.0 2.0 50.0 0.0 0.0 0.02 0.9 0)
+addBox(60.0 84.0 7.0 6.0 0.0 2.0 0.02 0.85 1)
+addBox(60.0 71.0 7.0 6.0 0.0 2.0 0.02 0.85 1)
+addBox(60.0 58.0 7.0 6.0 0.0 2.0 0.02 0.85 1)
+addBox(60.0 45.0 7.0 6.0 0.0 2.0 0.02 0.85 1)
+addCircle(30.0 20.0 5.0 1.0 0.25 0.6 2)
+addCircle(90.0 12.0 4.0 1.0 0.35 0.6 2)
+// 密排堆叠用 fixedRotation，避免 SAT 最小轴在 x/y 间跳变把塔推散
+gLock = 3
+while gLock < 7 {
+    lockRotation(gLock)
+    gLock = gLock + 1
+}
+runFrames(360)
+print("[S2 stack] bodies=" + str(floor(wDiag[7] + 0.5)) + " contacts=" + str(contactCount()))
+print("[S2 stack] energy=" + str(metric(wDiag[6])) + " maxpen=" + str(metric(wDiag[0])))
+print("[S2 stack] top_y=" + str(metric(bY[6])) + " bottom_y=" + str(metric(bY[3])))
+gOk = 1
+gBi = 3
+while gBi < 9 {
+    if bY[gBi] > 96.0 { gOk = 0 }
+    gBi = gBi + 1
+}
+if wDiag[0] > 3.0 { gOk = 0 }
+if wDiag[6] > 400.0 { gOk = 0 }
+print("CHECK S2 " + str(gOk))
+print("")
+
+// =============================================================================
+// 场景 3：距离约束链（摆）—— 检验 joint 位置/速度约束
+// =============================================================================
+sceneReset()
+addCircle(60.0 10.0 3.0 0.0 0.1 0.8 0)
+addCircle(72.0 10.0 4.0 1.0 0.1 0.6 1)
+addCircle(84.0 10.0 4.0 1.0 0.1 0.6 1)
+addCircle(96.0 10.0 4.0 1.0 0.1 0.6 1)
+addJoint(0 1 12.0)
+addJoint(1 2 12.0)
+addJoint(2 3 12.0)
+setVelocity(3 0.0 0.0 0.0)
+runFrames(300)
+gErr = 0.0
+gSeg = 0
+while gSeg < 3 {
+    // 链是 body 0..3，段为 (0,1) (1,2) (2,3)；不可读到残留槽位 4
+    gDX = bX[gSeg + 1] - bX[gSeg]
+    gDY = bY[gSeg + 1] - bY[gSeg]
+    gLen = sqrt(gDX * gDX + gDY * gDY)
+    gDiff = gLen - 12.0
+    if gDiff < 0.0 { gDiff = 0.0 - gDiff }
+    gErr = gErr + gDiff
+    gSeg = gSeg + 1
+}
+print("[S3 chain] len_error=" + str(metric(gErr)) + " tip_x=" + str(metric(bX[3])) + " tip_y=" + str(metric(bY[3])))
+print("[S3 chain] joints=" + str(jointCount()) + " energy=" + str(metric(wDiag[6])))
+gOk = 1
+if gErr > 3.0 { gOk = 0 }
+print("CHECK S3 " + str(gOk))
+print("")
+
+// =============================================================================
+// 场景 4：旋转斜坡 + 多球 —— 检验 OBB 旋转 / 圆-OBB / 宽相
+// =============================================================================
+sceneReset()
+addBox(60.0 100.0 60.0 4.0 0.0 0.0 0.1 0.8 0)
+addBox(2.0 50.0 2.0 50.0 0.0 0.0 0.1 0.8 0)
+addBox(118.0 50.0 2.0 50.0 0.0 0.0 0.1 0.8 0)
+addBox(48.0 58.0 28.0 3.0 0.28 0.0 0.1 0.7 0)
+addBox(88.0 76.0 22.0 3.0 -0.32 0.0 0.1 0.7 0)
+addCircle(20.0 12.0 4.0 1.0 0.4 0.5 1)
+addCircle(30.0 8.0 4.0 1.0 0.4 0.5 1)
+addCircle(40.0 14.0 4.0 1.0 0.4 0.5 1)
+addCircle(50.0 8.0 4.0 1.0 0.4 0.5 1)
+addCircle(60.0 12.0 4.0 1.0 0.4 0.5 1)
+addCircle(70.0 8.0 4.0 1.0 0.4 0.5 1)
+addCircle(80.0 14.0 4.0 1.0 0.4 0.5 1)
+addCircle(90.0 8.0 4.0 1.0 0.4 0.5 1)
+runFrames(300)
+print("[S4 ramp] bodies=" + str(floor(wDiag[7] + 0.5)) + " contacts=" + str(contactCount()))
+print("[S4 ramp] energy=" + str(metric(wDiag[6])) + " maxpen=" + str(metric(wDiag[0])))
+print("[S4 ramp] narrow_tests=" + str(floor(wDiag[5] + 0.5)))
+gOk = 1
+gBi = 5
+while gBi < 13 {
+    if bY[gBi] > 97.0 { gOk = 0 }
+    gBi = gBi + 1
+}
+if wDiag[0] > 4.0 { gOk = 0 }
+print("CHECK S4 " + str(gOk))
+print("")
+print("DEMO_DONE")

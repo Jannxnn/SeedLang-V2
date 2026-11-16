@@ -37,6 +37,9 @@ const { createExecutionBudget, consumeExecutionBudget, consumeExecutionBudgetBat
 const { callClosureWithExecutionContext } = require('./vm/closure_exec_context');
 const publicVmMainBridge = require('./vm/public_vm_main_bridge');
 const { runVmCli } = require('./vm/vm_cli_entry');
+// 必须在任何函数被 V8 编译前放宽顶级编译阈值，见该模块头部说明。
+// runFast 的分派函数字节码 88KB > V8 默认 60KB，不放开就永远停在低 tier（实测 10.8×）。
+require('./vm/tierup_policy').enableVmTierUp();
 
 // Import full parser (supports type annotations)
 let FullParser = null;
@@ -114,6 +117,10 @@ class VM {
         this._cachedResult = { success: true, output: this.output };
         this.output = [];
         this.dir = process.cwd();
+        // 当前正在执行的源文件路径，只用于 import 解析：`import "x"` 优先相对**它**解析，
+        // cwd 兜底（见 vm/import_policy.js 的 buildFileModuleCandidates）。
+        // 由构造选项或 run 的 sourcePath 选项给出；脚本直接以字符串传入时保持 null（纯 cwd 口径）。
+        this._sourcePath = typeof options.sourcePath === 'string' && options.sourcePath ? options.sourcePath : null;
         this.strict = options.strict || false;
         this.preserveGlobals = options.preserveGlobals !== false;
         this._seedGraphicsState = null;
@@ -264,7 +271,7 @@ class VM {
     }
 
     _resolveImportModule(name) {
-        return resolveImportModule(this.modules, this._allowedImportSet, name, this._ownerCtor);
+        return resolveImportModule(this.modules, this._allowedImportSet, name, this._ownerCtor, this._sourcePath);
     }
     
     _initGlobalsWithBuiltins() {

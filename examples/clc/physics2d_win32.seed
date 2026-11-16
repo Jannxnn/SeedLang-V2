@@ -1,0 +1,177 @@
+// =============================================================================
+// physics2d_win32.seed —— 用 SeedLang 物理引擎驱动的 Win32 原生动画窗口
+// -----------------------------------------------------------------------------
+// 编译（仓库根，会自动 gcc 链接出 exe 并运行）：
+//   node dist/cli.js examples/clc/physics2d_win32.seed --compile-c --subsystem windows -o build/physics2d_win32.c
+// 产物：build/physics2d_win32.exe（可直接双击）
+//
+// 画面：旋转斜坡 + 下落圆球 + 可旋转盒 + 关节摆链，ESC 退出。
+// 按 1 / 2 / 3 实时把求解迭代数切到 4 / 6 / 10，HUD 显示当前值与每帧耗时(ms)，
+// 用来直观比较「提速 vs 稳定性」；引擎默认值不受影响（仍是 wIter=10）。
+// 世界坐标 120x104 → 窗口 640x480（缩放 4.5 倍 + 边距）。
+// =============================================================================
+
+import "physics2d"
+
+W = 640
+H = 480
+SCALE = 4.5
+OX = 20.0
+OY = 10.0
+BG = 0xFF1A1410
+C_STATIC = 0xFF5A6A7A
+C_CIRCLE = 0xFF33CCFF
+C_BOX = 0xFF77FF99
+C_JOINT = 0xFFFFCC66
+WHITE = 0xFFFFFFFF
+GRAY = 0xFF99AABB
+
+// 简易线段（线性插值 + setPixel）：用来画旋转 OBB 的四条边
+fn drawLine(ax ay bx by col) {
+    dx = bx - ax
+    dy = by - ay
+    steps = fabs(dx)
+    if fabs(dy) > steps { steps = fabs(dy) }
+    if steps < 1.0 { steps = 1.0 }
+    t = 0.0
+    while t < steps {
+        px = floor(ax + dx * t / steps)
+        py = floor(ay + dy * t / steps)
+        win32.setPixel(px py col)
+        t = t + 1.0
+    }
+    return 0
+}
+
+fn colorOf(i) {
+    if bIM[i] == 0.0 { return C_STATIC }
+    if bR[i] > 0.0 { return C_CIRCLE }
+    return C_BOX
+}
+
+fn drawBody(i) {
+    sx = bX[i] * SCALE + OX
+    sy = bY[i] * SCALE + OY
+    col = colorOf(i)
+    if bR[i] > 0.0 {
+        win32.fillCircle(floor(sx) floor(sy) floor(bR[i] * SCALE) col)
+        win32.fillCircle(floor(sx) floor(sy) 2 WHITE)
+    } else {
+        ca = cos(bA[i])
+        sa = sin(bA[i])
+        hw = bHW[i] * SCALE
+        hh = bHH[i] * SCALE
+        // 四个角（局部 ±hw, ±hh 旋转到世界）
+        ax = sx + (0.0 - hw) * ca - (0.0 - hh) * sa
+        ay = sy + (0.0 - hw) * sa + (0.0 - hh) * ca
+        bx = sx + hw * ca - (0.0 - hh) * sa
+        by = sy + hw * sa + (0.0 - hh) * ca
+        cx = sx + hw * ca - hh * sa
+        cy = sy + hw * sa + hh * ca
+        ex = sx + (0.0 - hw) * ca - hh * sa
+        ey = sy + (0.0 - hw) * sa + hh * ca
+        drawLine(ax ay bx by col)
+        drawLine(bx by cx cy col)
+        drawLine(cx cy ex ey col)
+        drawLine(ex ey ax ay col)
+        win32.fillRect(floor(sx) - 2 floor(sy) - 2 4 4 col)
+    }
+    return 0
+}
+
+fn render() {
+    win32.clear(BG)
+    // 地面 / 边界
+    win32.fillRect(20 458 540 6 C_STATIC)
+    // 关节连线
+    q = 0
+    while q < jN {
+        ai = jA[q]
+        bi = jB[q]
+        drawLine(bX[ai] * SCALE + OX bY[ai] * SCALE + OY bX[bi] * SCALE + OX bY[bi] * SCALE + OY C_JOINT)
+        q = q + 1
+    }
+    // 刚体
+    bi = 0
+    while bi < wDiag[7] {
+        drawBody(bi)
+        bi = bi + 1
+    }
+    win32.fillRect(12 12 330 80 0xCC101820)
+    win32.drawText(20 18 WHITE "SEEDLANG PHYSICS2D")
+    win32.drawText(20 36 GRAY "FRAME")
+    win32.drawInt(90 36 WHITE floor(wDiag[2]))
+    win32.drawText(20 52 GRAY "CONTACTS")
+    win32.drawInt(90 52 WHITE contactCount())
+    win32.drawText(160 36 GRAY "BODIES")
+    win32.drawInt(230 36 WHITE floor(wDiag[7]))
+    win32.drawText(160 52 GRAY "ENERGY")
+    win32.drawInt(230 52 WHITE floor(wDiag[6] * 1000.0 + 0.5))
+    win32.drawText(20 68 GRAY "ITER 1/2/3")
+    win32.drawInt(120 68 WHITE floor(wDiag[9]))
+    win32.drawText(170 68 GRAY "FRAME MS")
+    win32.drawInt(260 68 WHITE gFrameMs)
+    win32.present()
+    return 0
+}
+
+fn buildScene() {
+    sceneReset()
+    // 地面与左右墙（静态 OBB）
+    addBox(60.0 100.0 60.0 4.0 0.0 0.0 0.1 0.8 0)
+    addBox(2.0 50.0 2.0 50.0 0.0 0.0 0.1 0.8 0)
+    addBox(118.0 50.0 2.0 50.0 0.0 0.0 0.1 0.8 0)
+    // 两段旋转斜坡
+    addBox(44.0 56.0 26.0 3.0 0.30 0.0 0.1 0.7 0)
+    addBox(88.0 74.0 22.0 3.0 -0.34 0.0 0.1 0.7 0)
+    // 会旋转的动态盒
+    addBox(20.0 20.0 5.0 5.0 0.2 1.5 0.15 0.6 1)
+    addBox(34.0 14.0 4.0 4.0 -0.3 1.2 0.15 0.6 1)
+    // 一堆球
+    addCircle(16.0 8.0 4.0 1.0 0.45 0.5 2)
+    addCircle(26.0 6.0 4.0 1.0 0.45 0.5 2)
+    addCircle(38.0 10.0 4.0 1.0 0.45 0.5 2)
+    addCircle(50.0 6.0 4.0 1.0 0.45 0.5 2)
+    addCircle(62.0 10.0 4.0 1.0 0.45 0.5 2)
+    addCircle(74.0 6.0 4.0 1.0 0.45 0.5 2)
+    addCircle(86.0 10.0 4.0 1.0 0.45 0.5 2)
+    addCircle(98.0 6.0 4.0 1.0 0.45 0.5 2)
+    // 右上角的摆链（距离约束）
+    addCircle(100.0 20.0 3.0 0.0 0.1 0.8 0)
+    addCircle(108.0 20.0 4.0 1.0 0.1 0.6 3)
+    addCircle(114.0 20.0 4.0 1.0 0.1 0.6 3)
+    addJoint(15 16 8.0)
+    addJoint(16 17 6.0)
+    return 0
+}
+
+worldInit()
+buildScene()
+step()
+// ⚠️ 当前迭代数放进共享数组 wDiag[9]，不能用标量：CLC 会把 while 循环内
+// 被赋值的整型标量提升成局部 _wl_*，render() 读的全局值永远不更新。
+wDiag[9] = 10.0
+gFrameMs = 0
+gFrameStart = win32.perfMillis()
+
+while win32.pollEvents() {
+    if win32.isKeyDown(win32.VK_ESCAPE) { break }
+    // 只改运行时参数，不碰引擎默认值：4 最快 / 6 折中 / 10 最稳
+    if win32.isKeyDown(win32.VK_1) {
+        setIterations(4)
+        wDiag[9] = 4.0
+    }
+    if win32.isKeyDown(win32.VK_2) {
+        setIterations(6)
+        wDiag[9] = 6.0
+    }
+    if win32.isKeyDown(win32.VK_3) {
+        setIterations(10)
+        wDiag[9] = 10.0
+    }
+    step()
+    render()
+    gNow = win32.perfMillis()
+    gFrameMs = gNow - gFrameStart
+    gFrameStart = gNow
+}

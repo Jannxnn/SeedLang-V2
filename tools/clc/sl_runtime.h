@@ -980,8 +980,17 @@ static SlArray* sl_arr_reverse(SlArray* a) {
 }
 
 static int sl_arr_cmp(const void* a, const void* b) {
-    long long va = sl_to_int(*(const SlValue*)a), vb = sl_to_int(*(const SlValue*)b);
-    return (va > vb) - (va < vb);
+    /* 修复（NOTES.md 坑 1.8）：旧实现 sl_to_int(*(SlValue*)) 对字符串是
+     * 指针转整数比较（甚至同串不同址），字符串 sort 乱序且相等判断失效。
+     * 现在：字符串 strcmp 字典序；数字按数值；跨类型按类型 tag 排序保持确定性。 */
+    const SlValue* va = (const SlValue*)a;
+    const SlValue* vb = (const SlValue*)b;
+    if (va->type != vb->type) return (int)va->type - (int)vb->type;
+    if (va->type == SL_STR) return strcmp(va->sval ? va->sval : "", vb->sval ? vb->sval : "");
+    {
+        long long ia = sl_to_int(*va), ib = sl_to_int(*vb);
+        return (ia > ib) - (ia < ib);
+    }
 }
 
 static int sl_u8_cmp(const void* a, const void* b) { return (int)(*(const unsigned char*)a) - (int)(*(const unsigned char*)b); }
@@ -1012,23 +1021,61 @@ static long long sl_arr_includes(SlArray* a, long long val) {
     return 0;
 }
 
+/*
+ * 按 SlValue 比较的 includes：字符串元素此前被 codegen 装箱成 SlValue 再按
+ * long long 位比较，指针当然对不上（clc_cli_full 里 9 条类型错 + 运行期恒 false）。
+ * 这里按元素实际类型比：字符串 strcmp，浮点按数值，其余按位模式。
+ */
+static long long sl_arr_includes_val(SlArray* a, SlValue val) {
+    for (int i = 0; i < a->len; i++) {
+        SlValue e = sl_arr_getval(a, i);
+        if (e.type == SL_STR && val.type == SL_STR) {
+            const char* x = e.sval ? e.sval : "";
+            const char* y = val.sval ? val.sval : "";
+            if (strcmp(x, y) == 0) return 1;
+        } else if (e.type == SL_DBL || val.type == SL_DBL) {
+            double x = (e.type == SL_DBL) ? e.dval : (double)e.ival;
+            double y = (val.type == SL_DBL) ? val.dval : (double)val.ival;
+            if (x == y) return 1;
+        } else if (e.ival == val.ival && e.type == val.type) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static char* sl_arr_join(SlArray* a, const char* sep) {
     if (a->len == 0) { char* r = (char*)malloc(1); r[0] = '\0'; return r; }
     int seplen = (int)strlen(sep);
-    int total = 256 * a->len + seplen * (a->len - 1) + 1;
-    char* r = (char*)malloc(total);
-    int pos = 0;
+    /* 两遍法：先精确计算总长度再分配。旧实现按「每元素 256 字节」拍脑袋
+     * （total = 256*len + ...），join 长字符串（如把大块文本作为元素）会
+     * 缓冲区写越界 → 段错误。数字侧上限：DBL_MAX 的 %f 展开约 322 字符，
+     * 留 340 兜底。修复记录：AI模型测试实验 notes/NOTES.md 坑 1.4。 */
+    long long total = 1;
     for (int i = 0; i < a->len; i++) {
-        if (i > 0) { memcpy(r + pos, sep, seplen); pos += seplen; }
+        if (i > 0) total += seplen;
+        SlValue v = sl_arr_getval(a, i);
+        if (v.type == SL_STR) total += (long long)strlen(v.sval);
+        else if (v.type == SL_DBL) total += 340;
+        else total += 24;
+    }
+    char* r = (char*)malloc((size_t)total);
+    if (!r) { char* e = (char*)malloc(1); e[0] = '\0'; return e; }
+    long long pos = 0;
+    for (int i = 0; i < a->len; i++) {
+        if (i > 0) { memcpy(r + pos, sep, (size_t)seplen); pos += seplen; }
         SlValue v = sl_arr_getval(a, i);
         if (v.type == SL_STR) {
-            pos += snprintf(r + pos, total - pos, "%s", v.sval);
+            long long l = (long long)strlen(v.sval);
+            memcpy(r + pos, v.sval, (size_t)l);
+            pos += l;
         } else if (v.type == SL_DBL) {
-            pos += snprintf(r + pos, total - pos, "%f", v.dval);
+            pos += snprintf(r + pos, (size_t)(total - pos), "%f", v.dval);
         } else {
-            pos += snprintf(r + pos, total - pos, "%lld", sl_arr_get(a, i));
+            pos += snprintf(r + pos, (size_t)(total - pos), "%lld", sl_arr_get(a, i));
         }
     }
+    r[pos] = '\0';
     return r;
 }
 
@@ -1198,7 +1245,10 @@ static char* sl_readFile(const char* path) {
 }
 
 static long long sl_writeFile(const char* path, const char* content) {
-    FILE* f = fopen(path, "w");
+    /* 修复（NOTES.md 坑 1.9）：文本模式 "w" 在 Windows 把 \n 转成 \r\n，
+     * 写出的"文本"实际是 CRLF——下游 tokenize 会把 \r 当成字符。
+     * 改二进制模式 "wb"：writeFile 写的就是字节串，跨平台一致。 */
+    FILE* f = fopen(path, "wb");
     if (!f) return 0;
     fputs(content, f);
     fclose(f);

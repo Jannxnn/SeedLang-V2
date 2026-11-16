@@ -54,8 +54,13 @@ SeedLang 是一个 **AI-first 编程语言**，目标是在保持 JavaScript 语
 - [x] `proc` 过程宏
 
 > 上面这份清单描述的是**语言本身**（AST 解释器 + JS 后端）的能力。
-> **C 后端（CLC）的覆盖度是另一回事**，单独见下方「CLC 待实现特性」表——
-> `class` 已补齐（含继承与 `super`），但 `generics` / `import` 等在 CLC 里仍未实现。
+> **C 后端（CLC）的覆盖度是另一回事**，单独见下方「CLC 待实现特性」表。
+>
+> ⚠️ **反直觉的现状（2026-11-16 实测）**：在 `match` 解构 / 类型模式 / `finally` /
+> 泛型函数 / 对象解构这几项上，**CLC 已经比解释器更完整**。同一批用例里，
+> 解释器报 `Cannot read properties of undefined`、`Cannot call non-function`、
+> 或干脆不执行 finally，而 CLC 全部给出正确结果。追这些缺口时要先确认"是谁缺"，
+> 不要默认"CLC 落后"——ROADMAP 里这张表曾经整体过时，见 `notes/clc-gap-audit.md`。
 
 #### 编译后端
 - [x] JavaScript 编译器 (`compileToJS`)
@@ -128,12 +133,70 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 | 优先级 | 特性 | 状态 |
 |--------|------|------|
 | P1 | `//` 单行注释 / `/* */` 多行注释 | ✅ 已支持（`tools/clc-bootstrap-acceptance.js` 的 `comment` 用例） |
-| P2 | `try/catch/throw` 错误处理 | 🟡 部分：**切片 1** 已可用 —— `throw expr` + `try { } catch(e) { }`（setjmp/longjmp 实现）；catch 绑定抛出值的**字符串形式**，未捕获时写 stderr + `exit(1)`（与解释器一致）；**不支持 `finally`**（解释器里 finally 块同样不执行）。验收：`npm run verify:clc-feature` |
-| P2 | `import/export` 模块系统 | ⬜ 计划中 |
+| P2 | `try/catch/throw/finally` 错误处理 | ✅ **已完整**（2026-11-16 补齐最后两处）—— `throw expr` + `try/catch` + **`finally` 无条件执行**；`try/finally`（无 catch）在 finally 之后把异常**继续抛给外层**（此前会静默吞掉）；**未捕获异常写 stderr（`Runtime Error: <值>`）并 `exit(1)`**（此前是 `longjmp` 越界访问 `jmp_buf[-1]`，实测**段错误** exit 139）。**且 try 体内的 `return` 会先跑 finally**（C 的 `return` 直接跳函数出口，此前 match 分支里的 `return 7` 会跳过 finally）。验收：`npm run verify:clc-feature try`（8 条探针）+ `tests/unit/test-clc-try-finally.js`（8 项） |
+| P2 | `import/export` 模块系统 | ✅ **已支持**（2026-11-16 复核，此前标"计划中"是过时的）—— 裸 `import`、`export` 透明、嵌套 import、循环依赖去重、无扩展名、上级目录全部通过。验收：`npm run verify:clc-feature import`（6 条探针全部 PASS） |
 | P3 | `class` 类定义与继承 | ✅ **已支持** —— 构造（`init`）、字段、**方法分派**、`extends` **继承**、`super(...)` 构造转发、`super.m()` 父方法调用全部可用，并与解释器语义对齐。种子走动态 map 模型（方法表存进实例 map，`sl_v_call_method` 分派；`super` 在编译期解析到具体类）。验收：`npm run verify:clc-feature class`（12 条探针**全部 PASS**）；详见 `docs/CLC_CLASS_STATUS.md` |
-| P3 | `match` 模式匹配 | 🟡 大部分可用：字面量（数字/字符串/布尔）+ 通配 `_` + **范围 `1..10`（含两端）** + **或模式 `1 \| 3 \| 5`** + **守卫 `<pattern> if <cond>`**，含「无匹配项抛运行时错误」。**未实现**：解构（数组/对象）、类型模式、标识符绑定。验收：`npm run verify:clc-feature match`（15 条探针） |
-| P3 | `generics` 泛型 | ⬜ 计划中 |
+| P3 | `match` 模式匹配 | ✅ **已完整**（2026-11-16 补齐三项）—— 字面量（数字/字符串/布尔）、通配 `_`、范围 `1..10`、或模式 `1 \| 3 \| 5`、守卫、**数组/对象解构（含嵌套）**、**`...rest`**、**类型模式 `x is int`**。此前：`...rest` 的长度条件写死 `==` 永远不匹配；嵌套解构不生成内层条件、把 `SlArray*` 当整数传给 `sl_arr_get`（gcc 拒绝整份 C）；`is int` 里的 `int` 不在类型名列表里，条件恒真抢走所有分支。验收：`npm run verify:clc-feature match`（15 条探针）+ `tests/unit/test-clc-match-patterns.js`（7 项） |
+| P3 | `generics` 泛型 | ✅ **已支持**（2026-11-16 补齐多字段）—— 泛型函数、单/多字段泛型类、方法形参标注（`init(a: A, b: B)`）均可用。此前的缺口是构造调用点推断只按「形参序号」落地、且把形参名当字段名查，`init(a, b) { this.first = a }` 里字段留 `long long` 而形参被改成 `char*`。现补「形参 → 字段」映射表。验收：`tests/unit/test-clc-class-fields.js`（3 项）+ `tests/unit/test-interpreter-generics.js`（7 项） |
+| P3 | 类字段类型标注 `value: T` | ✅ **已支持**（2026-11-16）—— parser 层此前把 `:` 当成"下一个字段名"的开头，`class Container<T> { value: T }` 直接报 `Parse Error at 2:8 - Expected property name`，**三条后端全部不可用**。现复用 `parseTypeExpression`，泛型实参 / 数组 / 可空等形态一并覆盖 |
 
+> **已修复的 CLC 闭包缺陷（2026-11-16，第三轮）**：上一轮「未修」里写的
+> 「CLC 闭包捕获是值复制」经实测**是误诊** —— 按引用捕获的机制本来就在，坏在捕获登记：
+> `scanBodyLocals` 把顶层变量当成闭包自己的局部，生成遮蔽用的新变量，`ctx` 才成了 `NULL`。
+> 本轮修完 6 处：顶层变量写穿（含 const 提升误把被写变量提成只读）、不逃逸的数组回调
+> 按引用捕获函数内局部、零参数闭包的函数指针签名、类方法被当函数调用的形参推成
+> `SlClosure`、闭包调用的指针实参转型、返回布尔的内置打印（`some/every` 打 `true` 而非 `1`）。
+> 另修数组元素类型两处：回调形参统一走 `arrayElemTypeOf`（字符串元素此前被 `sl_itoa`
+> 当成数字）、数组形参的元素类型从调用点推断（`fn joinAll(words)` + `joinAll(["a","b"])`）。
+> 验收：`tests/unit/test-clc-closure-capture.js`（8 项，CLC 与解释器逐行比对）。
+> 详见 `notes/clc-gap-audit.md §9`。
+>
+> **仍未修**（`notes/clc-gap-audit.md §5`）：浮点元素经闭包形参时小数被截断（位级传真会
+> 破坏内联的 `map/reduce`，已回退）；数组里装类实例 / 闭包、闭包体内用 `this` 这一族；
+> `scn_tree_traversal` / `scn_observable_pattern` 的闭包 ABI 错误已清零但仍有其他类型错误。
+>
+> **已修复的 CLC 类方法 / 闭包缺陷（2026-11-16，第四轮）**：
+> 类方法的返回类型此前一律走全局 `exprType`，拿不到方法局部量与 `this.<字段>`，
+> `Observable.map()` 被推成 `long long` → 调用方的 `doubled.get()` 落到内置 `sl_map_get`，
+> 生成 `'undefined' undeclared`；`exprType` 里三张内置表还排在类方法查找之前，
+> 用户类的 `get` / `map` 同名方法永远抢不过内置。两处已修。
+> 另修方法内闭包的两类未声明符号：方法局部量不在 `currentFuncInitExprs`（现补查
+> `funcLocalVarTypes`），以及 `this` 在闭包里就是方法形参 `self`、闭包函数没有它
+> （现作为 `Sl<Class>*` 捕获字段放进 ctx）。验收：`tests/unit/test-clc-closure-capture.js`
+> （10 项，逐行比对 CLC 与解释器）。`scn_observable_pattern` gcc 错误 12→7。
+>
+> **已知限制**：`scn_ultimate_json_object` 编译通过但输出 `ok-1`（期望 `ok-3`）——
+> CLC 无法静态知道 JSON 字符串里 `data` 字段是数组，按字符串读使 `len` 得 1，属静默错值。
+>
+> **仍未修**：数组里装类实例 / 闭包、闭包存进数组后再调用、`subscribe` 的回调形参类型。
+> 试过从调用点补形参类型，但会造出「类实例指针被 `sl_int` 装箱进 i32 数组」的静默错值，
+> 已回退 —— 要修需连带字段数组元素类型与 `sl_ptr` 装箱，属独立课题。详见
+> `notes/clc-gap-audit.md §10`。
+>
+> **CLC 映射字段类型主线（2026-11-16，第五轮）**：按全语料基线（见 `notes/clc-gap-audit.md §11`）
+> 转去修占比最大的「整数/指针不匹配」。确认此前的结论是对的 —— 把形参从 `char*` 改成
+> `SlMap*` 只会在类型推断里把错误挪位置；有效修法在 codegen：字段提示为字符串时，
+> Member 兜底按 `.sval` 取而不是 `sl_to_int(...)`，并对静态类型不可信的对象补 `SlMap*` 强转。
+> 另补「字符串内置首参是 `对象.字段` 时反推字段类型」。量化：`selfhost/clc/clc.seed`
+> gcc 错误 **312 → 37**，全语料 int/pointer 错误行 **1504 → 1104**、
+> gcc 干净文件 177 → 180（三个 JSON 场景首次编译通过）。
+> 验收：`tests/unit/test-clc-map-field-types.js`（5 项）。详见 `notes/clc-gap-audit.md §12`。
+>
+> **CLC 函数签名一致性（2026-11-16，第七轮）**：用户函数调用处按**已知**的被调形参类型
+> 补位级转型（形参与实参类型不一致时不猜函数签名，只对已知签名做转换），
+> `char*` 返回函数的数字返回分支统一按 `char*` 声明临时量。
+> `selfhost/clc/clc.seed` gcc 错误 **37 → 12**、`clc_cli_full.seed` **167 → 59**；
+> 相对全语料初始基线：int/pointer 错误行 **1504 → 904**，gcc 干净文件 **177 → 181**。
+> 剩余 12 条是局部变量容器类型不一致（`SlArray*`/`SlSet*` ↔ long long），属独立课题。
+> 详见 `notes/clc-gap-audit.md §13`。
+>
+> **完整 CLI 自举（2026-11-16，第八轮，部分）**：新增运行时 `sl_arr_includes_val`
+> 按 `SlValue` 类型比较数组元素（字符串 strcmp、浮点按值、其余按位），
+> 修掉函数式 `includes` 对字符串元素恒 false 及 9 条类型错；
+> `clc_cli_full.seed` gcc 错误 **59 → 50**。剩余 50 条含 12 条源于种子源码把 AST 节点
+> 当代码字符串用的多态写法（`gMatchCond(pat subj)` 里 `subj` 是 map 却被字符串拼接），
+> CLC 类型系统无法表达，需显式 AST→源码转换，属独立课题。详见 `notes/clc-gap-audit.md §14`。
+>
 > **已修复的 CLC 代码生成缺陷（2026-10-15）**：本轮修掉 4 条，均见 `docs/CLC_CODEGEN_FIXES.md`。
 >
 > 1. **§7 F** `m["k"] = v` 会把 map 变量误判成 int 数组（多键时静默给错值）；
@@ -151,6 +214,15 @@ SeedLang 正在通过 **自举** (self-bootstrap) 构建自己的原生编译器
 > 另修了测试框架的一个假失败：`compileToJS Output Test` 因默认 120 s 超时抖动（本身需 ~106–120 s），
 > 已显式放宽到 300 s（`tests/test-suite.js`）。
 
+> **已修复的解释器缺陷（2026-11-16，第二轮）**：默认后端在多处反而落后于 CLC，本轮补齐 6 项 ——
+> `finally` 从未执行（`executeTry` 解析了 `finallyBlock` 却从不读）；`match` 的对象解构报
+> `Cannot read properties of null`、`...rest` 恒不匹配、`is int` 恒不匹配、守卫看不见绑定；
+> 泛型函数普通调用报 `Cannot call non-function: genericFunction`；**方法式内置调用整块缺失**
+> （`arr.map(f)` / `s.upper()` 一律 `Cannot call non-function: null`，且 `forEach` 内置根本不存在、
+> `reduce` 只认 `(arr, init, fn)` 一种实参顺序）。
+> 验收：`tests/unit/test-interpreter-{match-patterns,generics,methods}.js`（16 + 7 + 11）、
+> `tests/unit/test-try-catch-control-flow.js`（17）。详见 `notes/clc-gap-audit.md §8`。
+>
 > **已修复的解释器缺陷（2026-10-15）**：`return` / `break` / `continue` 写在 `try` 块内时，
 > 解释器曾把它们当成异常吞进 `catch`（例如 `fn f(x) { try { if x > 0 { throw "p" } return "ok" }
 > catch(e) { return "caught:" + e } }` 在 `f(-1)` 返回 `caught:[object Object]` 而非 `"ok"`）。

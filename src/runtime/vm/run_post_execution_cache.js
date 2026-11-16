@@ -1,5 +1,7 @@
 'use strict';
 
+const { runCacheKey } = require('./run_cache_key');
+
 function applyPostExecutionFastPathCaches(owner, bc, code, globalJitCache, maxGlobalCacheSize) {
     const jfp = owner._vm._jitFastPath;
     if (jfp && !owner._cachedJfp) {
@@ -10,7 +12,7 @@ function applyPostExecutionFastPathCaches(owner, bc, code, globalJitCache, maxGl
         owner._cachedGl = owner._vm.globals;
         owner._cachedResult = owner._vm._cachedResult;
         if (globalJitCache.size < maxGlobalCacheSize) {
-            const h = owner.hash(code);
+            const h = owner.hash(runCacheKey(owner, code));
             if (!globalJitCache.has(h)) {
                 globalJitCache.set(h, {
                     jfp,

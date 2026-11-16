@@ -91,7 +91,9 @@ function _compileLeafFunction(vm, closure) {
     const end = closure._funcRef ? closure._funcRef.end : code.length;
     const localCount = closure._localCount || 0;
     const paramCount = closure._funcRef ? closure._funcRef.params.length : 0;
-    if (localCount > 20) { console.log('[LEAF-DBG] localCount > 20:', localCount); return null; }
+    // 局部变量太多的函数放弃 leaf-JIT（生成的自定义源码会过长）。
+    // 注意别在这里打印任何东西：这条路径在正常程序里会命中，输出会混进程序 stdout。
+    if (localCount > 20) return null;
     let src = '';
     let ip = start;
     let stackDepth = 0;
@@ -391,7 +393,16 @@ function _compileLeafFunction(vm, closure) {
                         const loopVarWordReGlobal = new RegExp('\\b' + loopVarName + '\\b', 'g');
                         optBody = optBody.replace(loopVarIncRe, '');
                         optBody = optBody.replace(loopVarAddIncRe, '');
+                        // 计数器还有第三种写法 `i=(i+1);`（本编译器大量生成这种）。
+                        // 旧代码只剥离 `i++;` / `i+=1;`，漏掉它就会在展开后「双重自增」：
+                        // for(;i<N;i+=4){ ...body(含 i=i+1)... } 每轮实际前进 5，
+                        // 于是跳过元素。上界为 100 的求和只读到 80 个（VM 静默算错），
+                        // 上界超出数组长度时还会因越界读到 undefined 而变成 NaN。
+                        optBody = optBody.replace(new RegExp(`${loopVarName}\\s*=\\s*\\(?\\s*${loopVarName}\\s*\\+\\s*1\\s*\\)?\\s*;`), '');
                         optBody = vm._optimizeJitASrc(optBody);
+                        // 兜底护栏：剥离之后若循环体仍在写循环变量（写法没见过），
+                        // 宁可放弃展开也不要生成错误代码。展开是性能优化，正确性优先。
+                        const bodyWritesLoopVar = new RegExp(`(^|[^\\w$.])${loopVarName}\\s*=[^=]`).test(optBody);
                         const bodyRefsLoopVar = loopVarWordRe.test(optBody);
                         if (!bodyRefsLoopVar) {
                             let factor = 4;
@@ -423,7 +434,7 @@ function _compileLeafFunction(vm, closure) {
                                 src += `${varDecl2}for(;${loopVarName}<${loopLimit};${loopVarName}++){${optBody}}`;
                                 declaredLocals.add(li);
                             }
-                        } else if (loopLimit >= 4 && loopLimit % 2 === 0) {
+                        } else if (loopLimit >= 4 && loopLimit % 2 === 0 && !bodyWritesLoopVar) {
                             const tmpVar = loopVarName + 'x';
                             const body2 = optBody.replace(loopVarWordReGlobal, tmpVar);
                             const varDecl3 = declaredLocals.has(li) ? '' : `var ${loopVarName}=0;`;
@@ -464,6 +475,8 @@ function _compileLeafFunction(vm, closure) {
                     let innerBody = inner.bodySrc;
                     innerBody = innerBody.replace(new RegExp(`\\b${innerVar}\\+\\+;`, 'g'), '');
                     innerBody = innerBody.replace(new RegExp(`\\b${innerVar}\\+=${innerInc};`, 'g'), '');
+                    // 计数器第三种写法 `v=(v+1);` 也要剥离，否则展开后每轮前进 5 而非 4。
+                    innerBody = innerBody.replace(new RegExp(`\\b${innerVar}\\s*=\\s*\\(?\\s*${innerVar}\\s*\\+\\s*1\\s*\\)?\\s*;`, 'g'), '');
                     if (innerInc === 1 && typeof innerLimit === 'number' && innerLimit >= 8 && !innerBody.includes('for(') && !innerBody.includes('if(')) {
                         const bodyRefsInnerVar = new RegExp('\\b' + innerVar + '\\b').test(innerBody);
                         if (!bodyRefsInnerVar) {
@@ -1893,6 +1906,8 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                     let innerBody = inner.bodySrc;
                     innerBody = innerBody.replace(new RegExp(`\\b${innerVar}\\+\\+;`, 'g'), '');
                     innerBody = innerBody.replace(new RegExp(`\\b${innerVar}\\+=${innerInc};`, 'g'), '');
+                    // 计数器第三种写法 `v=(v+1);` 也要剥离，否则展开后每轮前进 5 而非 4。
+                    innerBody = innerBody.replace(new RegExp(`\\b${innerVar}\\s*=\\s*\\(?\\s*${innerVar}\\s*\\+\\s*1\\s*\\)?\\s*;`, 'g'), '');
                     if (innerInc === 1 && typeof innerLimit === 'number' && innerLimit >= 8 && !innerBody.includes('for(') && !innerBody.includes('if(')) {
                         const bodyRefsInnerVar = new RegExp('\\b' + innerVar + '\\b').test(innerBody);
                         if (!bodyRefsInnerVar) {
@@ -1908,7 +1923,10 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                             } else {
                                 bodySrc += `for(;${innerVar}<${innerLimit};${innerVar}+=${innerInc}){${innerBody}}`;
                             }
-                        } else if (innerLimit >= 4 && innerLimit % 2 === 0) {
+                        } else if (innerLimit >= 4 && innerLimit % 2 === 0
+                            && !new RegExp(`(^|[^\\w$.])${innerVar}\\s*=[^=]`).test(innerBody)) {
+                            // 末尾这个条件同 _compileLeafFunction 的护栏：循环体若仍在自增 innerVar，
+                            // 展开后会双重递进，宁可不展开。
                             const tmpVar = innerVar + 'x';
                             const body2 = innerBody.replace(new RegExp('\\b' + innerVar + '\\b', 'g'), tmpVar);
                             if (innerLimit % 4 === 0 && innerLimit >= 8) {

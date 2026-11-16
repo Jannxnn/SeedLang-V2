@@ -1,0 +1,78 @@
+// =============================================================================
+// physics2d_ascii.seed —— 终端 ASCII 动画（解释器 / 可选 VM）
+// -----------------------------------------------------------------------------
+//   node dist/cli.js examples/clc/physics2d_ascii.seed
+//
+// ⚠️ 不要给这个文件加 --compile-c：渲染函数里同时有字符串与浮点局部变量，
+//   CLC 的「整数数组编码快路径」会把它们一律声明成 int，生成的 C 编不过。
+//   原生图形窗口请用 examples/clc/physics2d_win32.seed。
+// =============================================================================
+
+import "physics2d"
+
+// 世界 120x88 → 60x22 字符，每格 2x4 世界单位
+fn renderFrame(caption) {
+    print("+--- " + caption + " ---")
+    gRow = 0
+    while gRow < 22 {
+        gLine = ""
+        gCol = 0
+        while gCol < 60 {
+            gCh = " "
+            gWX = gCol * 2.0 + 1.0
+            gWY = gRow * 4.0 + 2.0
+            gBi = 0
+            while gBi < wDiag[7] {
+                if bType[gBi] == 0 {
+                    gDDX = gWX - bX[gBi]
+                    gDDY = gWY - bY[gBi]
+                    if gDDX * gDDX + gDDY * gDDY <= bR[gBi] * bR[gBi] { gCh = "O" }
+                } else {
+                    gC = cos(bA[gBi])
+                    gS = sin(bA[gBi])
+                    gRX = gWX - bX[gBi]
+                    gRY = gWY - bY[gBi]
+                    gLX = gRX * gC + gRY * gS
+                    gLY = 0.0 - gRX * gS + gRY * gC
+                    if gLX * gLX <= bHW[gBi] * bHW[gBi] and gLY * gLY <= bHH[gBi] * bHH[gBi] {
+                        gCh = "#"
+                        if bIM[gBi] == 0.0 { gCh = "=" }
+                    }
+                }
+                gBi = gBi + 1
+            }
+            gLine = gLine + gCh
+            gCol = gCol + 1
+        }
+        print(gLine)
+        gRow = gRow + 1
+    }
+    return 0
+}
+
+worldInit()
+sceneReset()
+addBox(60.0 100.0 60.0 4.0 0.0 0.0 0.1 0.8 0)
+addBox(2.0 50.0 2.0 50.0 0.0 0.0 0.1 0.8 0)
+addBox(118.0 50.0 2.0 50.0 0.0 0.0 0.1 0.8 0)
+addBox(48.0 58.0 28.0 3.0 0.28 0.0 0.1 0.7 0)
+addBox(88.0 76.0 22.0 3.0 -0.32 0.0 0.1 0.7 0)
+addCircle(20.0 12.0 4.0 1.0 0.4 0.5 1)
+addCircle(30.0 8.0 4.0 1.0 0.4 0.5 1)
+addCircle(40.0 14.0 4.0 1.0 0.4 0.5 1)
+addCircle(50.0 8.0 4.0 1.0 0.4 0.5 1)
+addCircle(60.0 12.0 4.0 1.0 0.4 0.5 1)
+addCircle(70.0 8.0 4.0 1.0 0.4 0.5 1)
+addCircle(80.0 14.0 4.0 1.0 0.4 0.5 1)
+addCircle(90.0 8.0 4.0 1.0 0.4 0.5 1)
+
+print("=== SeedLang physics2d :: ASCII animation ===")
+gF = 0
+while gF < 160 {
+    step()
+    if gF % 20 == 0 {
+        renderFrame("frame " + str(gF) + " / contacts " + str(contactCount()))
+    }
+    gF = gF + 1
+}
+print("=== done ===")

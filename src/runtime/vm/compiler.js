@@ -232,7 +232,19 @@ class Compiler {
     _peephole() {
         const code = this.code;
         const len = code.length;
-        for (let i = 0; i < len - 3; i++) {
+        /**
+         * 只在**指令起始位置**做替换。
+         *
+         * 字节码是「操作码 + 操作数」混排的扁平数组，操作数完全可能等于某个操作码的编号
+         * （典型：全局变量槽位 20 == OP.ADD）。逐字节扫描会把这种操作数误当成操作码：
+         * `GET_GLOBAL 20; RETURN` 里的 20 命中 `20 && 64` 规则被改写成 146，
+         * 变成 `GET_GLOBAL 146`，VM 读到越界槽位后静默返回 undefined。
+         * 边界信息缺失时直接放弃优化——错的字节码比慢的字节码危险得多。
+         */
+        const starts = this._opStarts;
+        if (!starts || starts.size === 0) return;
+        for (let i = 0; i < len - 6; i++) {
+            if (!starts.has(i)) continue;
             if (code[i] === 94 && code[i + 3] === 61 && code[i + 5] === 91) {
                 const li = code[i + 1];
                 const ci = code[i + 2];
@@ -248,11 +260,13 @@ class Compiler {
             }
         }
         for (let i = 0; i < len - 1; i++) {
+            if (!starts.has(i)) continue;
             if (code[i] === 20 && code[i + 1] === 64) {
                 code[i] = 146;
             }
         }
         for (let i = 0; i < len - 3; i++) {
+            if (!starts.has(i)) continue;
             if (code[i] === 142 && code[i + 3] === 118) {
                 code[i] = 148;
                 code[i + 3] = 0;
@@ -375,17 +389,25 @@ class Compiler {
      * **不处理**的两类（保持原行为）：
      *   - `import "<文件>" as m`（命名空间绑定）—— 仍走运行期 IMPORT 操作码；
      *   - `import <名字>`（命名内置模块，如 `parallel`）—— 文件不存在，不展开。
+     *
+     * 路径解析：**源文件目录优先，cwd 兜底**（与解释器 `resolveModulePath`、CLC
+     * `resolveImportPath`、运行期 `import_policy.js` 同口径）。此前只按进程 cwd 解析，
+     * 于是 `node dist/cli.js --vm examples/clc/physics2d_demo.seed` 里的
+     * `import "physics2d"` 找不到 `examples/clc/physics2d.seed`，退化成运行期 IMPORT：
+     * 子 VM 里编译出的函数带着子 VM 的全局槽位号，在主 VM 执行时全部读到 null ——
+     * 不报错、只输出一堆 0。
      */
-    _inlineFileImports(ast) {
+    _inlineFileImports(ast, sourcePath) {
         if (!ast || !Array.isArray(ast.body)) return;
         const fs = require('fs');
-        const path = require('path');
         const seen = new Set();
         const out = [];
-        const walk = (stmts) => {
+        // basePath = 当前这层语句所属的文件：模块内部的嵌套 import 相对**模块自己**解析，
+        // 而不是相对最外层脚本或 cwd。
+        const walk = (stmts, basePath) => {
             for (const s of stmts) {
                 if (s && (s.type === 'import' || s.type === 'Import') && !s.importMacros && !s.alias) {
-                    const file = this._resolveImportFile(s.moduleName || s.module);
+                    const file = this._resolveImportFile(s.moduleName || s.module, basePath);
                     if (file) {
                         if (seen.has(file)) continue;      // 菱形依赖：只内联一次
                         seen.add(file);
@@ -395,7 +417,7 @@ class Compiler {
                         } catch (e) {
                             modAst = null;
                         }
-                        if (modAst && Array.isArray(modAst.body)) walk(modAst.body);
+                        if (modAst && Array.isArray(modAst.body)) walk(modAst.body, file);
                         continue;                          // 丢掉 import 语句本身
                     }
                     // 文件不存在（命名内置模块 / 路径写错）：保留语句，交给运行期报错。
@@ -403,30 +425,52 @@ class Compiler {
                 out.push(s);
             }
         };
-        walk(ast.body);
+        walk(ast.body, sourcePath);
         ast.body = out;
     }
-    /** 解析 `import` 指向的**文件**；不是文件（命名内置模块 / 找不到）返回 null。 */
-    _resolveImportFile(moduleName) {
+    /**
+     * 解析 `import` 指向的**文件**；不是文件（命名内置模块 / 找不到）返回 null。
+     * 源文件目录优先、cwd 兜底；原路径优先，其次补 `.seed`。
+     */
+    _resolveImportFile(moduleName, sourcePath) {
         if (typeof moduleName !== 'string' || !moduleName) return null;
         const fs = require('fs');
         const path = require('path');
-        let modulePath = moduleName;
-        if (!path.isAbsolute(modulePath)) modulePath = path.resolve(process.cwd(), modulePath);
-        if (fs.existsSync(modulePath)) return modulePath;
-        const seedPath = modulePath + '.seed';
-        if (fs.existsSync(seedPath)) return seedPath;
+        const bases = [];
+        if (path.isAbsolute(moduleName)) {
+            bases.push(moduleName);
+        } else {
+            if (typeof sourcePath === 'string' && sourcePath) {
+                bases.push(path.resolve(path.dirname(path.resolve(sourcePath)), moduleName));
+            }
+            const fromCwd = path.resolve(process.cwd(), moduleName);
+            if (!bases.includes(fromCwd)) bases.push(fromCwd);
+        }
+        for (const base of bases) {
+            for (const p of [base, base + '.seed']) {
+                try {
+                    if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+                } catch (e) {
+                    // 权限 / 竞态：继续尝试下一个候选
+                }
+            }
+        }
         return null;
     }
-    compile(ast) {
+    compile(ast, compileOptions = {}) {
         /**
          * 普通 `import "<文件>"` 先**在编译期内联**掉，必须早于本函数里所有
          * 依赖 `ast.body` 的步骤（尤其 `_bodyRef` 的赋值与 `_seedTopLevelGlobals`），
          * 否则模块里的顶层定义不会被登记成全局、且 `_bodyRef` 会指向旧数组。
          * 见 `_inlineFileImports`。
          */
-        this._inlineFileImports(ast);
+        this._inlineFileImports(ast, compileOptions && compileOptions.sourcePath);
         this.code = [];
+        // 指令起始位置集合：字节码是「操作码+操作数」混排的扁平数组，
+        // peephole 若逐字节扫描，会把恰好等于某个操作码编号的**操作数**当成操作码
+        // （已复现：全局槽位 20 与 ADD 同号，`GET_GLOBAL 20; RETURN` 被改成
+        // `GET_GLOBAL 146; RETURN`，VM 静默返回 undefined）。见 _peephole。
+        this._opStarts = new Set();
         this.consts = [];
         this.vars = {};
         this.varCount = 0;
@@ -803,12 +847,14 @@ class Compiler {
             const savedFunctionOrder = this._currentFunctionTopLevelOrder;
             this._currentFunctionTopLevelOrder = Number.isFinite(this._currentTopLevelStmtIndex) ? this._currentTopLevelStmtIndex : null;
             const savedCode = this.code;
+            const savedOpStarts = this._opStarts;
             const savedVars = this.vars;
             const savedVarCount = this.varCount;
             const savedConsts = this.consts;
             const savedCurrentFuncConst = this.currentFuncConst;
             
             this.code = [];
+            this._opStarts = new Set();
             this.locals = [{}];
             this.localCount = 0;
             this.vars = {};
@@ -861,6 +907,7 @@ class Compiler {
             this.localCount = savedLocalCount;
             this._currentFunctionTopLevelOrder = savedFunctionOrder;
             this.code = savedCode;
+            this._opStarts = savedOpStarts;
             this.vars = savedVars;
             this.varCount = savedVarCount;
             this.consts = savedConsts;
@@ -1735,31 +1782,23 @@ class Compiler {
                 }
                 if ((node.callee.type === 'identifier' || node.callee.type === 'id' || node.callee.type === 'Identifier') && node.callee.name === 'pop' && node.args.length === 1) {
                     this.expr(node.args[0]);
-                    this.code.push(OP.CALL_BUILTIN);
-                    this.code.push(this.const('pop'));
-                    this.code.push(1);
+                    this.emit(OP.CALL_BUILTIN, this.const('pop'), 1);
                     break;
                 }
                 if ((node.callee.type === 'identifier' || node.callee.type === 'id' || node.callee.type === 'Identifier') && node.callee.name === 'shift' && node.args.length === 1) {
                     this.expr(node.args[0]);
-                    this.code.push(OP.CALL_BUILTIN);
-                    this.code.push(this.const('shift'));
-                    this.code.push(1);
+                    this.emit(OP.CALL_BUILTIN, this.const('shift'), 1);
                     break;
                 }
                 if ((node.callee.type === 'identifier' || node.callee.type === 'id' || node.callee.type === 'Identifier') && node.callee.name === 'reserve' && node.args.length === 2) {
                     this.expr(node.args[0]);
                     this.expr(node.args[1]);
-                    this.code.push(OP.CALL_BUILTIN);
-                    this.code.push(this.const('reserve'));
-                    this.code.push(2);
+                    this.emit(OP.CALL_BUILTIN, this.const('reserve'), 2);
                     break;
                 }
                 if ((node.callee.type === 'identifier' || node.callee.type === 'id' || node.callee.type === 'Identifier') && node.callee.name === 'withCapacity' && node.args.length === 1) {
                     this.expr(node.args[0]);
-                    this.code.push(OP.CALL_BUILTIN);
-                    this.code.push(this.const('withCapacity'));
-                    this.code.push(1);
+                    this.emit(OP.CALL_BUILTIN, this.const('withCapacity'), 1);
                     break;
                 }
                 if (node.args.length === 1 && node.args[0].type === 'number' && (node.callee.type === 'identifier' || node.callee.type === 'id' || node.callee.type === 'Identifier')) {
@@ -2162,40 +2201,6 @@ class Compiler {
     
     _collectLocalVars(node, localScope, localCount, rootNode = node) {
         if (!node || typeof node !== 'object') return localCount;
-        const selfUpdatingAssignCache = this._selfUpdatingAssignCache || (this._selfUpdatingAssignCache = new WeakMap());
-        const hasSelfUpdatingAssignInCurrentFunction = (name) => {
-            if (!name || !rootNode || typeof rootNode !== 'object') return false;
-            let byName = selfUpdatingAssignCache.get(rootNode);
-            if (!byName) {
-                byName = new Map();
-                selfUpdatingAssignCache.set(rootNode, byName);
-            }
-            if (byName.has(name)) return !!byName.get(name);
-            const walk = (n) => {
-                if (!n || typeof n !== 'object') return false;
-                const t = n.type;
-                if ((t === 'expr' && n.expr?.type === 'assign' && n.expr.left?.name === name && this._containsIdentifier(n.expr.right, name)) ||
-                    (t === 'assign' && n.left?.name === name && this._containsIdentifier(n.right, name)) ||
-                    (t === 'Action' && n.action === 'expr' && n.target?.type === 'Assignment' && n.target.target?.name === name && this._containsIdentifier(n.target.value || n.target.right, name))) {
-                    return true;
-                }
-                for (const key in n) {
-                    if (key === 'type') continue;
-                    const v = n[key];
-                    if (Array.isArray(v)) {
-                        for (const item of v) {
-                            if (walk(item)) return true;
-                        }
-                    } else if (v && typeof v === 'object') {
-                        if (walk(v)) return true;
-                    }
-                }
-                return false;
-            };
-            const found = walk(rootNode);
-            byName.set(name, found);
-            return found;
-        };
         const hasVisibleGlobal = (name) => {
             if (!(name && this.globalVars && this.globalVars.has(name))) return false;
             const fnOrder = Number.isFinite(this._currentFunctionTopLevelOrder) ? this._currentFunctionTopLevelOrder : null;
@@ -2224,9 +2229,15 @@ class Compiler {
                 // but keep direct global updates for non-function globals.
                 const isKnownFunctionName = !!(this.funcASTs && this.funcASTs[name]);
                 if (isKnownFunctionName && !this._containsIdentifier(rhs, name)) return true;
-                // Also allow local temps that have an in-function self-updating pattern,
-                // e.g. `sum = 0` followed by `sum = sum + x`.
-                if (!this._containsIdentifier(rhs, name) && hasSelfUpdatingAssignInCurrentFunction(name)) return true;
+                // [2026-11-16] 这里原来还有一条「同名自增模式就当局部临时量」的捷径：
+                //   sum = 0  ...  sum = sum + x   -> 局部
+                // 它会把**模块级全局**误判成函数局部。实测 examples/clc/physics2d.seed：
+                //   collideBoxBox 里 `satNX = 0.0` + `satNX = 0.0 - satNX` 触发该捷径，
+                //   satNX/satNY 变成 collideBoxBox 的局部槽位，而 satTest 写的是全局 ——
+                //   于是 SAT 选出来的法向退回 (0,0)，盒子互相穿透、不下落也不接触。
+                // 顶部声明过的名字在解释器与 CLC 里都是**文件级全局**，函数之间必须共享；
+                // 局部化就等于静默给错值。性能让位于语义，这条捷径删掉。
+                // 仍然保留的差别只有「全局函数名可被同名临时量遮蔽」这一条，见上。
                 return false;
             }
             return true;
@@ -4891,6 +4902,7 @@ class Compiler {
     }
     
     emit(op, arg, arg2, arg3, arg4) {
+        this._opStarts.add(this.code.length);
         this.code.push(op);
         if (arg !== undefined) this.code.push(arg);
         if (arg2 !== undefined) this.code.push(arg2);

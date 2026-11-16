@@ -129,10 +129,24 @@ export class Interpreter {
    * CLC 的 `seen` 去重：同一模块只执行一次。
    */
   private moduleCache: Map<string, Map<string, SeedValue>> = new Map();
+  /**
+   * 当前正在执行的文件路径。`import "<相对路径>"` 优先相对**它**解析。
+   *
+   * 此前只按进程 cwd 解析，于是同一份脚本在不同目录启动会得到不同的 import 结果：
+   * `node dist/cli.js examples/clc/demo.seed` 里 `import "physics2d"` 找不到
+   * `examples/clc/physics2d.seed`（而被拼成 `<cwd>/physics2d.seed`）。
+   * 源文件目录优先、cwd 兜底。三条执行路径（解释器 / CLC / VM）现在同一口径：
+   * CLC 见 `cli.ts` 的 `resolveImportPath`，VM 见 `vm/import_policy.js` 的
+   * `buildFileModuleCandidates`。
+   */
+  private sourcePath: string | null = null;
 
-  constructor(opts?: { mirrorPrintToConsole?: boolean }) {
+  constructor(opts?: { mirrorPrintToConsole?: boolean; sourcePath?: string }) {
     if (opts && opts.mirrorPrintToConsole === false) {
       this.mirrorPrintToConsole = false;
+    }
+    if (opts && opts.sourcePath) {
+      this.sourcePath = opts.sourcePath;
     }
     this.globals = new Environment();
     this.environment = this.globals;
@@ -171,6 +185,23 @@ export class Interpreter {
         if (arr.type !== 'array') throw new RuntimeError('push() requires array');
         arr.value.push(item);
         return arr;
+      }
+    });
+
+    /**
+     * `forEach` —— 之前**根本没有**这个内置（CLC 有 `methodProp === 'forEach'` 分支）。
+     * `arr.forEach(f)` 在解释器里报 `Undefined variable: forEach`。
+     * 返回值按规范为 null（CLC 侧生成 `(sl_arr_forEach(...), 0)`）。
+     */
+    this.globals.define('forEach', {
+      type: 'function',
+      value: (arr: SeedValue, fn: SeedValue) => {
+        if (arr.type !== 'array') throw new RuntimeError('forEach() requires array');
+        if (fn.type !== 'function') throw new RuntimeError('forEach() requires function');
+        for (const item of arr.value) {
+          fn.value(item);
+        }
+        return { type: 'null', value: null } as SeedValue;
       }
     });
 
@@ -404,19 +435,37 @@ export class Interpreter {
       }
     });
 
+    /**
+     * `reduce` —— 同时接受两种实参顺序：
+     *   函数式 `reduce(arr, init, fn)`（历史写法，CLC 的 `sl_arr_reduce` 也是这个顺序）
+     *   方法式 `arr.reduce(fn)` / `arr.reduce(fn, init)`（规范里的写法，JS 同款）
+     *
+     * 原先只认函数式，方法式传到第二个参数就报
+     * `reduce() expects argument order: reduce(arr init fn)`。
+     * 用实参类型区分：第二个是函数、且第三个不是函数 → 方法式。
+     */
     this.globals.define('reduce', {
       type: 'function',
-      value: (arr: SeedValue, init: SeedValue, fn?: SeedValue) => {
+      value: (arr: SeedValue, a2?: SeedValue, a3?: SeedValue) => {
         if (arr.type !== 'array') throw new RuntimeError('reduce() requires array');
-        const initIsFn = init?.type === 'function';
-        const fnIsFn = fn?.type === 'function';
-        if (initIsFn && !fnIsFn) throw new RuntimeError('reduce() expects argument order: reduce(arr init fn)');
-        if (!fnIsFn) throw new RuntimeError('reduce() requires function as third argument');
-        let acc = init ?? arr.value[0];
-        const startIndex = init !== undefined ? 0 : 1;
-        for (let i = startIndex; i < arr.value.length; i++) {
-          acc = fn!.value(acc, arr.value[i]);
+        let fn: SeedValue | undefined;
+        let init: SeedValue | undefined;
+        if (a2 && a2.type === 'function' && (!a3 || a3.type !== 'function')) {
+          fn = a2;
+          init = a3;
+        } else if (a3 && a3.type === 'function') {
+          init = a2;
+          fn = a3;
         }
+        if (!fn) throw new RuntimeError('reduce() requires a function (reduce(arr init fn) or arr.reduce(fn init))');
+        if (init === undefined) {
+          if (arr.value.length === 0) return { type: 'null', value: null } as SeedValue;
+          let acc0 = arr.value[0];
+          for (let i = 1; i < arr.value.length; i++) acc0 = fn.value(acc0, arr.value[i]);
+          return acc0;
+        }
+        let acc = init;
+        for (let i = 0; i < arr.value.length; i++) acc = fn.value(acc, arr.value[i]);
         return acc;
       }
     });
@@ -3215,37 +3264,65 @@ export class Interpreter {
     return { type: 'null', value: null };
   }
 
+  /**
+   * `try / catch / finally`。
+   *
+   * 两处语义细节都是实测踩出来的：
+   *
+   * 1. **控制流信号不是错误**。return / break / continue / yield 在解释器里靠抛信号实现，
+   *    不能被 catch 当异常吞掉，必须原样向上传播。缺陷实录（修复前）：
+   *      fn f(x) { try { if x > 0 { throw "p" } return "ok" } catch(e) { return "caught:" + e } }
+   *      f(-1) 本应返回 "ok"，实际返回 "caught:[object Object]"。
+   *
+   * 2. **finally 之前根本没被执行**（`finallyBlock` 字段解析了却无人读取）。
+   *    实测 `try { throw "boom" } catch(e) { print("caught") } finally { print("finally") }`
+   *    只打印 `caught`。现在按 JS 语义：finally 一定跑；finally 自己抛出的
+   *    return / throw 覆盖挂起的那个，否则挂起的信号（含 return / break）在 finally 之后重放。
+   */
   private executeTry(tryStmt: TryStatement): SeedValue {
+    let result: SeedValue = { type: 'null', value: null };
+    let pending: any = null;
+    let hasPending = false;
+
     try {
-      let result: SeedValue = { type: 'null', value: null };
-      for (const stmt of tryStmt.body) {
-        result = this.executeStatement(stmt);
-      }
-      return result;
-    } catch (e) {
-      // 控制流信号**不是错误**：return / break / continue / yield 在 try 块内必须原样
-      // 向上传播，否则会被 catch 吞掉。缺陷实录（修复前）：
-      //   fn f(x) { try { if x > 0 { throw "p" } return "ok" } catch(e) { return "caught:" + e } }
-      //   f(-1) 本应返回 "ok"，实际返回 "caught:[object Object]" —— return 被当成异常捕获。
-      if (e instanceof ReturnSignal || e instanceof BreakException
-          || e instanceof ContinueException || e instanceof YieldSignal) {
-        throw e;
-      }
-      if (tryStmt.catchClause) {
-        if (tryStmt.catchClause.param) {
-          this.environment.define(tryStmt.catchClause.param, {
-            type: 'string',
-            value: e instanceof Error ? e.message : String(e)
-          });
-        }
-        let result: SeedValue = { type: 'null', value: null };
-        for (const stmt of tryStmt.catchClause.body) {
+      try {
+        for (const stmt of tryStmt.body) {
           result = this.executeStatement(stmt);
         }
-        return result;
+      } catch (e) {
+        if (e instanceof ReturnSignal || e instanceof BreakException
+            || e instanceof ContinueException || e instanceof YieldSignal) {
+          throw e;
+        }
+        if (tryStmt.catchClause) {
+          if (tryStmt.catchClause.param) {
+            this.environment.define(tryStmt.catchClause.param, {
+              type: 'string',
+              value: e instanceof Error ? e.message : String(e)
+            });
+          }
+          for (const stmt of tryStmt.catchClause.body) {
+            result = this.executeStatement(stmt);
+          }
+        } else {
+          throw e;
+        }
       }
-      throw e;
+    } catch (e) {
+      // 挂起：可能是错误，也可能是 return / break / continue —— finally 之后原样重放
+      pending = e;
+      hasPending = true;
+    } finally {
+      // finally 自身若抛信号（含 return），自然覆盖挂起的那个：这里不 catch 包住
+      if (tryStmt.finallyBlock) {
+        for (const stmt of tryStmt.finallyBlock) {
+          this.executeStatement(stmt);
+        }
+      }
     }
+
+    if (hasPending) throw pending;
+    return result;
   }
 
   private executeSwitch(switchStmt: SwitchStatement): SeedValue {
@@ -3724,16 +3801,25 @@ export class Interpreter {
     return { type: 'null', value: null };
   }
 
-  /** 把模块路径解析成磁盘上的真实文件：原路径优先，其次补 `.seed`。找不到返回 null。 */
+  /** 把模块路径解析成磁盘上的真实文件：源文件目录优先，cwd 兜底；原路径优先，其次补 `.seed`。 */
   private resolveModulePath(moduleName: string): string | null {
     const fs = require('fs');
     const path = require('path');
-    const abs = path.isAbsolute(moduleName) ? moduleName : path.resolve(moduleName);
-    try {
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) return abs;
-      if (fs.existsSync(abs + '.seed')) return abs + '.seed';
-    } catch (e) {
-      return null;
+    const candidates: string[] = [];
+    if (path.isAbsolute(moduleName)) {
+      candidates.push(moduleName);
+    } else {
+      if (this.sourcePath) candidates.push(path.resolve(path.dirname(this.sourcePath), moduleName));
+      candidates.push(path.resolve(moduleName));
+    }
+    for (const base of candidates) {
+      for (const p of [base, base + '.seed']) {
+        try {
+          if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+        } catch (e) {
+          // 继续尝试下一个候选
+        }
+      }
     }
     return null;
   }
@@ -3755,13 +3841,17 @@ export class Interpreter {
     const globalsBefore = new Set(this.globals.getAll().keys());
     const moduleEnv = new Environment(this.globals);
     const previousEnv = this.environment;
+    const previousSourcePath = this.sourcePath;
     this.environment = moduleEnv;
+    // 模块内部的 import 相对**模块自己**解析
+    this.sourcePath = resolvedPath;
     try {
       for (const stmt of program.statements) {
         this.executeStatement(stmt);
       }
     } finally {
       this.environment = previousEnv;
+      this.sourcePath = previousSourcePath;
     }
 
     const exports = new Map<string, SeedValue>();
@@ -4130,28 +4220,40 @@ export class Interpreter {
     
     for (const case_ of match.cases) {
       const bindings = this.matchPattern(case_.pattern, value);
-      if (bindings !== null) {
-        if (case_.guard) {
-          const guardResult = this.evaluate(case_.guard);
-          if (!this.isTruthy(guardResult)) {
-            continue;
-          }
-        }
-        
-        const previousEnv = this.environment;
-        this.environment = new Environment(this.environment);
-        
+      if (bindings === null) {
+        continue;
+      }
+
+      // 绑定必须**先**进环境，守卫才看得见它们。
+      // 缺陷实录（修复前）：守卫在 `new Environment` 之前求值，于是
+      //   match p { {x, y} if x > 3 => "big" _ => "small" }
+      // 报 `Undefined`——`x` 还不存在。CLC 侧一直是对的。
+      const previousEnv = this.environment;
+      this.environment = new Environment(this.environment);
+
+      try {
         for (const [name, boundValue] of Object.entries(bindings)) {
           this.environment.define(name, boundValue as SeedValue);
         }
-        
+
+        if (case_.guard) {
+          const guardResult = this.evaluate(case_.guard);
+          if (!this.isTruthy(guardResult)) {
+            this.environment = previousEnv;
+            continue;
+          }
+        }
+
         let result: SeedValue = { type: 'null', value: null };
         for (const stmt of case_.body) {
           result = this.executeStatement(stmt);
         }
-        
         this.environment = previousEnv;
         return result;
+      } catch (e) {
+        // 分支体里的 return / break / throw 以信号形式抛出，环境必须复位再继续传播
+        this.environment = previousEnv;
+        throw e;
       }
     }
     
@@ -4191,24 +4293,38 @@ export class Interpreter {
         }
         return null;
         
-      case 'array':
+      case 'array': {
         if (value.type !== 'array') return null;
         const arr = value.value as SeedValue[];
-        if (arr.length !== pattern.elements.length) return null;
-        
+        // `[a, ...rest]` 是「至少 len 个」而不是「恰好 len 个」。
+        // 修复前写死 `!==`，于是多一个元素就静默落到默认分支（探针打 0 不报错）。
+        if (pattern.rest) {
+          if (arr.length < pattern.elements.length) return null;
+        } else if (arr.length !== pattern.elements.length) {
+          return null;
+        }
+
         const bindings: Record<string, SeedValue> = {};
         for (let i = 0; i < pattern.elements.length; i++) {
           const result = this.matchPattern(pattern.elements[i], arr[i]);
           if (result === null) return null;
           Object.assign(bindings, result);
         }
+        if (pattern.rest) {
+          bindings[pattern.rest] = { type: 'array', value: arr.slice(pattern.elements.length) };
+        }
         return bindings;
-        
-      case 'object':
+      }
+
+      case 'object': {
         if (value.type !== 'object') return null;
-        const obj = value.value as Map<string, SeedValue>;
+        // 解释器的对象值长这样：{ type: 'object', value: null, properties: Map }
+        // —— 属性在 `.properties` 上，`.value` 是 null。
+        // 修复前这里取 `value.value as Map` 然后 `.get(...)`，实测
+        // `Runtime Error: Cannot read properties of null (reading 'get')`。
+        const obj = (value.properties || new Map()) as Map<string, SeedValue>;
         const objBindings: Record<string, SeedValue> = {};
-        
+
         for (const prop of pattern.properties) {
           const propValue = obj.get(prop.key);
           if (propValue === undefined) {
@@ -4231,24 +4347,56 @@ export class Interpreter {
               restObj.set(key, val);
             }
           }
-          objBindings[pattern.rest] = { type: 'object', value: restObj };
+          // 与 evaluateObject 一致：属性在 properties 上，value 为 null
+          objBindings[pattern.rest] = { type: 'object', value: null, properties: restObj };
         }
         
         return objBindings;
-        
-      case 'type':
-        const typeName = this.getTypeName(value.value);
-        if (typeName === pattern.typeName || value.type === pattern.typeName) {
+      }
+
+      case 'type': {
+        if (this.typeNameMatches(pattern.typeName, value)) {
           if (pattern.pattern) {
             return this.matchPattern(pattern.pattern, value);
           }
           return {};
         }
         return null;
-        
+      }
+
       default:
         return null;
     }
+  }
+
+  /**
+   * 类型模式（`n is int`）的名字解析。
+   *
+   * 修复前只做两件事：`getTypeName(value.value) === typeName` 和
+   * `value.type === typeName`。于是 `n is int` 恒不匹配（运行时类型名是 `number`），
+   * 整个分支被跳过、静默落到默认分支。别名集合与 CLC 侧
+   * （`src/cli.ts` 的 `compileMatchPattern`）保持一致，避免两条后端语义漂移。
+   */
+  private typeNameMatches(typeName: string, value: SeedValue): boolean {
+    const t = String(typeName || '').toLowerCase();
+    const numeric = ['int', 'integer', 'number', 'num', 'long', 'float', 'double', 'i32', 'i64', 'f64'];
+    const stringy = ['string', 'str', 'text', 'char'];
+    const boolean = ['bool', 'boolean'];
+    const arrays = ['array', 'list'];
+    const objects = ['object', 'map', 'dict'];
+    const callables = ['function', 'fn', 'func'];
+
+    if (numeric.includes(t)) return value.type === 'number';
+    if (stringy.includes(t)) return value.type === 'string';
+    if (boolean.includes(t)) return value.type === 'boolean';
+    if (arrays.includes(t)) return value.type === 'array';
+    if (objects.includes(t)) return value.type === 'object' || value.type === 'map';
+    if (callables.includes(t)) return value.type === 'function' || value.type === 'genericFunction';
+    if (t === 'null' || t === 'nil') return value.type === 'null' || value.type === 'undefined';
+    if (t === 'any' || t === 'unknown') return true;
+
+    // 未收录的名字退回字面比较（保持原来的行为，不擅自扩大匹配面）
+    return value.type === typeName || this.getTypeName(value.value) === typeName;
   }
 
   private getTypeName(value: any): string {
@@ -4322,6 +4470,45 @@ export class Interpreter {
   }
 
   private evaluateCall(call: CallExpression): SeedValue {
+    /**
+     * **方法式内置调用**：`arr.map(f)` / `s.upper()` / `arr.join("-")`。
+     *
+     * 解释器原先只有函数式写法（`map(arr, f)`）：`.map(...)` 先求值成
+     * `Member` → `null`，再 `Cannot call non-function: null`。
+     * 但 `docs/LANGUAGE_SPEC_REFACTOR_DRAFT.md` 的数组方法表（map/filter/reduce/
+     * find/findIndex/every/some/forEach/...）写的是方法式，CLC 也一直按方法式生成
+     * （见 `src/cli.ts` 的 `methodProp === 'map'` 等分支）——**默认后端反而是坏的**。
+     *
+     * 实现：接收者是数组/字符串时，把方法名当内置函数查全局表，接收者作为第一个实参。
+     * 这样两套写法共享同一份实现，不会各自漂移。
+     */
+    const calleeNode: any = call.callee;
+    if (calleeNode && calleeNode.type === 'Member' && !calleeNode.computed) {
+      const methodName = typeof calleeNode.property === 'string'
+        ? calleeNode.property
+        : (calleeNode.property?.name || '');
+      if (methodName) {
+        const receiver = this.evaluate(calleeNode.object);
+        if (receiver.type === 'array' || receiver.type === 'string') {
+          const builtin = this.globals.has(methodName) ? this.globals.get(methodName) : null;
+          if (builtin && builtin.type === 'function') {
+            const methodArgs = call.args.map(arg => this.evaluate(arg));
+            try {
+              const result = builtin.value(receiver, ...methodArgs);
+              if (result instanceof Promise) {
+                return { type: 'promise' as const, value: result };
+              }
+              return result as SeedValue;
+            } catch (e) {
+              if (e instanceof ReturnSignal) return e.value;
+              throw e;
+            }
+          }
+          throw new RuntimeError(`${receiver.type} has no method '${methodName}'`);
+        }
+      }
+    }
+
     const callee = this.evaluate(call.callee);
     const args = call.args.map(arg => this.evaluate(arg));
 
@@ -4356,6 +4543,25 @@ export class Interpreter {
     if (callee.type === 'function') {
       try {
         const result = callee.value(...args);
+        if (result instanceof Promise) {
+          return { type: 'promise' as const, value: result };
+        }
+        return result as SeedValue;
+      } catch (e) {
+        if (e instanceof ReturnSignal) return e.value;
+        throw e;
+      }
+    }
+
+    // 泛型函数**不带类型实参**的普通调用：`fn id<T>(x)` 直接 `id(42)`。
+    // 修复前这里落到函数末尾的 `Cannot call non-function: genericFunction` ——
+    // 声明被登记成 `genericFunction`（带 instantiate），而调用只看 `function`。
+    // 无类型实参时按空类型参数实例化：泛型参数在函数体里只是「类型占位」，
+    // 运行时值来自实参本身，不需要具体类型绑定。CLC 侧本来就支持。
+    if (callee.type === 'genericFunction' && typeof callee.instantiate === 'function') {
+      const instantiatedFn = callee.instantiate(new Map());
+      try {
+        const result = instantiatedFn.value(...args);
         if (result instanceof Promise) {
           return { type: 'promise' as const, value: result };
         }

@@ -48,7 +48,8 @@ export async function runFile(
         console.log(`\n[VM Mode] Running: ${filePath}\n`);
         const vmPath = require('path').join(__dirname, '..', '..', 'src', 'runtime', 'vm.js');
         const { SeedLangVM } = require(vmPath);
-        const vm = new SeedLangVM({ executionGuard: false });
+        // 传 sourcePath：import "x" 相对源文件目录解析（cwd 兜底），与解释器/CLC 同口径。
+        const vm = new SeedLangVM({ executionGuard: false, sourcePath: filePath });
         result = vm.run(source);
         if (Array.isArray(vm.vm?.output)) vm.vm.output.forEach((line: string) => console.log(line));
         // The bytecode VM reports failure as {success:false, error} rather than throwing, so a
@@ -81,7 +82,7 @@ export async function runFile(
         break;
       default:
         console.log(`\n[General Mode] Running: ${filePath}\n`);
-        interpreter = new Interpreter({ mirrorPrintToConsole: false });
+        interpreter = new Interpreter({ mirrorPrintToConsole: false, sourcePath: filePath });
         const program = parse(source);
         result = interpreter.interpret(program) as SeedValue[];
         await drainInterpretStatementResults(result);

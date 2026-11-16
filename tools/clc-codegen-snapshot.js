@@ -63,7 +63,9 @@ function main() {
     let code;
     try {
       const src = fs.readFileSync(f, 'utf8');
-      code = compileToC(src, {});
+      // 传 sourcePath：带相对 import 的示例（如 examples/clc/physics2d_*.seed）
+      // 需要一个解析基准，否则会被记成 "FAIL: Import error"。
+      code = compileToC(src, { sourcePath: f });
     } catch (err) {
       // 编译失败也纳入基线（记录为 FAIL:消息），这样"突然能编了"也会被发现
       failures.push(rel);

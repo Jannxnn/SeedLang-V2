@@ -824,6 +824,14 @@ export class Parser {
         if (!this.check(TokenType.RPAREN)) {
           do {
             params.push(this.expect(TokenType.TEXT, 'Expected parameter name').value);
+            /**
+             * 方法形参的类型标注 `init(a: A, b: B)`：与 `fn` 那条路（parseFunctionDef）
+             * 一致地**读掉**标注。原先这里只 expect 一个 TEXT，遇到 `:` 就报
+             * `Expected ')' after parameters` —— 而 `fn f(x: T)` 一直是合法的。
+             */
+            if (this.match(TokenType.COLON)) {
+              this.parseTypeExpression();
+            }
           } while (this.match(TokenType.COMMA) || (this.check(TokenType.TEXT) && !this.check(TokenType.RPAREN)));
         }
         this.expect(TokenType.RPAREN, "Expected ')' after parameters");
@@ -846,6 +854,14 @@ export class Parser {
         if (!this.check(TokenType.RPAREN)) {
           do {
             params.push(this.expect(TokenType.TEXT, 'Expected parameter name').value);
+            /**
+             * 方法形参的类型标注 `init(a: A, b: B)`：与 `fn` 那条路（parseFunctionDef）
+             * 一致地**读掉**标注。原先这里只 expect 一个 TEXT，遇到 `:` 就报
+             * `Expected ')' after parameters` —— 而 `fn f(x: T)` 一直是合法的。
+             */
+            if (this.match(TokenType.COLON)) {
+              this.parseTypeExpression();
+            }
           } while (this.match(TokenType.COMMA) || (this.check(TokenType.TEXT) && !this.check(TokenType.RPAREN)));
         }
         this.expect(TokenType.RPAREN, "Expected ')' after parameters");
@@ -862,6 +878,21 @@ export class Parser {
         methods.push(this.parseFunctionDef());
       } else {
         const propName = this.expect(TokenType.TEXT, 'Expected property name').value;
+        /**
+         * 字段类型标注：`value: T` / `items: [int]` / `cache: Map<string, int>`。
+         *
+         * 规范 docs/LANGUAGE_SPEC_REFACTOR_DRAFT.md §7.1 里 `class Container<T> { value: T }`
+         * 是合法语法，但 parser 原先把 `:` 当成"下一个字段名"的开头 ——
+         * `value: T` 直接报 `Parse Error at 2:8 - Expected property name`，
+         * 于是泛型类在**三条后端**（解释器 / VM / CLC）全部不可用。
+         *
+         * 类型标注不参与运行期行为（字段由 `init` 里的 `this.x = ...` 决定），
+         * 这里只把它读掉、不写进 AST。复用 parseTypeExpression，泛型实参 /
+         * 数组 / 可空等形态一并覆盖。
+         */
+        if (this.match(TokenType.COLON)) {
+          this.parseTypeExpression();
+        }
         let propValue: ExpressionNode | undefined;
         if (this.match(TokenType.ASSIGN)) {
           propValue = this.parseExpression();

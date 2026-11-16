@@ -423,14 +423,23 @@ test('runtime', 'Array methods', () => {
 console.log('\n[6. CLI - Command Line Interface]');
 
 test('cli', 'File execution', () => {
-    const testFile = path.join(__dirname, 'test-cli-temp.seed');
+    /**
+     * 临时文件名要带 pid —— 固定的 `test-cli-temp.seed` 在**并发**下会被另一个实例
+     * 删掉，子进程于是报 `File not found: …test-cli-temp.seed`（实测：四路并发时
+     * 3/4 的实例失败）。全量套件是 4 路并行，这类撞名会表现成偶发假失败。
+     */
+    // 放系统临时区：仓库里不留残渣（Windows 上句柄释放滞后，删不干净会污染 git status）
+    const testFile = path.join(require('os').tmpdir(), `seed-cli-temp-${process.pid}.seed`);
     fs.writeFileSync(testFile, 'print("CLI test")');
-    
-    const { execChildSync } = require('../helpers/child-runner');
-    const output = execChildSync(process.execPath, [path.join(__dirname, '../../dist/cli.js'), testFile]);
 
-    fs.unlinkSync(testFile);
-    assertEqual(output.includes('CLI test'), true);
+    const { execChildSync } = require('../helpers/child-runner');
+    try {
+        const output = execChildSync(process.execPath, [path.join(__dirname, '../../dist/cli.js'), testFile]);
+        assertEqual(output.includes('CLI test'), true);
+    } finally {
+        // Windows 上子进程可能还没完全释放句柄：rmSync 带重试比 unlinkSync 稳
+        try { fs.rmSync(testFile, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (e) { /* 已被清理 */ }
+    }
 });
 
 test('cli', 'Eval mode', () => {

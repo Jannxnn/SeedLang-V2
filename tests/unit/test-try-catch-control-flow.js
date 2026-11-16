@@ -120,6 +120,37 @@ test('guard self-check: 若把 return 当异常吞掉，第一个用例会失败
     return true;
 });
 
+// ---------------------------------------------------------------- finally
+//
+// 修复前（2026-11-16）：`finallyBlock` 解析出来了，但 `executeTry` **一次都没读过它**。
+// 实测 `try { throw "boom" } catch(e) { print("caught") } finally { print("finally") }`
+// 只打印 `caught`，finally 整段被跳过。CLC 侧一直是对的 —— 默认后端反而错。
+
+test('finally 在正常路径上执行', () => expectOut(
+    'try {\n  print("body")\n} catch(e) {\n  print("never")\n} finally {\n  print("fin")\n}\nprint("after")',
+    'body\nfin\nafter', 'finally normal path'));
+
+test('finally 在 catch 之后执行', () => expectOut(
+    'try {\n  throw "boom"\n} catch(e) {\n  print("caught")\n} finally {\n  print("finally")\n}\nprint("after")',
+    'caught\nfinally\nafter', 'finally after catch'));
+
+test('return 之前先跑 finally', () => expectOut(
+    'fn f() {\n  try {\n    return "R"\n  } finally {\n    print("fin")\n  }\n}\nprint(f())',
+    'fin\nR', 'finally before return'));
+
+test('try/finally（无 catch）执行 finally 后把异常交给外层', () => expectOut(
+    'try {\n  try {\n    throw "inner"\n  } finally {\n    print("fin")\n  }\n} catch(e) {\n  print("outer: " + e)\n}',
+    'fin\nouter: inner', 'finally then rethrow'));
+
+test('finally 里 return 覆盖挂起的 return', () => expectOut(
+    'fn f() {\n  try {\n    return 1\n  } finally {\n    return 2\n  }\n}\nprint(f())',
+    '2', 'finally return overrides'));
+
+test('循环里 break 穿出 try 时 finally 仍执行', () => expectOut(
+    'i = 0\nwhile i < 3 {\n  try {\n    if i == 1 {\n      break\n    }\n    print(i)\n  } finally {\n    print("fin:" + i)\n  }\n  i = i + 1\n}\nprint("done")',
+    '0\nfin:0\nfin:1\ndone', 'finally with break'));
+
+
 console.log('-'.repeat(60));
 console.log(`  Results: ${passed} passed, ${failed} failed`);
 console.log('-'.repeat(60));

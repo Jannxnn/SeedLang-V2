@@ -1,14 +1,18 @@
 'use strict';
 
+const { runCacheKey } = require('./run_cache_key');
+
 function resolveRunBytecode(owner, code, options, globalBcCache, maxGlobalCacheSize) {
     let bc;
     const originalCode = code;
     let normalizedCode = code;
     if (typeof normalizedCode === 'string') normalizedCode = normalizedCode.replace(/;/g, '\n');
-    if (normalizedCode === owner._lastCode) {
+    // 缓存键 = 源码 + 解析基准目录（sourcePath）。见 run_cache_key.js 的说明。
+    const keyCode = typeof normalizedCode === 'string' ? runCacheKey(owner, normalizedCode) : normalizedCode;
+    if (keyCode === owner._lastCode) {
         bc = owner._lastBc;
     } else {
-        const h = owner.hash(normalizedCode);
+        const h = owner.hash(keyCode);
         bc = owner.cache.get(h);
         if (!bc) bc = globalBcCache.get(h);
 
@@ -69,14 +73,16 @@ function resolveRunBytecode(owner, code, options, globalBcCache, maxGlobalCacheS
                 }
             }
 
-            bc = owner.compiler.compile(ast);
+            bc = owner.compiler.compile(ast, {
+                sourcePath: owner._vm ? owner._vm._sourcePath : null
+            });
             owner.cache.set(h, bc);
             if (globalBcCache.size < maxGlobalCacheSize) {
                 globalBcCache.set(h, bc);
             }
         }
 
-        owner._lastCode = normalizedCode;
+        owner._lastCode = keyCode;
         owner._lastBc = bc;
         owner._lastOriginalCode = originalCode;
     }

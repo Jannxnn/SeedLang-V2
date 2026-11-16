@@ -1,0 +1,805 @@
+# CLC 缺口审计：ROADMAP 上那些"占位符"的实测真相
+
+> 2026-11-16。起因是「看看哪些有占位符，处理这些占位符」。
+>
+> 一句话结论：**ROADMAP 里标着"⬜ 计划中 / 未实现"的 4 项里，3 项其实早就能用**。
+> 真正缺的是「嵌套 / 组合形态」和「解释器侧」，而且**解释器在多项上反而落后于 CLC**。
+
+---
+
+## 1. 审计方法
+
+全仓库先扫了一遍占位符类标记（`TODO` / `FIXME` / `placeholder` / `__XXX__` / 空实现 / 0 字节源文件）：
+
+| 类别 | 结果 |
+|---|---|
+| `TODO` / `FIXME` / `XXX` / `HACK`（src、tools、tests、examples、docs、notes、bench） | **0 处** |
+| 0 字节源文件 | 0 个 |
+| 空实现 stub | 0 处 |
+| `__SEED_BUDGET_INSN__` / `__SEED_BUDGET_TIME__` | 哨兵错误消息（`throw` 后外层比对字符串），功能正常 |
+| `{{name}}` / `{{params}}`（`src/ai/integration.js`） | 模板变量，运行时替换，正常 |
+| `__CLOSURE_ARG__`（`src/cli.ts:5593`） | **只生成、从不消费**，全仓库仅 1 次出现 —— 死代码 |
+| `__BN__` / `__STEPS__` | 基准模板占位，生成时替换，正常 |
+
+所以"占位符"实际指的是 **ROADMAP「CLC 待实现特性」表里的状态标记**。逐条实测：
+
+工具：`dist/cli.js`（解释器）+ `dist/cli.js --compile-c` + gcc + 运行产物，
+19 个用例覆盖 generics / match 解构 / finally / import。脚本见 `scratch/clcgap/run.js`、`run2.js`。
+
+## 2. 实测矩阵（修复前）
+
+| 用例 | 解释器 | CLC | 谁缺 |
+|---|---|---|---|
+| 泛型函数 `fn id<T>(x)` / `x: T` / `fn pair<A B>` | ❌ `Cannot call non-function` | ✅ 42 / 1 | 解释器 |
+| 泛型类 `class Box<T>`（无字段标注） | ✅ 7 | ✅ 7 | — |
+| 泛型类 `class Box<T> { value: T }` | ❌ Parse Error | ❌ Parse Error | **两边都缺**（共享 parser） |
+| `match` 数组解构 `[a, b]` | ✅ 7 | ✅ 7 | — |
+| `match` 数组 `rest` `[a, ...rest]` | ❌ 落到 `_` | ❌ 落到 `_` | **两边都缺** |
+| `match` 嵌套数组 `[[p, q]]` | ✅ 3 | ❌ gcc 拒绝整份 C | CLC |
+| `match` 对象解构 `{x, y}` | ❌ `Cannot read properties` | ✅ 12 | 解释器 |
+| `match` 嵌套对象 `{q: {x}}` | ❌ 同上 | ❌ gcc 拒绝 | **两边都缺** |
+| `match` 类型模式 `n is int` | ❌ 落到 `_` | ❌ 条件恒真抢分支 | **两边都缺** |
+| `match` 类型模式 `s is string` | ✅ str | ❌ 编译失败 | CLC |
+| `match` 解构 + 守卫 | ❌ `Undefined` | ✅ asc | 解释器 |
+| `finally` 基本 / 无 catch | ❌ 不执行 | ✅ 执行 | 解释器 |
+| `finally` + `return` | ✅ 1 | ✅ 1 | — |
+| 嵌套 try + `finally` + rethrow | ✅ `outer: inner` | ❌ 只输出 `fin`（**吞异常**） | CLC |
+| 未捕获 `throw` | ✅ `Runtime Error: boom` | ❌ **段错误 exit 139** | CLC |
+| `import` 裸名 / `as` / 嵌套 / 循环 / 无扩展名 / 上级目录 | ✅ | ✅ | — |
+
+## 3. 修了什么（5 处）
+
+全部在 `src/cli.ts` + `src/core/parser.ts`，不改运行时。
+
+### 3.1 `match` 的 `...rest` 永远不匹配
+
+`compileMatchPattern` 的数组分支把长度条件写死成 `len == elems.length`。
+`[a, ...rest]` 的 `elements` 只有 1 个，于是长度必须恰好 1 —— 多一个元素就落到 `_`。
+
+```ts
+// 修前
+const conds = [`${matchVar}->len == ${elems.length}`];
+// 修后
+const conds = [`${matchVar}->len ${pattern.rest ? '>=' : '=='} ${elems.length}`];
+```
+
+### 3.2 嵌套解构生成非法 C —— `matchType` 是个**从来没用过的参数**
+
+`generateMatchBindingCode(pattern, matchVar, matchType)` 的第三参数在函数体里
+**一次都没被引用**，所有绑定一律写死 `long long`：
+
+```c
+// `[[p, q]]` 修前生成的 C（gcc: passing argument 1 makes pointer from integer）
+long long sl_p = sl_arr_get(sl_arr_get(a, 0), 0);
+// 修后
+long long sl_p = sl_arr_get(sl_arr_getval(a, 0).aval, 0);
+```
+
+同时 `compileMatchPattern` 对嵌套模式**完全不生成内层条件**，绑定阶段拿到的是野指针。
+现在先判运行时 type tag 再递归：
+
+```c
+sl_arr_getval(a, 0).type == SL_ARR && sl_arr_getval(a, 0).aval->len == 2
+```
+
+### 3.3 `n is int` 条件恒真
+
+类型名列表里只有 `number` / `num`，`int` 落到函数末尾的 `return '1'`：
+
+```ts
+// 修前：只认 4 个名字
+if (tn === 'string' || tn === 'str') ...
+if (tn === 'number' || tn === 'num') ...
+return '1';        // ← `int` 走这里，恒真
+```
+
+后果是 `n is int` 抢走所有后续分支。实测 `v = "hi"` 时两个分支的条件都编成 `if (1)`。
+修成别名集合（`int`/`integer`/`long`/`float`/`double`/`bool`… + `string`/`str`/`text`/`char` + `array`/`list` + `object`/`map`/`dict`）。
+
+另外：类型不符的分支既然永不执行，就**不再生成绑定** —— 否则
+`long long sl_n = <char*>` 会让 gcc 拒绝整份 C（`-Wint-conversion`）。
+
+### 3.4 类字段类型标注 `value: T` 三条后端全挂
+
+`src/core/parser.ts` 的类体解析把 `:` 当成"下一个字段名"的开头：
+
+```
+class Container<T> { value: T }
+                     ^ Parse Error at 2:8 - Expected property name
+```
+
+`docs/LANGUAGE_SPEC_REFACTOR_DRAFT.md §7.1` 里这是合法语法。改成复用已有的
+`parseTypeExpression()`（泛型实参 / 数组 / 函数 / 可空一并覆盖），只读不写进 AST。
+
+### 3.5 异常语义两处
+
+**吞异常**：`try/finally`（无 catch）生成 `else { /* 空 */ }`，longjmp 落到本层后
+执行完 finally 就继续往下走，外层 catch 永远收不到。现在用 `_had_exc_N` + `_pending_exc_N`
+记下未处理的异常，finally 之后重新 `longjmp` 给外层。
+
+**未捕获段错误**：`throw` 生成 `longjmp(sl_catch_buf[sl_catch_depth - 1], 1)`，
+`sl_catch_depth == 0` 时下标是 `-1` —— 越界访问 `jmp_buf` 数组，实测 exit 139。
+ROADMAP 写的"未捕获时写 stderr + exit(1)"其实一直没实现。现在：
+
+```
+Runtime Error: boom     (stderr)
+exit=1
+```
+
+## 4. 修完后
+
+| 用例 | 解释器 | CLC |
+|---|---|---|
+| `match` 嵌套数组 / 嵌套对象 | ✅ / ❌ | ✅ ✅ |
+| `match` rest | ❌ | ✅ |
+| `match` 类型模式 int / string | ❌ / ✅ | ✅ ✅ |
+| 泛型类单字段 `Box<T>` | ✅ | ✅ |
+| 嵌套 try + finally + rethrow | ✅ | ✅ |
+| 未捕获 throw | ✅ | ✅ exit 1 |
+
+`match-arr-rest` 等用例里解释器仍是 99（落到默认分支）—— **解释器才是现在的少数派**。
+
+## 5. 剩余缺口（第二轮已全部修完）
+
+> 第一轮（本文 §1–§4）只动了 CLC 的 match / try。第二轮把「解释器侧」和
+> 「本轮新发现」一起处理完，逐条状态见下表；改法与踩坑见 §8。
+
+| # | 缺口 | 状态 |
+|---|---|---|
+| 1 | 泛型类多字段 + 字符串字段 | ✅ 已修 —— 构造调用点推断只按「形参序号」落地，且把形参名当字段名。`init(a, b) { this.first = a }` 里 `a` 不是字段，于是字段留 `long long`、形参被改成 `char*`。现补「形参 → 字段」映射表（`fieldForParam`）。另：方法形参**根本不支持类型标注**（`init(a: A)` 直接 Parse Error），已补 |
+| 2 | 解释器：泛型函数调用 | ✅ 已修 —— 声明登记成 `genericFunction`，调用只看 `function`。普通调用现按空类型参数实例化 |
+| 3 | 解释器：对象解构 / 解构+守卫 | ✅ 已修 —— 对象值的属性在 `.properties`，`matchPattern` 却读 `.value`（null）；守卫在绑定进环境**之前**求值 |
+| 4 | 解释器：`finally` 不执行 | ✅ 已修 —— `executeTry` 从头到尾没读过 `finallyBlock` |
+| 5 | 解释器：类型模式 `n is int` | ✅ 已修 —— 补别名表（与 CLC 的 `compileMatchPattern` 同集合） |
+| 6 | 解释器：`...rest` | ✅ 已修 —— 长度条件 `!==` → `>=`，并绑定切片 / 剩余键 |
+| 7 | `__CLOSURE_ARG__` | ✅ **不是死代码，是漏洞** —— `arr.reduce(fn)`（单实参）会落到 `sl_arr_reduce(obj, args[0], 0)`，把占位符原样写进 C：`'__CLOSURE_ARG__' undeclared`。现单独处理单实参形态（累加器取首元素、从 1 开始） |
+| 8 | `match` 里 `return` 会跳过 `finally` | ✅ 已修 —— C 的 `return` 直接跳函数出口，而 finally 是拼在 try 块后面的顺序代码。现给 `return` 生成 finally 链（先求值到 `_ret_N`，再跑 finally，最后 return） |
+| 9 | 解释器：方法式内置调用 | ✅ 新发现并已修 —— `arr.map(f)` / `s.upper()` 在解释器里一律 `Cannot call non-function: null`（只有函数式 `map(arr, f)`），而规范与 CLC 都是方法式。现按「接收者是数组/字符串 → 方法名查内置表，接收者作为第一实参」分派；顺带补了**根本不存在**的 `forEach` 内置，并让 `reduce` 同时接受两种实参顺序 |
+| 10 | CLC：`arr.find(fn)` 返回值类型 | ✅ 已修 —— 运行时 `sl_arr_find_closure` 返回的是「装进长度 1 数组」的元素（C 无法返回多态），代码生成端却当元素用。现按元素类型拆箱 |
+
+**第三轮已修（见 §9）**：上述第一条「闭包赋值不回传」是**误诊**。真因是
+`scanBodyLocals` 把顶层变量登记成闭包自己的局部，生成遮蔽用的新变量；按引用捕获的机制
+本来就在（ctx 里存指针）。第三轮把它与零参数闭包、类方法闭包形参一起修完。
+
+**仍未修（记录在案）**：
+
+- CLC `find` 拆箱后，未找到时数值上下文返回 `0`，解释器是 `null` —— 仅在
+  `== null` 这类判断上可区分。
+- 闭包**逃逸**（被返回 / 存进容器）且捕获函数内局部变量时仍是值复制：栈帧结束后
+  局部变量已失效，按引用会悬空，所以只在「不逃逸的数组回调」上启用引用捕获。
+  嵌套 `fn` + 返回这类形态本来就被严格预检明确拒绝（不是静默错值）。
+- 数组元素是**浮点**时，闭包形参仍是 `long long`，小数被截断（`1.5 → 1`）。
+  曾试过位级传真（`sl_dbl_bits` + 运行时 `sl_arr_arg_bits`），但 `map/reduce` 是
+  内联展开、直接把 C 表达式塞进 `.fn(...)`，不走统一转型，原本能算的 30 会变成 0，
+  已回退。彻底修需要把闭包 ABI 改成「逐形参签名」，属独立课题。
+- 「数组里装类实例 / 闭包」这一族：`scn_tree_traversal`、`scn_observable_pattern`
+  等语料仍编不过（闭包 ABI 错误已消除，剩下的是数组元素类型推不出 `Sl<Class>*` /
+  `SlClosure`、以及 `this` 在闭包体内不可用）。详见 §9.5。
+
+## 6. 验收
+
+```bash
+node tests/unit/test-clc-match-patterns.js   # 7 项
+node tests/unit/test-clc-try-finally.js      # 4 项
+node tests/test-suite.js                     # 1460 / 1460
+```
+
+全量套件从 1449 增至 **1460**，失败 0、跳过 0。
+`npm run verify:clc-feature` 走的是**自举版**编译器（`selfhost/clc/clc_cli_full.seed`
+构建的 stage1），与本次改的 TS 版（`dist/cli.js --compile-c`）是两套实现，
+探针 56/56 依旧全过。
+
+## 7. 为什么 ROADMAP 会过时这么多
+
+那些状态标记是**某个时间点的快照**，feature probe 却一直在跑、缺口被填上后没人回头改文档。
+更麻烦的是方向也反了：文档默认"CLC 落后于解释器"，而实测显示在 match 解构 / 类型模式 /
+finally 上 CLC 更完整。以后判断某特性"谁缺"，**先跑一遍用例，不要信表**。
+
+## 8. 第二轮：解释器侧的 6 个缺陷 + 3 个新发现
+
+第一轮的结论是「解释器在多项上反而落后于 CLC」。这一轮把解释器补齐，并把
+新暴露出来的三个坑一起修掉。
+
+### 8.1 解释器：`finally` 从来没被执行过（`executeTry`）
+
+`finallyBlock` 字段 parser 会解析、AST 里有，但 `executeTry` **一次都没读过它**：
+
+```
+try { throw "boom" } catch(e) { print("caught") } finally { print("finally") }
+→ caught          // 修复前
+→ caught / finally // 修复后
+```
+
+按 JS 语义重写：先跑 body / catch，把**控制流信号**（return/break/continue/yield）
+和异常都当成"挂起"，`finally` 无条件执行后再重放；`finally` 自己抛出的信号覆盖挂起的那个。
+
+### 8.2 解释器：`match` 的四种形态
+
+| 形态 | 修复前 | 根因 |
+|---|---|---|
+| `{x, y}` 对象解构 | `Cannot read properties of null (reading 'get')` | 解释器对象值的属性在 `.properties: Map`，`.value` 是 null；`matchPattern` 按 `.value` 读 |
+| `[a, ...rest]` | 静默落到默认分支 | 长度条件写死 `!==` |
+| `n is int` | 恒不匹配 | 运行时类型名是 `number`，别名表里没有 `int` |
+| `{x, y} if x > 3` | `Undefined` | 守卫在 `new Environment` **之前**求值，看不见绑定 |
+
+另外 `{x, ...rest}` 绑定出来的对象形状是 `{ type:'object', value: Map }`，
+与 `evaluateObject` 的 `{ type:'object', value:null, properties: Map }` 不一致 ——
+`q.y` 读不到。现在统一成后一种。
+
+### 8.3 解释器：泛型函数的普通调用
+
+`fn id<T>(x)` 登记为 `type:'genericFunction'`（带 `instantiate`），而 `evaluateCall`
+只认 `type === 'function'`：
+
+```
+fn id<T>(x) { return x }
+print(id(42))      // Runtime Error: Cannot call non-function: genericFunction
+```
+
+只有 `id<int>(42)` 这种显式泛型调用能走通（那是另一条 `evaluateGenericCall` 分支）。
+现在普通调用按**空类型参数**实例化 —— 泛型参数在函数体里只是类型占位，值来自实参。
+
+### 8.4 方法式内置调用（新发现，默认后端整块缺失）
+
+```
+nums.map(fn(x) { return x * 2 })    // Cannot call non-function: null
+"abc".upper()                       // 同上
+```
+
+解释器只有函数式 `map(nums, f)`。但 `docs/LANGUAGE_SPEC_REFACTOR_DRAFT.md` 的数组方法表
+写的是方法式，CLC 也一直按方法式生成（`methodProp === 'map'` 等分支）。
+
+修法是**不做第二套实现**：`evaluateCall` 在接收者是数组/字符串时，把方法名当内置函数
+查全局表，接收者作为第一实参 —— 两套写法共享同一份逻辑，不会各自漂移。
+
+顺带补了两个洞：
+
+- `forEach` 内置**根本不存在**（CLC 有分支）：`arr.forEach(f)` → `Undefined variable: forEach`；
+- `reduce` 只认 `reduce(arr, init, fn)`，`arr.reduce(fn)` 报实参顺序错误。
+  现在按实参类型区分两种顺序。
+
+### 8.5 CLC：`return` 跳过 `finally`
+
+C 里 `return` 直接跳函数出口，而 finally 是**拼在 try 块后面**的顺序代码：
+
+```
+fn f(v) { try { match v { 1 => { return 7 } _ => { r = 3 } } } finally { print("fin") } }
+f(1)  →  解释器 `fin` + `7`；CLC 只 `7`
+```
+
+做法：维护一个「当前词法上包着这条语句的 finally 栈」，生成 `return` 时展开成
+
+```c
+{ char* _ret_7 = <值>;
+  <finally 语句>
+  <出口清理>
+  return _ret_7; }
+```
+
+求值顺序按 JS（先算返回值再跑 finally，所以 finally 里改变量不影响返回值）。
+进入函数/闭包/方法体时清空这张栈 —— 否则 `try { fn f() { return 1 } } finally {…}`
+里的 `return` 会把外层 finally 带进闭包体。
+
+### 8.6 CLC：`return "字符串字面量"` 会堆损坏
+
+对照实验（`return` 在 try 内 / try 外）意外暴露的**独立**缺陷：
+
+```
+fn f() { return "R" }
+v = f()
+print(v)      // exit 3221226356 (0xC0000374 堆损坏)，stdout 全空
+```
+
+赋值那边一直是对的（`r = "R"` → `sl_r = strdup("R")`），只有 return 漏了 strdup，
+调用方按"自有指针"保存、程序结束 `free` 到只读段里的字面量。
+
+### 8.7 CLC：泛型类多字段（`init(a, b)` 名字不同）
+
+```seed
+class Pair<A B> { first: A  second: B  init(a, b) { this.first = a  this.second = b } }
+p = Pair(7, "x")
+```
+
+构造调用点推断只按**形参序号**落地，并且把 `initInfo.params[i]` 直接当字段名查
+—— `a`/`b` 不是字段，于是字段留 `long long`、形参被改成 `char*`：
+
+```c
+typedef struct { long long first; long long second; } SlPair;
+sl_Pair_init(SlPair* self, long long sl_a, char* sl_b) { self->second = sl_b; }  // gcc 拒绝
+```
+
+现补 `fieldForParam`（扫 init 体里的 `this.<字段> = <形参>`）。同时方法形参原本
+**不支持类型标注**（`init(a: A)` 报 `Expected ')' after parameters`，而 `fn f(x: T)` 合法），
+已让两条路一致。
+
+### 8.8 CLC：`arr.reduce(fn)` 把占位符写进 C
+
+`__CLOSURE_ARG__` 被审计标成"只生成不消费的死代码"，实测**是活的漏洞**：
+reduce 的单实参形态落到 `sl_arr_reduce(obj, args[0], 0)`，`args[0]` 正是占位符：
+
+```
+error: '__CLOSURE_ARG__' undeclared (first use in this function)
+```
+
+同批还发现 `arr.find(fn)` 的返回值类型不对：运行时 `sl_arr_find_closure` 返回的是
+「装进长度 1 数组」的元素（C 没法返回多态），代码生成端当元素直接赋值 →
+`assignment to 'long long int' from 'SlArray *'`。现按元素类型拆箱。
+
+占位符的判据还有第二个问题：**只看方法名、不看接收者类型**。用户类里同名方法同样中招 ——
+
+```
+class Observable { map(f) { … } }      →  sl_Observable_map(sl_counter, __CLOSURE_ARG__);
+class TreeNode  { find(f) { … } }      →  sl_TreeNode_find(sl_root, __CLOSURE_ARG__);
+```
+
+实测 2 个语料文件（`scn_observable_pattern` / `scn_tree_traversal`）。数组那批方法各自从
+`expr.arguments` 直接取闭包，本来就不需要这个占位符，所以整段生成逻辑**直接删掉**；
+删后全语料 `__CLOSURE_ARG__` 出现次数归零。
+
+（这两个文件仍编不过，但换成另一个**更早就有**的缺口：把 SeedLang 闭包传给**类方法的形参**时
+类型不匹配 —— `incompatible type for argument 2 of sl_TreeNode_find`。属闭包实参 ABI，未修。）
+
+reduce 分支顺带改成**两种实参顺序都认**：方法式 `arr.reduce(fn)` / `arr.reduce(fn, init)`
+（第一个实参是闭包）与函数式 `reduce(arr, init, fn)`（第二个是闭包），判据只看闭包在第几个位置。
+
+### 8.9 验收
+
+```bash
+node tests/unit/test-interpreter-match-patterns.js   # 16
+node tests/unit/test-interpreter-generics.js         # 7
+node tests/unit/test-interpreter-methods.js          # 11
+node tests/unit/test-try-catch-control-flow.js       # 17（+6 项 finally）
+node tests/unit/test-clc-try-finally.js              # 8（+4 项 return-through-finally）
+node tests/unit/test-clc-class-fields.js             # 3
+node tests/unit/test-clc-array-methods.js            # 5
+node tests/test-suite.js                             # 全量
+```
+
+## 9. 第三轮：闭包捕获 / 闭包 ABI
+
+第二轮把"未修"清单里的一条写成「CLC 闭包捕获是值复制」，这一轮实测发现**是误诊**：
+按引用捕获的机制（ctx 里存指针）一直都在，坏在捕获登记和形参签名。逐个拆开：
+
+### 9.1 顶层变量被当成闭包自己的局部（写穿丢失）
+
+```seed
+s = 0
+nums.forEach(fn(x) { s = s + x })
+print(s)          // 解释器 6，CLC 0
+```
+
+生成的 C：
+
+```c
+static long long sl_closure__cl_1_1(void* _ctx, long long sl_x) {
+    long long sl_s = 0;      // ← 全新局部，不是外面的 sl_s
+    sl_s += sl_x;
+    return 0;
+}
+```
+
+`compileClosure` 的 `scanBodyLocals` 只排除「当前函数的局部 / 形参」，
+**顶层作用域不在其中**，于是 `s = s + x` 里的赋值目标被登记成 `bodyLocalVars`；
+`scanCaptured` 随后因为 `allLocal` 含 `s` 而跳过它 —— 捕获表为空，
+`ctx` 就成了 `NULL`（这大概是上一轮把它记成"值复制"的原因）。
+
+修法：`isProgramTopVar()`（`topLocals ∪ stringVars ∪ arrayVars ∪ objectVars ∪
+instanceVars ∪ objectFields`）在 `scanBodyLocals` 里排除顶层名字。这与解释器一致：
+`Environment.assign` 沿作用域链找到外层 `s` 并写穿，赋值**不是**新建局部。
+
+### 9.2 顺带炸出 const 提升的静默堆写入
+
+修完 9.1 后能编译但一运行就崩（stdout 全空）。原因：捕获后写入变成
+`(*_c->s) += …`，而 const 提升的文本扫描只看 `sl_s = …` / `sl_s++`，看不见这种写，
+于是 `s = 0` 被提成 `const long long sl_s = 0;` —— `_ctx.s = &sl_s` 拿到只读段指针。
+
+修法：所有 `capturedTopVars` 一律从 `topConstPending` 里剔除（宁可不优化）。
+实测修后 `CONST: promoted 0 globals to const`，输出 6。
+
+### 9.3 函数内局部：只在「不逃逸」时按引用
+
+```seed
+fn sumAll(nums) { total = 0  nums.forEach(fn(x) { total = total + x })  return total }
+```
+
+顶层修完后这一例仍是 0：局部捕获（`kind === 'local'`）在 ctx 里存的是**值**
+（`long long total;`），闭包写的是副本。直接改成指针有悬空风险 —— 闭包可能被
+返回或存进容器活过栈帧。
+
+所以给 `compileClosure` 加 `captureLocalsByRef`，**只在数组方法回调**
+（`map/filter/reduce/find/findIndex/every/some/forEach`，同步调用、回调不逃逸）
+时传 true。逃逸形态保持值复制；「嵌套 fn + 返回」本来就被严格预检明确拒绝，
+不会静默给错值。
+
+### 9.4 零参数闭包 / 类方法闭包形参
+
+| 缺陷 | 症状 | 根因 |
+|---|---|---|
+| 零参数闭包 | `initialization of 'long long (*)(void*, long long)' from incompatible pointer type` | `SlClosure.fn` 固定两参，闭包却生成 `(void*)`；现补占位形参 `long long _unused_arg` |
+| 类方法形参 | `called object 'sl_pred' is not a function` + `incompatible type for argument 2` | `fn` 那条路有「被调用 ⇒ SlClosure」规则（2629 行），类方法 `analyzeMethodNode` 没有；形参默认全进 `localInts2` |
+| 闭包调用实参 | `passing argument 2 of 'sl_closure_call1' makes integer from pointer` | `closureTypeVars` 那条路会把 `char*` 等显式转 `long long`，另外三处漏了 |
+| 返回布尔的内置 | `print(nums.some(f))` 打 `0`，解释器打 `false` | `exprType` 对比较返回 `bool`、对这类内置返回 `long long`；`print` 现在补一层"看调用名"的判断，不动类型系统 |
+
+### 9.5 元素类型：回调形参、数组形参
+
+```seed
+words = ["a", "b", "c"]
+out = ""
+words.forEach(fn(w) { out = out + w })     // CLC 曾输出一串 18 位数字
+fn joinAll(words) { for w in words { … } }  // 形参元素类型无从得知 → 编译错误
+```
+
+- `find/findIndex/every/some/forEach` 与函数式 `map/filter/reduce` 此前都给闭包传
+  **空类型提示 `[]`**，形参落成 `long long`，`out + w` 生成 `sl_strcat(out, sl_itoa(w))`。
+  现统一走 `arrayElemTypeOf`（复用已有辅助，不另造一套）。
+- 方法式 `map/filter/reduce` 的三处 `arrayElementTypes.get(arrName)` 也换成 `arrayElemTypeOf`。
+- `arrayElemTypeOf` 新增 `funcParamElemTypes`（`函数 → 形参 → 元素类型`），由
+  `inferFunctionParamTypesFromCalls` 从调用点推断：实参是数组字面量就取首元素类型，
+  是标识符就查已有元素类型。这让 `fn joinAll(words)` + `joinAll(["a","b"])` 终于可用。
+
+**试过并回退**：浮点元素的位级传真。见 §5「仍未修」，内联展开的调用点绕过了统一转型，
+把原本"截断但能算"的结果变成 0。
+
+### 9.6 两处场景语料的进度
+
+`scn_tree_traversal` 与 `scn_observable_pattern` 此前因 `__CLOSURE_ARG__` /
+闭包 ABI 报错，现在这些错误**已全部消失**（`sl_closure_call1` 指针实参、
+`called object 'sl_pred'` 都没了）。但两个文件仍编不过，剩下的是另一族：
+
+- `this.children = []` 被建成 i32 数组，装不下 `SlTreeNode*`；
+- `for child in this.children` 把元素读成 `SlMap*`，`child.find(...)` 落到数组的
+  `find` 分支，最后生成 `sl_unknown(...)` 或 `sl_arr_find(...)`；
+- 闭包存进数组后取出来调用（`Observable.subscribe` → `sub(...)`）没有 `SlClosure`
+  元素类型；闭包体内用 `this` 时 `self` 未声明；方法返回 `char*` 但签名是 `long long`。
+
+即「数组里装类实例 / 闭包」+「闭包里访问 this」这条链，属独立课题，未修。
+
+### 9.7 验收
+
+```bash
+node tests/unit/test-clc-closure-capture.js   # 8 项，CLC 与解释器逐行比对
+node tests/test-suite.js                      # 全量
+```
+
+语料扫描（`scratch/scan-markers.js`）：341 个 `.seed`，`compileToC` 失败数
+保持 44（无新增），`__CLOSURE_ARG__` 泄漏 0。注意这个扫描只看**代码生成**阶段，
+gcc 的类型错误要单独 `--compile-c` 才看得到。
+
+CLC 代码生成快照仍是**全量 DIFF（331 文件）**：来源是 `tools/clc/sl_runtime.h`
+早就存在的未提交改动被内联进每份生成 C，与本轮无关 —— 本轮对 `sl_runtime.h`
+的净改动为 0（加过又完整回退）。判断前先看 `git status`。
+
+## 10. 第四轮：类方法返回类型 / 方法局部量的闭包捕获
+
+这一轮继续啃 `scn_observable_pattern` 与 `scn_tree_traversal`，只保留"能独立验证、
+不会造出静默错值"的修复。
+
+### 10.1 类方法返回类型用错了符号表
+
+`analyzeClassDef` 算 `mReturnType` 时走的是全局 `exprType`，而那一刻 `currentFuncName` 是
+null，方法局部量与 `this.<字段>` 全都看不见：
+
+```
+class Observable { map(mapper) { obs = Observable(...)  return obs } }
+→ long long sl_Observable_map(...)        // 应是 SlObservable*
+→ doubled = counter.map(f) 被推成 SlArray*
+→ doubled.get() 生成 sl_map_get(sl_doubled, undefined, sl_int(0))
+→ error: 'undefined' undeclared
+```
+
+现用方法自己的符号表（`methodLocalVarTypes` / `mGetType` / `props` / 构造函数名）来判返回类型。
+`TreeNode.find()` 里 `return this.value` 也能拿到字段类型。
+验收：`tests/unit/test-clc-closure-capture.js` 的「类方法返回类型」用例。
+
+### 10.2 用户类方法抢不过内置表（exprType）
+
+`exprType` 的 Member 调用分支把 `mapMethods` / `stringMethods` / `arrayMethods` 三张表放在
+**类方法查找之前**，于是用户类的同名方法一律按内置算：`Observable.get()` → `long long`，
+`Observable.map()` → `SlArray*`（这正是 10.1 连锁错误里 `doubled` 类型错的第二半）。
+
+现把「接收者确定是用户类实例」的判定提到三张表之前；数组 / 映射 / 字符串等内置容器不会命中，
+三张表行为不变。`scn_observable_pattern` 的 gcc 错误从 12 降到 8。
+
+### 10.3 方法内的闭包看不见方法局部量与 `this`
+
+普通 `fn` 会把局部量登记进 `currentFuncInitExprs`，**类方法没有**，所以：
+
+```
+class Foo { make() { y = 7  return fn() { return y + this.x } } }
+→ error: 'sl_y' undeclared
+→ error: 'self' undeclared
+```
+
+- 方法局部量：在 `compileClosure` 里补查 `funcLocalVarTypes.get(currentFuncName)`
+  （捕获判定与 `parentScopeVars` 两处都要加）。
+- `this`：C 里它就是方法形参 `self`，闭包是独立函数没有这个形参。现把 `self` 当成一个
+  捕获字段放进 ctx（`Sl<Class>* self`，类实例是堆对象，值复制不悬空），生成体里
+  `self` → `_c->self`。
+
+验收：`tests/unit/test-clc-closure-capture.js` 的「方法内闭包捕获方法局部量与 this」用例。
+
+### 10.4 试过并回退：从调用点补类方法形参类型
+
+加了一个 pass 扫描 `counter.subscribe(fn)` / `root.addChild(child1)` 这类调用，把
+`funcParamTypes` 里的 `long long` 改成 `SlClosure` / `SlTreeNode*`。
+结果**喜忧参半**：`addChild` 签名修好了（tree 错误 11→8），但 `push(this.children, node)`
+立刻把 `SlTreeNode*` 当整数装箱成 `sl_int(sl_node)` —— 而 `this.children = []` 又是 i32 数组，
+于是变成「**能编过但值错**」的静默错误，比编译失败更危险。
+
+已完整回退这一 pass。要真正修需要同时做「类字段数组元素类型」+「类实例指针装箱 sl_ptr」
++「for-in 按 `.pval` 读」一整条链，属独立课题，见 §5 未修清单。
+
+### 10.5 验收与现状
+
+```bash
+node tests/unit/test-clc-closure-capture.js   # 10 项，CLC 与解释器逐行比对
+node tests/test-suite.js                      # 1522 / 1522，0 失败
+```
+
+两处场景语料的 gcc 错误数：`scn_observable_pattern` **12 → 7**，`scn_tree_traversal` 11（未变）。
+observable 剩下的是「闭包存进数组再取出来调用」+ `Observable.subscribe` 的 callback 形参类型；
+tree 剩下的是「数组装类实例」那一族（见 10.4）。两者仍未编译通过，但没有新增静默错值。
+
+## 11. 全语料 gcc 基线（2026-11-16，修正版）
+
+上一版扫描把 warning 也算成失败，得出「340 文件、296 失败、0 干净」的无效数据。
+修正后（`scratch/scan-gcc-errors.js`，只把 `error:` 算失败，warning 单独计数）：
+
+```
+total=340  codegenFail=44  gccClean=177  gccFailed=119
+warningLines=688  warnOnlyFiles=177
+```
+
+错误行分类（按出现次数）：
+
+| 类别 | 次数 |
+|---|---:|
+| int / 指针不匹配 | 1504 |
+| 其他 | 226 |
+| 未声明标识符 | 51 |
+| 闭包 ABI | 39 |
+| 方法分派（sl_unknown / undefined） | 13 |
+
+按错误数排序的前六个文件：
+
+| 错误数 | 文件 |
+|---:|---|
+| 312 | `selfhost/clc/clc.seed` |
+| 187 | `selfhost/clc/clc_cli_full.seed` |
+| 57 | `tests/features/extended-features.seed` |
+| 57 | `tests/seed/scenarios/scn_sorting_algorithms.seed` |
+| 46 | `tests/seed/scenarios/scn_hash_map.seed` |
+| 42 | `examples/clc/physics_demo_clc.seed` |
+
+**最重要的修正**：前两轮投入的 `scn_observable_pattern`（7 错）与 `scn_tree_traversal`
+（11 错）在这 119 个文件里排在很后面 —— 它们是"有趣但低杠杆"的目标。
+真正的主线是 **int/pointer mismatch**，尤其自举产物：`selfhost/clc/clc.seed` 里
+`fn isIntExpr(expr)` 的形参被推成 `char*`，却做 `sl_map_get(sl_expr, "type", …)`，
+再把结果 `sl_to_int(...)` 送进 `sl_str_eq` / `sl_str_includes` —— 一个模式复现数百次。
+
+最小复现（`scratch` 外的 `/tmp/maparam2.seed`）：`expr.value` 被推成整数，
+传给 `includes(expr.value ".")` 时生成 `sl_arr_includes(sl_to_int(...), ".")`。
+
+**建议的下一步优先级**：先修「函数形参的映射字段类型」（成员用作字符串内置首参、
+或递归传给形参为 `SlMap*` 的函数），拿 `selfhost/clc/clc.seed` 的 312 作为量化目标；
+再做「数组装类实例 / 闭包」那条链；闭包 ABI 与方法分派属于尾部（39 / 13 次）。
+
+## 12. 第五轮：映射字段类型（主线，312 → 84）
+
+按 §11 的基线转去修"整数/指针不匹配"这条主线。过程中确认了源码里早就写着的一条结论：
+`inferParamTypesFromUsage` 的注释记录了「把 `expr` 从 `char*` 改成 `SlMap*`」的失败实验
+（错误数 1538 → 1599 / 1539），并指出**真正的修法在 codegen 侧**。这一轮按这个指引做。
+
+### 12.1 两处 codegen / 推断修复
+
+1. **字段类型反推**（`seedFunctionParamTypesFromStructure`）：原有规则只认字符串内置的
+   首参是 `Identifier`，`includes(expr.value, ".")` 这种**字段访问**首参完全漏掉。
+   现补：首参是 `对象.字段` 且内置确定吃字符串时，登记 `fieldTypeHints[on_prop] = 'char*'`；
+   `includes/indexOf` 要求第二实参是字符串字面量（否则可能是字符串数组）。
+   最小复现从 2 条 gcc 错误降到 0。
+2. **Member 兜底按字段类型分派**（`cExpr`）：兜底分支原来无条件生成
+   `sl_to_int(sl_map_get(obj, prop, sl_int(0)))`。对象静态类型被推错时（自举产物里
+   `isIntExpr(expr)` 的 `expr` 是 `char*`、实际是映射），字段提示明明是 `char*`
+   却被 `sl_to_int` 成整数，与字符串字面量比较恒 false，并级联出大量类型错。
+   现有正向字段提示时按 `.sval` / `.mval` / `.aval` / `.dval` 取，对象静态类型不是
+   `SlMap*` 时补一次强转；没有证据时保持原兜底。
+
+### 12.2 量测
+
+| 指标 | 修前 | 修后 |
+|---|---:|---:|
+| `selfhost/clc/clc.seed` gcc 错误 | 312 | **84** |
+| `selfhost/clc/clc_cli_full.seed` | 187 | 177 |
+| 全语料 int/pointer 错误行 | 1504 | **1266** |
+| 全语料 gcc 失败文件数 | 119 | 119 |
+| 全语料 gcc 干净文件数 | 177 | 177 |
+
+其它高频文件（`extended-features` 57、`scn_sorting_algorithms` 57、`scn_hash_map` 46、
+`physics_demo_clc` 42）没变 —— 这一处专治"字段被推错 + 对象静态类型错"的级联。
+
+### 12.3 试过并回退
+
+在 `exprType` 的 Member 分支里让 `fieldTypeHints` 盖过 `funcLocalVarTypes` 的默认
+`long long`：自举错误数完全没动（312），已回退。`cExpr` 兜底那处才是对的着力点。
+
+### 12.4 验收
+
+新增 `tests/unit/test-clc-map-field-types.js`（3 项：includes 字符串分派、
+字段与字面量比较不再恒假、递归映射形参形态）；全量套件 **1525 / 1525，0 失败**。
+
+### 12.5 剩余
+
+`clc.seed` 的 84 条里最大的一族是 27 条 `sl_map_get` "pointer from integer"：
+同一变量在**另一条生成路径**（赋值到字符串变量时）没有带上 12.1 的强转。
+其余为 9 条 `sl_gCExpr` 整数/指针、9 条 `SlArray*` 初始化、6 条映射指针不兼容、
+5 条返回类型不匹配。再往下做需要先统一各条生成路径的对象转型策略，属下一步。
+
+### 12.6 收尾：统一各条生成路径的对象强转
+
+§12.5 留下的 27 条 `sl_map_get` "pointer from integer"，根因是**同一变量在不同生成路径上
+强转不一致**：比较/字符串字段那条路已按字段提示补了 `(SlMap*)`，但
+
+- `x = obj.field` 的字符串赋值路径（cStmt 里 `{ char* _old = …; char* _src = sl_map_get(...) }`）没补；
+- `for v in obj.arrayField` 的 materialize 路径没补（这里连字段类型提示都没有，只有
+  `fieldArrayNameHints` —— 但"字段是数组"本身就足以证明对象来自映射）；
+- Member 兜底的**最后一行**（字段本身没有提示时，如布尔字段 `expr.computed`）没补。
+
+抽了 `mapObjectForField(objNode, propName)` 给三条路径共用，判据：
+对象不是 `SlMap*` 且「该字段有正向提示 / 字段名在 `fieldArrayNameHints` / 对象上任意字段
+有正向提示 / 对象静态类型是 `long long`」→ 补 `(SlMap*)`。
+**同一个对象上任意字段有提示就算映射**这条很关键：布尔字段 `expr.computed` 自己没有
+类型提示，但 `expr.type` / `expr.value` 有；不这样统一，同一变量一半能编过一半编不过。
+
+量测（承接 §12.2）：
+
+| 文件 | §12.2 后 | 本轮后 |
+|---|---:|---:|
+| `selfhost/clc/clc.seed` | 84 | **43** |
+| `selfhost/clc/clc_cli_full.seed` | 177 | 168 |
+
+累计：`clc.seed` **312 → 43（约 86%）**，`clc_cli_full.seed` 187 → 168。
+剩余 43 条已不是"映射字段取值"这一类，而是调用方/被调方签名不匹配
+（`sl_gCExpr` 9、返回 `char*` 的函数返回整数 5、`SlArray*` 初始化 5、
+`sl_hasSideEffectCall` / `sl_hasCallTo` 等），属下一课题。
+
+新增第 4 项测试（同一映射对象上的布尔字段），`test-clc-map-field-types.js` 共 4 项。
+
+### 12.7 再收尾：强转路径统一 + 嵌套链 + 无证据字段
+
+§12.6 之后又做了三处，都属于同一条"映射字段取值"主线：
+
+1. **三条生成路径统一强转**（§12.6 已详述）：`mapObjectForField` 覆盖比较兜底、
+   字符串赋值、for-in materialize；`clc.seed` 84 → 66 → 43。
+2. **顶层嵌套成员链**：`scanAnyMember` 只跑在函数体内，顶层 `o.user.name` 拿不到
+   `o_user → SlMap*` → 编译过但运行 0xC0000005。现把同形扫描提前到类型表建立处，
+   并去掉对顶层基名的误排除（顶层扫描里基名本来就是全局名）。必须**早于**顶层变量类型
+   登记，否则 `sl_result` 仍被声明成 long long。
+3. **无类型证据的映射字段按字符串取**：`sl_to_int(sl_map_get(...))` 对字符串恒得 0；
+   有数值证据（`fieldNumericAnywhere`）的字段保持 long long，其余按 char* 读。
+   这条面最宽，已用全量套件 + 全语料 gcc 基线双重验证。
+
+最终量测（相对 §11 初始基线）：
+
+| 指标 | 初始 | 最终 |
+|---|---:|---:|
+| `selfhost/clc/clc.seed` gcc 错误 | 312 | **37** |
+| `selfhost/clc/clc_cli_full.seed` | 187 | **167** |
+| 全语料 int/pointer 错误行 | 1504 | **1104** |
+| gcc 干净文件 | 177 | **180** |
+| gcc 失败文件 | 119 | **116** |
+
+新通过（gcc 层面）：`scn_json_pipeline`（输出 `Ada`，符合 EXPECT）、
+`scn_complex_json_pipeline`（`83`，符合 EXPECT）、`scn_ultimate_json_object`。
+**注意最后一个输出 `ok-1` 而 EXPECT 是 `ok-3`**：`len(o.data)` 中的 `data` 是 JSON 数组，
+但 CLC 无法从字符串字面量静态得知字段类型，按字符串读使 `len` 得 1。
+这是静态信息缺失造成的**静默错值**，已记录为限制，不再靠猜字段类型解决。
+`test-clc-map-field-types.js` 增至 5 项（新增顶层嵌套映射字段用例）。
+
+### 12.8 剩余 37 条的构成
+
+已不再是"映射字段取值"这一类：`sl_gCExpr` 签名不匹配 9、返回 `char*` 的函数返回整数 5、
+`SlArray*` 初始化 5、`sl_hasSideEffectCall` / `sl_hasCallTo` / `sl_gCompileFunc` 等
+调用方与被调方签名不一致。属下一课题（函数签名的一致性推断）。
+
+## 13. 第七轮：函数签名不一致（12.8 的下一课题）
+
+§12.8 留下的 37 条已不是映射字段取值，而是**调用方 / 被调方签名不一致**。
+这一轮按"位级转型约定"统一处理，与闭包调用 `castClosureArgs()` 同一思路。
+
+### 13.1 四处修复
+
+1. **用户函数调用按被调形参转型**：`cExpr` 的普通函数调用处现在知道 `funcParamTypes[callee]`。
+   - 形参 `long long`、实参是指针 → `(long long)(arg)`：CLC 常把"其实当映射用"的形参
+     推成 long long（函数体里自己 `(SlMap*)sl_x` 转回来），调用点不转型 gcc 就报
+     `makes integer from pointer without a cast`。
+   - 形参是指针、实参是别的指针 → `(<形参类型>)(arg)`：`gCCall(expr)` 形参是 char*，
+     实参是映射指针，函数体又转回 SlMap*，补一次转型即可。
+   - 形参是指针、实参是 `long long`（CLC 的"没推出来"默认值）→ 同样按形参转型。
+2. **`char*` 返回函数的数字分支**：`return 0` 在 cleanup / finally 路径里被声明成
+   `long long _r = 0; return _r;`，与函数签名 char* 打架。现在统一按 `char*` 声明
+   临时量并 `(char*)` 转型（`NULL`）。
+3. 这两处都不改函数签名本身 —— 类型推断的默认值很难一次判对，位级转型是
+   "实参位模式 → 形参声明"的最小契约，函数体自己知道该怎么解释。
+
+### 13.2 量测（相对 §12.7 最终值）
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| `selfhost/clc/clc.seed` gcc 错误 | 37 | **12** |
+| `selfhost/clc/clc_cli_full.seed` | 167 | **59** |
+| 全语料 int/pointer 错误行 | 1104 | **904** |
+| gcc 干净文件 | 180 | **181** |
+| gcc 失败文件 | 116 | 115 |
+
+`clc.seed` 已退出错误数前十（12 条）。新通过：`scn_retry_once.seed`。
+相对最初基线（§11）：`clc.seed` **312 → 12**、`clc_cli_full` **187 → 59**、
+int/pointer **1504 → 904**、gcc 干净文件 **177 → 181**。
+
+### 13.3 剩余与风险说明
+
+`clc.seed` 剩余 12 条主要是**赋值目标的容器类型不一致**（`SlArray*` ← `long long`、
+`SlSet*` ↔ `long long`），属于局部变量类型推断，不是调用签名，未继续处理。
+
+**风险**：把 `long long` 实参按被调指针形参转型，会在"源程序真的传了整数"时
+把一个整数变成野指针。CLC 里 long long 大多是"没推出来"的默认而不是真实类型，
+这比原来编译失败更容易跑出错值；因此只对**已知被调形参是指针**时转型，
+不猜被调函数的签名。属可接受权衡，但需要在后续类型推断完善后回收这些转型。
+
+## 14. 第八轮：完整 CLI 自举冲刺（部分）
+
+目标 `clc_cli_full.seed`（59 条），本轮降到 **50**。做了两处：
+
+1. **函数式 `includes` 第二参装箱 + 按值比较**：`sl_arr_includes(a, long long)` 用
+   `sl_arr_get(a,i) == val` 按位比较，字符串元素装箱成 `SlValue` 后指针位当然对不上。
+   新增运行时 `sl_arr_includes_val(SlArray*, SlValue)`：字符串用 strcmp、浮点按数值、
+   其余按位模式比较；codegen 改调它并传 `boxFnForType(t1)(arg1)`。
+   验证 `includes(names "a")` / `includes(nums 2)` 两后端输出一致。清掉 9 条。
+2. 尝试修 `sl_itoa(char*)` 12 条未果（见下）。
+
+**未修的根因（源码级多态）**：`parsePrimary()` 返回 AST map，`subj = parsePrimary()`，
+但 `gMatchCond(pat subj)` 里把 `subj` 直接当字符串拼接：
+`"sl_v_eq(" + subj + ", …)"`。CLC 推 `subj` 为 `SlMap*`，于是拼接降级生成
+`sl_itoa(sl_subj)` → `makes integer from pointer`。这不是类型推断错，是**种子源码
+把 AST 节点当代码字符串用**的多态写法；修它需要引入 AST→源码的显式转换，
+超出本轮范围，未动。同类还有 `sl_str_charAt` 收到 map、`sbAdd` 的 `parts`
+被推成 char* 等。
+
+**验收**：全量套件 1527/1527；`clc_cli_full.seed` 59 → 50，`clc.seed` 12 不变。
+
+## 15. 第九轮：种子源码类型标注（自举继续）
+
+沿着 §14 的结论「源码本身把 AST 节点当代码字符串用」，直接在种子源码里补类型标注，
+而不是继续在 CLC 里补转型。改了 3 行（备份 `/tmp/clc_cli_full.seed.bak`）：
+
+- `fn gMatchCond(pat: any subj: string)` —— `subj` 是 `gCExpr(expr.subject)` 的结果，
+  即生成的 C 源码字符串，不是 AST map。清掉 12 条 `sl_itoa(指针)`。
+- `fn methodFirst(node: any obj: string prop: string builtinExpr: string mArgs: any)` ——
+  `obj`/`prop`/`builtinExpr` 都用于拼接生成的 C 代码。清掉 5 条。
+- `fn sbAdd(sb: any s: string)` —— `s` 是代码生成片段。清掉 1 条。
+
+`clc_cli_full.seed` gcc 错误 **50 → 38**，`clc.seed` 12 不变，全量套件 1527/1527。
+
+**剩余 38 条**主要是两类 CLC 推断 bug（非源码多态）：
+- `mArgs` 这类「数组变量 + `[0]` 索引访问」被推成 `SlMap*`（签名 `SlMap* sl_mArgs`），
+  导致 `sl_arr_getval(SlMap*)` 等类型错；
+- `sb.parts` 这类对象字段被推成 `char*` 而不是 `SlArray*`，导致 `sl_arr_push(char*, …)`；
+- 以及 `sl_set_add` 第二参在 `exprType`/`cExpr` 之间转型不一致（`sl_str(sl_to_int(…))`）。
+
+下一步应修 CLC 的「数组索引 → 元素类型」与「对象字段数组类型」推断，而不是继续标注源码。
+
+## 16. 第十轮：形参直返与返回类型（小步，含一次回退）
+
+- **保留**：`localExprType` 的 Identifier 分支现在会查本函数最终形参类型表
+  （`funcParamTypes`）。此前形参在 `localXxx` 集合里被 delete，`fn f(x) { return x }`
+  的返回类型永远停在 long long。收益：`clc_cli_full` 38 → 37、`clc.seed` 12 → 10。
+- **回退**：试图在 `refineReturnTypesFromFinalParams` 里把"所有 return 同类型"升级为
+  该具体类型。最小案例 `fn identity(x) { return x }` 能编过了，但接 `r.a` 时运行时崩溃
+  —— 返回 map 的所有权/释放契约没跟上，属于把编译错误换成运行时错误，不可接受。
+  已完整回退，错误数不变，行为回到原来的清晰 gcc 错误。
+
+**全量套件 1527/1527。**
+
+**结论**：`clc_cli_full` 从 59 降到 37 后，再往下每类都牵出更深的所有权/多态问题
+（返回 map 的释放契约、数组形参的上下文串味、字段数组类型）。继续在 CLC 侧补转型
+的边际收益已很低且风险上升。建议暂停自举冲刺，先建回滚点（当前 45+ 文件未提交），
+再决定是否单独攻「返回值所有权契约」这一族。

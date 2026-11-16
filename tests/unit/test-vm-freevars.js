@@ -74,6 +74,13 @@ const CASES = [
     ['local array indexed in fn', 'fn m() { b = [4.5]\n return b[0] }\nprint(m())', '4.5'],
     ['top-level array indexed', 'a = [1.5 2.5]\nprint(a[1])', '2.5'],
     ['closure over outer local in nested fn', 'fn outer() { k = 3\n fn inner() { return k * 2 }\n return inner() }\nprint(outer())', '6'],
+    // 顶部声明的名字在解释器 / CLC 里都是**文件级全局**，函数之间必须共享。
+    // 编译器曾把「函数内既赋常量、又自增同名变量」当作局部临时量：
+    //   readPair 里 nx = 0.0 ... nx = 0.0 - nx  => nx 变局部
+    //   pick 写的是全局 => readPair 读到的仍是自己的 0
+    // physics2d.seed 的 SAT（satNX/satNY）正是这个形状，实测盒子互相穿透。
+    ['cross-fn global with self-updating assign', 'nx = 0.0\nny = 0.0\nfn pick(ax ay) { nx = ax\n ny = ay\n return 0 }\nfn readPair() { nx = 0.0\n ny = 0.0\n pick(0.0 1.0)\n if nx + ny < 99.0 { nx = 0.0 - nx\n ny = 0.0 - ny }\n return nx * 10.0 + ny }\nprint(readPair())\nprint(nx * 10.0 + ny)', '-1|-1'],
+    ['cross-fn global written by callee', 'g = 0.0\nfn bump() { g = g + 1.0 }\nfn get() { return g }\nbump()\nbump()\nprint(get())', '2'],
 ];
 
 for (const [name, src, expected] of CASES) {

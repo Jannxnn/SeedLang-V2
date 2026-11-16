@@ -9,6 +9,11 @@ function tryHandleRunWithChildVm(owner, options, runInChildVm) {
     if (requestedPreserveGlobals === owner._vm.preserveGlobals) return null;
 
     const childOptions = { ...(owner.options || {}), preserveGlobals: requestedPreserveGlobals };
+    // run 级 sourcePath 也要带到子 VM：隔离运行换的是 VM 实例，源文件没变，
+    // import 的解析基准不能跟着丢回 cwd。
+    if (Object.prototype.hasOwnProperty.call(options, 'sourcePath')) {
+        childOptions.sourcePath = options.sourcePath;
+    }
     const forwardedOptions = { ...options };
     delete forwardedOptions.isolatedRun;
     delete forwardedOptions.preserveGlobals;

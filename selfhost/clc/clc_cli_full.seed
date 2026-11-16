@@ -1121,7 +1121,7 @@ fn strBuilder() {
   return { parts: [] }
 }
 
-fn sbAdd(sb: any s) {
+fn sbAdd(sb: any s: string) {
   push(sb.parts s)
   return sb
 }
@@ -1548,7 +1548,7 @@ fn gCIntExpr(expr: any) {
  * 纯表达式（主体已由 isSimpleMatchSubject 保证是标识符/字面量），所以不存在
  * 「急切求值让护栏失效」的问题（对比 docs/CLC_CODEGEN_FIXES.md §9 的 `&&` 缺陷）。
  */
-fn gMatchCond(pat: any subj: any) {
+fn gMatchCond(pat: any subj: string) {
   if pat.kind == "wildcard" { return "sl_bool(1)" }
   if pat.kind == "number" {
     if includes(pat.value ".") { return "sl_v_eq(" + subj + ", sl_dbl(" + pat.value + "))" }
@@ -1826,7 +1826,7 @@ fn gWin32Call(prop cArgs) {
  * 用 C 的三元式而不是"先算内置再覆盖"：三元式**只求值被选中的那一支**，
  * 不会白跑内置、也不会重复求值实参。
  */
-fn methodFirst(node: any obj: any prop: any builtinExpr: any mArgs: any) {
+fn methodFirst(node: any obj: string prop: string builtinExpr: string mArgs: any) {
   if node.type != "Identifier" { return builtinExpr }
   suffix = ""
   for a in mArgs {

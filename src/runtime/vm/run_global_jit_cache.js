@@ -1,5 +1,7 @@
 'use strict';
 
+const { runCacheKey } = require('./run_cache_key');
+
 function tryRunFromGlobalJitCache(
     owner,
     code,
@@ -14,7 +16,8 @@ function tryRunFromGlobalJitCache(
     }
 
     const processedCode = typeof code === 'string' ? code.replace(/;/g, '\n') : code;
-    const h = owner.hash(processedCode);
+    const keyCode = runCacheKey(owner, processedCode);
+    const h = owner.hash(keyCode);
     const gBc = globalBcCache.get(h);
     if (!gBc) return { handled: false, result: null };
 
@@ -57,7 +60,7 @@ function tryRunFromGlobalJitCache(
     owner._cachedGl = gl;
     owner._cachedResult = gJit.cr;
     owner._lastOriginalCode = code;
-    owner._lastCode = processedCode;
+    owner._lastCode = keyCode;
     owner._lastBc = gBc;
     return { handled: true, result: gJit.cr };
 }

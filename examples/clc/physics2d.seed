@@ -1,0 +1,1009 @@
+// =============================================================================
+// physics2d.seed —— 完全用 SeedLang 写的 2D 刚体物理引擎
+// -----------------------------------------------------------------------------
+// 能力：半隐式欧拉积分 / 重力与阻尼 / 圆 + 旋转盒(OBB) / 包围圆宽相 /
+//       圆-圆、圆-OBB、OBB-OBB(SAT) 窄相 / 顺序冲量求解器(法向+摩擦) /
+//       位置投影修正 / 静态体 / 距离约束(关节)
+//
+// 设计约束（三引擎实测得出，见 scratch/probe_physics*.seed）：
+//   1. 所有浮点状态放在【顶层平行数组】里。CLC 会把【嵌套数组 / 数组中的对象】
+//      的浮点字段截断成整数（probe_physics.seed 的 P2/P3），平行数组则无损。
+//   2. 顶层绝不声明 i/j/q/dx/nx 这类短名 —— CLC 按名字判定全局/局部，
+//      同名会让函数局部被当成全局（见 docs/CLC_TYPE_ANNOTATIONS.md §32）。
+//      因此下面所有函数内局部变量用短名，顶层一律用 w* / b* / k* / j* / cd* / sat*。
+//   3. 避开 atan2（解释器未定义）、randomInt（CLC 无声明）、pow（CLC 对小数指数返回 1）。
+//   4. 数组预分配 + 索引赋值，不用 clear()；多返回值用全局 out 变量传递。
+//
+// 用法（import 按【引用方所在目录】解析，cwd 兜底；所以任意目录都能跑）：
+//   import "examples/clc/physics2d.seed"
+//   worldInit()
+//   addBox(...) / addCircle(...) / addJoint(...)
+//   while ... { step() }
+// =============================================================================
+
+// ---------------------------- 世界参数 ---------------------------------------
+wGX = 0.0                // 重力 x
+wGY = 180.0              // 重力 y（屏幕坐标，向下为正）
+wDT = 1.0 / 60.0         // 固定步长
+wIter = 10               // 速度求解迭代次数
+wSlop = 0.05             // 允许穿透
+wCorrection = 0.45       // 位置投影比例
+wLinDamp = 0.9995        // 线性阻尼
+wAngDamp = 0.998         // 角阻尼
+wRestThreshold = 30.0    // 低于该相对法向速度不产生弹性，避免堆叠抖动
+wMaxBodies = 64
+wMaxContacts = 512
+wMaxJoints = 32
+
+wTime = 0.0
+wFrame = 0
+wContactCount = 0
+wPairTests = 0
+wNarrowTests = 0
+wMaxPenetration = 0.0
+wKineticEnergy = 0.0
+// 跨模块诊断：import 的标量是快照，数组按引用共享，所以浮点诊断量写进数组。
+// 索引：0=最大穿透 1=仿真时间 2=帧号 3=接触数 4=宽相命中 5=窄相次数 6=总动能
+wDiag = []
+
+// ---------------------------- 刚体状态（平行数组） ----------------------------
+// bType: 0 = 圆, 1 = 盒(OBB)
+bN = 0
+bX = []
+bY = []
+bVX = []
+bVY = []
+bA = []
+bW = []
+bIM = []
+bII = []
+bType = []
+bR = []
+bHW = []
+bHH = []
+bRad = []
+bRest = []
+bFric = []
+bTag = []
+
+// ---------------------------- 接触（每帧重建） --------------------------------
+kA = []
+kB = []
+kNX = []
+kNY = []
+kPX = []
+kPY = []
+kD = []
+kPn = []                 // 累积法向冲量（顺序冲量求解器必需）
+kPt = []                 // 累积切向（摩擦）冲量
+kFirst = []              // 同一对刚体的第 1 个接触点=1，第 2 个=0（弹性只施加一次）
+kPrevA = []              // 上一帧的接触对，用于判断「新接触」
+kPrevB = []
+kPrevN = 0
+kN = 0
+
+// ---------------------------- 距离约束 ---------------------------------------
+jA = []
+jB = []
+jLen = []
+jN = 0
+
+// ---------------------------- 碰撞结果 out 变量 ------------------------------
+cdNX = 0.0
+cdNY = 0.0
+cdP1X = 0.0
+cdP1Y = 0.0
+cdD1 = 0.0
+cdP2X = 0.0
+cdP2Y = 0.0
+cdD2 = 0.0
+cdCount = 0
+
+// ---------------------------- SAT 中间结果 -----------------------------------
+satBest = 100000000.0
+satNX = 0.0
+satNY = 0.0
+satSeparated = 0
+vtxX = 0.0
+vtxY = 0.0
+
+// ---------------------------- 小工具 -----------------------------------------
+// ⚠️ 这里【不能】定义 fmin/fmax/clampV 这类「只 return 形参」的小函数：
+//   - CLC 会把它们的返回类型推成 long long（实测 `long long sl_fmax(...)`），
+//     浮点结果被截断：fmax(0.161-0.05, 0.0) → 0，位置修正直接失效；
+//   - 加 `: float` 返回标注能修 CLC，但 VM 会对标注做运行时类型检查，
+//     报 `Return type mismatch: expected 'float', got 'number'`，整个模块失效。
+// 因此 min/max/clamp 一律【内联成局部赋值】（局部变量由赋值源决定类型，三引擎一致）。
+// fabs 的函数体有 `0.0 - v` 这个浮点运算证据，CLC 能推成 double，可以保留。
+fn fabs(v) {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+// ---------------------------- 初始化 / 世界复位 ------------------------------
+// 预分配所有数组：CLC 对「顶层数组 + 索引赋值」的类型判断最可靠，
+// 也避免运行中反复 push 或依赖 clear()（三引擎语义不一致）。
+fn worldInit() {
+    q = 0
+    while q < wMaxBodies {
+        push(bX 0.0)
+        push(bY 0.0)
+        push(bVX 0.0)
+        push(bVY 0.0)
+        push(bA 0.0)
+        push(bW 0.0)
+        push(bIM 0.0)
+        push(bII 0.0)
+        push(bType 0)
+        push(bR 0.0)
+        push(bHW 0.0)
+        push(bHH 0.0)
+        push(bRad 0.0)
+        push(bRest 0.0)
+        push(bFric 0.0)
+        push(bTag 0)
+        q = q + 1
+    }
+    q = 0
+    while q < wMaxContacts {
+        push(kA 0)
+        push(kB 0)
+        push(kNX 0.0)
+        push(kNY 0.0)
+        push(kPX 0.0)
+        push(kPY 0.0)
+        push(kD 0.0)
+        push(kPn 0.0)
+        push(kPt 0.0)
+        push(kFirst 0)
+        push(kPrevA 0)
+        push(kPrevB 0)
+        q = q + 1
+    }
+    q = 0
+    while q < wMaxJoints {
+        push(jA 0)
+        push(jB 0)
+        push(jLen 0.0)
+        q = q + 1
+    }
+    q = 0
+    while q < 16 {
+        push(wDiag 0.0)
+        q = q + 1
+    }
+    bN = 0
+    kN = 0
+    jN = 0
+    wTime = 0.0
+    wFrame = 0
+    wPairTests = 0
+    wNarrowTests = 0
+    wMaxPenetration = 0.0
+    return 0
+}
+
+// 场景复位：只把计数清零，数组槽位复用（避免重新分配）
+fn sceneReset() {
+    bN = 0
+    kN = 0
+    jN = 0
+    wTime = 0.0
+    wFrame = 0
+    wPairTests = 0
+    wNarrowTests = 0
+    wMaxPenetration = 0.0
+    return 0
+}
+
+// addBody(shape x y angle s1 s2 mass rest fric tag)
+//   shape=0 圆：s1=半径；shape=1 盒：s1=半宽 s2=半高；mass<=0 视为静态体
+fn addBody(shape x y angle s1 s2 mass rest fric tag) {
+    idx = bN
+    // SeedLang 的 if/while 是块级作用域：块内首次赋值的名字在块外不可见，
+    // 所以跨分支使用的局部变量必须在函数体开头先声明。
+    inertia = 1.0
+    if idx >= wMaxBodies { return 0 - 1 }
+    bType[idx] = shape
+    bX[idx] = x
+    bY[idx] = y
+    bVX[idx] = 0.0
+    bVY[idx] = 0.0
+    bA[idx] = angle
+    bW[idx] = 0.0
+    bRest[idx] = rest
+    bFric[idx] = fric
+    bTag[idx] = tag
+    if shape == 0 {
+        bR[idx] = s1
+        bHW[idx] = s1
+        bHH[idx] = s1
+        bRad[idx] = s1
+        inertia = 0.5 * mass * s1 * s1
+    } else {
+        bR[idx] = 0.0
+        bHW[idx] = s1
+        bHH[idx] = s2
+        bRad[idx] = sqrt(s1 * s1 + s2 * s2)
+        inertia = mass * (s1 * s1 + s2 * s2) / 3.0
+    }
+    if mass <= 0.0 {
+        bIM[idx] = 0.0
+        bII[idx] = 0.0
+    } else {
+        bIM[idx] = 1.0 / mass
+        bII[idx] = 1.0 / inertia
+    }
+    bN = idx + 1
+    return idx
+}
+
+fn addCircle(x y r mass rest fric tag) {
+    return addBody(0 x y 0.0 r r mass rest fric tag)
+}
+
+fn addBox(x y hw hh angle mass rest fric tag) {
+    return addBody(1 x y angle hw hh mass rest fric tag)
+}
+
+fn setVelocity(idx vx vy omega) {
+    bVX[idx] = vx
+    bVY[idx] = vy
+    bW[idx] = omega
+    return 0
+}
+
+// 锁定旋转（fixedRotation）：逆惯量置 0，角速度清零。
+// 密排盒堆叠里，微小旋转会让 SAT 的最小穿透轴在 x/y 间跳变，
+// 法向被选成水平方向从而把堆叠推散；锁定旋转可让接触轴保持轴对齐。
+// 需要角动力学的刚体不要调用它。
+fn lockRotation(idx) {
+    bII[idx] = 0.0
+    bW[idx] = 0.0
+    bA[idx] = 0.0
+    return 0
+}
+
+fn addJoint(i j restLen) {
+    if jN >= wMaxJoints { return 0 - 1 }
+    jA[jN] = i
+    jB[jN] = j
+    if restLen < 0.0 {
+        dx = bX[j] - bX[i]
+        dy = bY[j] - bY[i]
+        jLen[jN] = sqrt(dx * dx + dy * dy)
+    } else {
+        jLen[jN] = restLen
+    }
+    jN = jN + 1
+    return 0
+}
+
+// ---------------------------- 几何辅助 ---------------------------------------
+// 取盒 idx 的第 which 个顶点（0=(+,+) 1=(-,+) 2=(+,-) 3=(-,-)），结果写入 vtxX/vtxY
+fn vertexOf(idx which c s) {
+    hx = bHW[idx]
+    hy = bHH[idx]
+    sx = 1.0
+    sy = 1.0
+    if which == 1 { sx = 0.0 - 1.0 }
+    if which == 2 { sy = 0.0 - 1.0 }
+    if which == 3 {
+        sx = 0.0 - 1.0
+        sy = 0.0 - 1.0
+    }
+    lx = sx * hx
+    ly = sy * hy
+    vtxX = bX[idx] + lx * c - ly * s
+    vtxY = bY[idx] + lx * s + ly * c
+    return 0
+}
+
+// 单轴 SAT 测试：ax/ay 为单位轴；命中则更新 satBest/satNX/satNY，分离则置 satSeparated=1
+fn satTest(i j ax ay) {
+    ca = cos(bA[i])
+    sa = sin(bA[i])
+    cb = cos(bA[j])
+    sb = sin(bA[j])
+    ra = bHW[i] * fabs(ax * ca + ay * sa) + bHH[i] * fabs(ax * (0.0 - sa) + ay * ca)
+    rb = bHW[j] * fabs(ax * cb + ay * sb) + bHH[j] * fabs(ax * (0.0 - sb) + ay * cb)
+    dd = (bX[j] - bX[i]) * ax + (bY[j] - bY[i]) * ay
+    ov = ra + rb - fabs(dd)
+    if ov <= 0.0 {
+        satSeparated = 1
+        return 0
+    }
+    if ov < satBest {
+        satBest = ov
+        satNX = ax
+        satNY = ay
+    }
+    return 1
+}
+
+// ---------------------------- 窄相：圆-圆 ------------------------------------
+// 法向约定：始终由 A 指向 B
+fn collideCircleCircle(i j) {
+    dx = bX[j] - bX[i]
+    dy = bY[j] - bY[i]
+    rsum = bR[i] + bR[j]
+    d2 = dx * dx + dy * dy
+    if d2 >= rsum * rsum { return 0 }
+    d = sqrt(d2)
+    if d < 0.000001 {
+        cdNX = 0.0
+        cdNY = 1.0
+        cdD1 = rsum
+    } else {
+        cdNX = dx / d
+        cdNY = dy / d
+        cdD1 = rsum - d
+    }
+    cdP1X = bX[i] + cdNX * (bR[i] - cdD1 * 0.5)
+    cdP1Y = bY[i] + cdNY * (bR[i] - cdD1 * 0.5)
+    cdD2 = 0.0
+    cdCount = 1
+    return 1
+}
+
+// ---------------------------- 窄相：圆(A) - OBB(B) ---------------------------
+fn collideCircleBox(i j) {
+    ca = cos(bA[j])
+    sa = sin(bA[j])
+    dx = bX[i] - bX[j]
+    dy = bY[i] - bY[j]
+    // 世界坐标 → 盒局部坐标（旋转矩阵转置）
+    lx = dx * ca + dy * sa
+    ly = 0.0 - dx * sa + dy * ca
+    hw = bHW[j]
+    hh = bHH[j]
+    // clamp 内联：避免小工具函数被 CLC 推成整数返回
+    qx = lx
+    if qx < 0.0 - hw { qx = 0.0 - hw }
+    if qx > hw { qx = hw }
+    qy = ly
+    if qy < 0.0 - hh { qy = 0.0 - hh }
+    if qy > hh { qy = hh }
+    ddx = lx - qx
+    ddy = ly - qy
+    dist2 = ddx * ddx + ddy * ddy
+    r = bR[i]
+    // 同上：这三个量在 if 分支里赋值、分支外还要用，先声明
+    nlx = 0.0
+    nly = 0.0
+    depth = 0.0
+    if dist2 > r * r { return 0 }
+    if dist2 > 0.00000001 {
+        dist = sqrt(dist2)
+        nlx = ddx / dist
+        nly = ddy / dist
+        depth = r - dist
+    } else {
+        // 圆心落在盒内：沿最浅的面推出
+        ox = hw - fabs(lx)
+        oy = hh - fabs(ly)
+        if ox < oy {
+            if lx > 0.0 { nlx = 1.0 } else { nlx = 0.0 - 1.0 }
+            nly = 0.0
+            depth = r + ox
+            qx = hw * nlx
+            qy = ly
+        } else {
+            nlx = 0.0
+            if ly > 0.0 { nly = 1.0 } else { nly = 0.0 - 1.0 }
+            depth = r + oy
+            qx = lx
+            qy = hh * nly
+        }
+    }
+    // 局部法向是「盒 → 圆」，取反得到 A(圆) → B(盒)
+    cdNX = 0.0 - (nlx * ca - nly * sa)
+    cdNY = 0.0 - (nlx * sa + nly * ca)
+    cdD1 = depth
+    cdP1X = bX[j] + qx * ca - qy * sa
+    cdP1Y = bY[j] + qx * sa + qy * ca
+    cdD2 = 0.0
+    cdCount = 1
+    return 1
+}
+
+// ---------------------------- 窄相：OBB - OBB (SAT) --------------------------
+// 4 条分离轴取最小穿透；接触点用「入射盒顶点 + 参考面裁剪」的简化双点形式。
+fn collideBoxBox(i j) {
+    ca = cos(bA[i])
+    sa = sin(bA[i])
+    cb = cos(bA[j])
+    sb = sin(bA[j])
+    satBest = 100000000.0
+    satNX = 0.0
+    satNY = 0.0
+    satSeparated = 0
+    satTest(i j ca sa)
+    if satSeparated == 0 { satTest(i j 0.0 - sa ca) }
+    if satSeparated == 0 { satTest(i j cb sb) }
+    if satSeparated == 0 { satTest(i j 0.0 - sb cb) }
+    if satSeparated == 1 { return 0 }
+
+    dx = bX[j] - bX[i]
+    dy = bY[j] - bY[i]
+    if dx * satNX + dy * satNY < 0.0 {
+        satNX = 0.0 - satNX
+        satNY = 0.0 - satNY
+    }
+    cdNX = satNX
+    cdNY = satNY
+
+    // A 在法向上的支撑面：faceOffset = dot(centerA, n) + rA
+    ra = bHW[i] * fabs(satNX * ca + satNY * sa) + bHH[i] * fabs(satNX * (0.0 - sa) + satNY * ca)
+    faceOffset = bX[i] * satNX + bY[i] * satNY + ra
+
+    // 找 B 的 4 个顶点里穿进参考面最深的两个（sep 最大者即沿 -n 最前方的入射点）
+    s1 = 0.0 - 100000000.0
+    s2 = 0.0 - 100000000.0
+    p1x = 0.0
+    p1y = 0.0
+    p2x = 0.0
+    p2y = 0.0
+    v = 0
+    while v < 4 {
+        vertexOf(j v cb sb)
+        sep = faceOffset - (vtxX * satNX + vtxY * satNY)
+        if sep > s1 {
+            s2 = s1
+            p2x = p1x
+            p2y = p1y
+            s1 = sep
+            p1x = vtxX
+            p1y = vtxY
+        } else {
+            if sep > s2 {
+                s2 = sep
+                p2x = vtxX
+                p2y = vtxY
+            }
+        }
+        v = v + 1
+    }
+
+    cdCount = 0
+    cdD1 = 0.0
+    cdD2 = 0.0
+    if s1 > 0.0 {
+        dp = s1
+        if satBest < dp { dp = satBest }
+        cdP1X = p1x - satNX * dp * 0.5
+        cdP1Y = p1y - satNY * dp * 0.5
+        cdD1 = dp
+        cdCount = 1
+        if s2 > 0.0 and s2 > s1 * 0.3 {
+            dp2 = s2
+            if satBest < dp2 { dp2 = satBest }
+            cdP2X = p2x - satNX * dp2 * 0.5
+            cdP2Y = p2y - satNY * dp2 * 0.5
+            cdD2 = dp2
+            cdCount = 2
+        }
+    }
+    if cdCount == 0 { return 0 }
+    return 1
+}
+
+// 分派：统一让法向由 i 指向 j
+fn collide(i j) {
+    ta = bType[i]
+    tb = bType[j]
+    if ta == 0 and tb == 0 { return collideCircleCircle(i j) }
+    if ta == 0 and tb == 1 { return collideCircleBox(i j) }
+    if ta == 1 and tb == 0 {
+        hit = collideCircleBox(j i)
+        cdNX = 0.0 - cdNX
+        cdNY = 0.0 - cdNY
+        return hit
+    }
+    return collideBoxBox(i j)
+}
+
+fn addContactPair(i j) {
+    if kN < wMaxContacts - 2 {
+        kA[kN] = i
+        kB[kN] = j
+        kNX[kN] = cdNX
+        kNY[kN] = cdNY
+        kPX[kN] = cdP1X
+        kPY[kN] = cdP1Y
+        kD[kN] = cdD1
+        kFirst[kN] = 1
+        kN = kN + 1
+        if cdD1 > wMaxPenetration { wMaxPenetration = cdD1 }
+        if cdCount == 2 {
+            kA[kN] = i
+            kB[kN] = j
+            kNX[kN] = cdNX
+            kNY[kN] = cdNY
+            kPX[kN] = cdP2X
+            kPY[kN] = cdP2Y
+            kD[kN] = cdD2
+            kFirst[kN] = 0
+            kN = kN + 1
+            if cdD2 > wMaxPenetration { wMaxPenetration = cdD2 }
+        }
+    }
+    return 0
+}
+
+// ---------------------------- 宽相 + 接触生成 --------------------------------
+fn detectContacts() {
+    kN = 0
+    i = 0
+    while i < bN {
+        j = i + 1
+        while j < bN {
+            if bIM[i] > 0.0 or bIM[j] > 0.0 {
+                dx = bX[j] - bX[i]
+                dy = bY[j] - bY[i]
+                rr = bRad[i] + bRad[j]
+                if dx * dx + dy * dy < rr * rr {
+                    wPairTests = wPairTests + 1
+                    wNarrowTests = wNarrowTests + 1
+                    hit = collide(i j)
+                    if hit == 1 { addContactPair(i j) }
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// ---------------------------- 弹性（每帧仅一次） -----------------------------
+// 用「碰撞前」的相对法向速度算出一次额外冲量，之后求解器只把 vn 收敛到 0。
+// 这样 (1+e) 不会在 wIter 次迭代里被反复乘进系统。
+// 另外只对【新形成的接触对】施加：持久接触（堆叠）每帧都弹会形成正反馈
+// （能量↑ → vn 更负 → 又触发弹性 → 能量↑↑，实测 f=350 后每帧 x1.15 发散）。
+fn savePrevContacts() {
+    kPrevN = kN
+    q = 0
+    while q < kN {
+        kPrevA[q] = kA[q]
+        kPrevB[q] = kB[q]
+        q = q + 1
+    }
+    return 0
+}
+
+fn pairWasTouching(i j) {
+    q = 0
+    while q < kPrevN {
+        if kPrevA[q] == i and kPrevB[q] == j { return 1 }
+        q = q + 1
+    }
+    return 0
+}
+
+fn applyRestitution() {
+    c = 0
+    while c < kN {
+        i = kA[c]
+        j = kB[c]
+        nx = kNX[c]
+        ny = kNY[c]
+        px = kPX[c]
+        py = kPY[c]
+        imA = bIM[i]
+        imB = bIM[j]
+        // 盒-盒会生成 2 个接触点，弹性只在该对的第一个点施加，否则双倍注入能量
+        if imA + imB > 0.0 and kFirst[c] == 1 and pairWasTouching(i j) == 0 {
+            rax = px - bX[i]
+            ray = py - bY[i]
+            rbx = px - bX[j]
+            rby = py - bY[j]
+            rvx = (bVX[j] - bW[j] * rby) - (bVX[i] - bW[i] * ray)
+            rvy = (bVY[j] + bW[j] * rbx) - (bVY[i] + bW[i] * rax)
+            vn = rvx * nx + rvy * ny
+            if vn < 0.0 - wRestThreshold {
+                raCrossN = rax * ny - ray * nx
+                rbCrossN = rbx * ny - rby * nx
+                kn = imA + imB + raCrossN * raCrossN * bII[i] + rbCrossN * rbCrossN * bII[j]
+                if kn > 0.0 {
+                    e = bRest[i]
+                    if bRest[j] < e { e = bRest[j] }
+                    // 目标分离速度 = e*|vn|，故总冲量必须是 (1+e)*|vn|/kn。
+                    // 只给 e*|vn| 的话 vn 仍为负，会被后面的非弹性求解器消成 0（球不反弹）。
+                    jn = (0.0 - vn) * (1.0 + e) / kn
+                    bVX[i] = bVX[i] - jn * nx * imA
+                    bVY[i] = bVY[i] - jn * ny * imA
+                    bW[i] = bW[i] - raCrossN * jn * bII[i]
+                    bVX[j] = bVX[j] + jn * nx * imB
+                    bVY[j] = bVY[j] + jn * ny * imB
+                    bW[j] = bW[j] + rbCrossN * jn * bII[j]
+                }
+            }
+        }
+        c = c + 1
+    }
+    return 0
+}
+
+// ---------------------------- 冲量求解器 -------------------------------------
+// 每帧接触重建，累积冲量清零（warm starting 留作后续扩展）
+fn resetContactImpulses() {
+    c = 0
+    while c < kN {
+        kPn[c] = 0.0
+        kPt[c] = 0.0
+        c = c + 1
+    }
+    return 0
+}
+
+fn solveOne(c) {
+    i = kA[c]
+    j = kB[c]
+    nx = kNX[c]
+    ny = kNY[c]
+    px = kPX[c]
+    py = kPY[c]
+    imA = bIM[i]
+    imB = bIM[j]
+    iiA = bII[i]
+    iiB = bII[j]
+    if imA + imB <= 0.0 { return 0 }
+
+    rax = px - bX[i]
+    ray = py - bY[i]
+    rbx = px - bX[j]
+    rby = py - bY[j]
+
+    // 相对速度（B 接触点 - A 接触点），cross(w, r) = (-w*r.y, w*r.x)
+    rvx = (bVX[j] - bW[j] * rby) - (bVX[i] - bW[i] * ray)
+    rvy = (bVY[j] + bW[j] * rbx) - (bVY[i] + bW[i] * rax)
+    vn = rvx * nx + rvy * ny
+    if vn > 0.0 { return 0 }
+
+    raCrossN = rax * ny - ray * nx
+    rbCrossN = rbx * ny - rby * nx
+    kn = imA + imB + raCrossN * raCrossN * iiA + rbCrossN * rbCrossN * iiB
+    if kn <= 0.0 { return 0 }
+
+    // ⚠️ 弹性统一在 applyRestitution() 里按「碰撞前速度」每帧只施加一次，
+    // 本求解器只做非弹性约束，不注入能量。
+    // ⚠️ 必须用【累积冲量】：每轮只施加增量，总冲量 clamp 到 >=0。
+    // 否则 10 次迭代各自重算全量冲量，多层堆叠的接触互相推挤会逐帧放大
+    // （实测关闭弹性仍 f=350 后每帧 x1.12 发散）。
+    lambda = (0.0 - vn) / kn
+    pn = kPn[c] + lambda
+    if pn < 0.0 { pn = 0.0 }
+    dPn = pn - kPn[c]
+    kPn[c] = pn
+    bVX[i] = bVX[i] - dPn * nx * imA
+    bVY[i] = bVY[i] - dPn * ny * imA
+    bW[i] = bW[i] - raCrossN * dPn * iiA
+    bVX[j] = bVX[j] + dPn * nx * imB
+    bVY[j] = bVY[j] + dPn * ny * imB
+    bW[j] = bW[j] + rbCrossN * dPn * iiB
+
+    // 库仑摩擦：切向冲量，大小受法向冲量约束
+    rvx = (bVX[j] - bW[j] * rby) - (bVX[i] - bW[i] * ray)
+    rvy = (bVY[j] + bW[j] * rbx) - (bVY[i] + bW[i] * rax)
+    vn2 = rvx * nx + rvy * ny
+    tvx = rvx - vn2 * nx
+    tvy = rvy - vn2 * ny
+    tl = sqrt(tvx * tvx + tvy * tvy)
+    if tl > 0.000001 {
+        tx = tvx / tl
+        ty = tvy / tl
+        raCrossT = rax * ty - ray * tx
+        rbCrossT = rbx * ty - rby * tx
+        kt = imA + imB + raCrossT * raCrossT * iiA + rbCrossT * rbCrossT * iiB
+        if kt > 0.0 {
+            lambdaT = (0.0 - (rvx * tx + rvy * ty)) / kt
+            mu = sqrt(fabs(bFric[i] * bFric[j]))
+            mf = kPn[c] * mu
+            pt = kPt[c] + lambdaT
+            if pt > mf { pt = mf }
+            if pt < 0.0 - mf { pt = 0.0 - mf }
+            dPt = pt - kPt[c]
+            kPt[c] = pt
+            bVX[i] = bVX[i] - dPt * tx * imA
+            bVY[i] = bVY[i] - dPt * ty * imA
+            bW[i] = bW[i] - raCrossT * dPt * iiA
+            bVX[j] = bVX[j] + dPt * tx * imB
+            bVY[j] = bVY[j] + dPt * ty * imB
+            bW[j] = bW[j] + rbCrossT * dPt * iiB
+        }
+    }
+    return 0
+}
+
+// 距离约束：消除沿连线方向的相对速度
+fn solveJointsVelocity() {
+    q = 0
+    while q < jN {
+        i = jA[q]
+        j = jB[q]
+        dx = bX[j] - bX[i]
+        dy = bY[j] - bY[i]
+        d2 = dx * dx + dy * dy
+        if d2 > 0.00000001 {
+            d = sqrt(d2)
+            nx = dx / d
+            ny = dy / d
+            imS = bIM[i] + bIM[j]
+            if imS > 0.0 {
+                vn = (bVX[j] - bVX[i]) * nx + (bVY[j] - bVY[i]) * ny
+                jv = (0.0 - vn) / imS
+                bVX[i] = bVX[i] - jv * nx * bIM[i]
+                bVY[i] = bVY[i] - jv * ny * bIM[i]
+                bVX[j] = bVX[j] + jv * nx * bIM[j]
+                bVY[j] = bVY[j] + jv * ny * bIM[j]
+            }
+        }
+        q = q + 1
+    }
+    return 0
+}
+
+fn solveContacts() {
+    it = 0
+    while it < wIter {
+        c = 0
+        while c < kN {
+            solveOne(c)
+            c = c + 1
+        }
+        solveJointsVelocity()
+        it = it + 1
+    }
+    return 0
+}
+
+// ---------------------------- 位置修正 ---------------------------------------
+fn correctPositions() {
+    c = 0
+    while c < kN {
+        i = kA[c]
+        j = kB[c]
+        imS = bIM[i] + bIM[j]
+        if imS > 0.0 {
+            pen = kD[c] - wSlop
+            if pen < 0.0 { pen = 0.0 }
+            corr = pen / imS * wCorrection
+            bX[i] = bX[i] - corr * kNX[c] * bIM[i]
+            bY[i] = bY[i] - corr * kNY[c] * bIM[i]
+            bX[j] = bX[j] + corr * kNX[c] * bIM[j]
+            bY[j] = bY[j] + corr * kNY[c] * bIM[j]
+        }
+        c = c + 1
+    }
+    return 0
+}
+
+fn correctJoints() {
+    // ⚠️ 距离局部变量用 jdx/jdy/jd2/jd 专属名：CLC 的类型集合按【名字】存储，
+    // 用 dx/dy/d2/d 会被别的函数串味成 long long（生成 C 里实测
+    // `long long sl_dx`，浮点差值被截断），关节长度于是算错。
+    q = 0
+    while q < jN {
+        i = jA[q]
+        j = jB[q]
+        jdx = bX[j] - bX[i]
+        jdy = bY[j] - bY[i]
+        jd2 = jdx * jdx + jdy * jdy
+        if jd2 > 0.00000001 {
+            jd = sqrt(jd2)
+            imS = bIM[i] + bIM[j]
+            if imS > 0.0 {
+                diff = (jd - jLen[q]) / jd * 0.6
+                wi = bIM[i] / imS
+                wj = bIM[j] / imS
+                bX[i] = bX[i] + jdx * diff * wi
+                bY[i] = bY[i] + jdy * diff * wi
+                bX[j] = bX[j] - jdx * diff * wj
+                bY[j] = bY[j] - jdy * diff * wj
+            }
+        }
+        q = q + 1
+    }
+    return 0
+}
+
+// ---------------------------- 积分 -------------------------------------------
+fn integrate() {
+    i = 0
+    while i < bN {
+        if bIM[i] > 0.0 {
+            bVX[i] = bVX[i] + wGX * wDT
+            bVY[i] = bVY[i] + wGY * wDT
+            bVX[i] = bVX[i] * wLinDamp
+            bVY[i] = bVY[i] * wLinDamp
+            bW[i] = bW[i] * wAngDamp
+            bX[i] = bX[i] + bVX[i] * wDT
+            bY[i] = bY[i] + bVY[i] * wDT
+            bA[i] = bA[i] + bW[i] * wDT
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// ---------------------------- 一步 -------------------------------------------
+fn step() {
+    wMaxPenetration = 0.0
+    integrate()
+    savePrevContacts()
+    detectContacts()
+    resetContactImpulses()
+    applyRestitution()
+    solveContacts()
+    correctPositions()
+    correctJoints()
+    wContactCount = kN
+    wFrame = wFrame + 1
+    wTime = wTime + wDT
+    wDiag[0] = wMaxPenetration
+    wDiag[1] = wTime
+    wDiag[2] = wFrame
+    wDiag[3] = wContactCount
+    wDiag[4] = wPairTests
+    wDiag[5] = wNarrowTests
+    wDiag[6] = totalKineticEnergy()
+    wDiag[7] = bN
+    return 0
+}
+
+// ---------------------------- 诊断量 -----------------------------------------
+fn totalKineticEnergy() {
+    s = 0.0
+    i = 0
+    while i < bN {
+        if bIM[i] > 0.0 {
+            m = 1.0 / bIM[i]
+            s = s + 0.5 * m * (bVX[i] * bVX[i] + bVY[i] * bVY[i])
+        }
+        i = i + 1
+    }
+    wKineticEnergy = s
+    return s
+}
+
+fn maxSpeed() {
+    ms = 0.0
+    i = 0
+    while i < bN {
+        v2 = bVX[i] * bVX[i] + bVY[i] * bVY[i]
+        if v2 > ms { ms = v2 }
+        i = i + 1
+    }
+    return sqrt(ms)
+}
+
+fn lowestDynamicY() {
+    ly = 0.0 - 100000000.0
+    i = 0
+    while i < bN {
+        if bIM[i] > 0.0 {
+            if bY[i] > ly { ly = bY[i] }
+        }
+        i = i + 1
+    }
+    return ly
+}
+
+// ---------------------------- 跨模块访问 API ---------------------------------
+// 坑（实测）：`import` 后主脚本拿到的顶层【标量】是导入时的值快照，
+// 模块内函数修改的是模块自己的全局（数组按引用共享，所以 bX/bY 能直接读）。
+// 因此标量一律走 getter/setter，不直接读模块变量。CLC 是编译期内联、
+// 三引擎行为一致，也避免依赖各后端的 import 细节。
+fn setGravity(gx gy) {
+    wGX = gx
+    wGY = gy
+    return 0
+}
+
+fn setIterations(n) {
+    wIter = n
+    return 0
+}
+
+fn setStepSize(dt) {
+    wDT = dt
+    return 0
+}
+
+fn setDamping(lin ang) {
+    wLinDamp = lin
+    wAngDamp = ang
+    return 0
+}
+
+fn setRestThreshold(v) {
+    wRestThreshold = v
+    return 0
+}
+
+fn setCorrection(v slop) {
+    wCorrection = v
+    wSlop = slop
+    return 0
+}
+
+fn bodyCount() {
+    return bN
+}
+
+fn bodyX(i) {
+    return bX[i]
+}
+
+fn bodyY(i) {
+    return bY[i]
+}
+
+fn bodyA(i) {
+    return bA[i]
+}
+
+fn bodyVX(i) {
+    return bVX[i]
+}
+
+fn bodyVY(i) {
+    return bVY[i]
+}
+
+fn bodyW(i) {
+    return bW[i]
+}
+
+fn bodyType(i) {
+    return bType[i]
+}
+
+fn bodyR(i) {
+    return bR[i]
+}
+
+fn bodyHW(i) {
+    return bHW[i]
+}
+
+fn bodyHH(i) {
+    return bHH[i]
+}
+
+fn bodyTag(i) {
+    return bTag[i]
+}
+
+fn bodyInvM(i) {
+    return bIM[i]
+}
+
+fn contactCount() {
+    return wContactCount
+}
+
+fn pairTests() {
+    return wPairTests
+}
+
+fn narrowTests() {
+    return wNarrowTests
+}
+
+fn maxPenetration() {
+    return wMaxPenetration
+}
+
+fn frameNumber() {
+    return wFrame
+}
+
+fn worldTime() {
+    return wTime
+}
+
+fn jointCount() {
+    return jN
+}

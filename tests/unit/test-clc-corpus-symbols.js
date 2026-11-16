@@ -177,7 +177,7 @@ test('every seed compiles to C without throwing', () => {
     const failures = [];
     for (const f of SEEDS) {
         try {
-            const c = cli.compileToC(fs.readFileSync(f, 'utf8'));
+            const c = cli.compileToC(fs.readFileSync(f, 'utf8'), { sourcePath: f });
             if (!c || typeof c !== 'string' || c.length < 1000) {
                 failures.push(`${path.relative(ROOT, f)}: suspicious output (${c ? c.length : 0} bytes)`);
             }
@@ -194,7 +194,7 @@ test('no seed emits a reference to a symbol missing from the runtime', () => {
     for (const f of SEEDS) {
         let c;
         try {
-            c = cli.compileToC(fs.readFileSync(f, 'utf8'));
+            c = cli.compileToC(fs.readFileSync(f, 'utf8'), { sourcePath: f });
         } catch (e) {
             continue; // 由上一条测试报告
         }
@@ -222,7 +222,7 @@ test('the bootstrap entry seeds specifically do not reference undefined symbols'
     for (const rel of boot) {
         const f = path.join(ROOT, rel);
         if (!fs.existsSync(f)) { problems.push(`${rel}: missing`); continue; }
-        const missing = findMissingSymbols(cli.compileToC(fs.readFileSync(f, 'utf8')), RUNTIME)
+        const missing = findMissingSymbols(cli.compileToC(fs.readFileSync(f, 'utf8'), { sourcePath: f }), RUNTIME)
             .filter((s) => !KNOWN_UNRESOLVED.has(`${rel}:${s}`));
         if (missing.length) problems.push(`${rel}: ${missing.join(', ')}`);
     }
@@ -235,7 +235,7 @@ test('guard self-check: corpus check fails when sl_exit is removed', () => {
     const removed = RUNTIME.replace(/static long long sl_exit\(long long code\) \{[\s\S]*?\n\}/, '/* removed */');
     if (removed === RUNTIME) return 'self-check setup failed: sl_exit definition not found';
     const f = path.join(ROOT, 'selfhost', 'clc', 'clc_cli_full.seed');
-    const missing = findMissingSymbols(cli.compileToC(fs.readFileSync(f, 'utf8')), removed);
+    const missing = findMissingSymbols(cli.compileToC(fs.readFileSync(f, 'utf8'), { sourcePath: f }), removed);
     if (!missing.includes('sl_exit')) {
         return `guard failed to flag sl_exit (got: ${missing.join(', ') || 'none'})`;
     }
@@ -254,7 +254,7 @@ if (process.env.SEED_CORPUS_CC === '1') {
         try {
             for (const f of SEEDS) {
                 const cFile = path.join(tmp, path.basename(f) + '.c');
-                fs.writeFileSync(cFile, cli.compileToC(fs.readFileSync(f, 'utf8')), 'utf8');
+                fs.writeFileSync(cFile, cli.compileToC(fs.readFileSync(f, 'utf8'), { sourcePath: f }), 'utf8');
                 // 显式 stdio（stdin ignore）+ 编译器目录入 PATH：否则沙箱里 EBUSY、
                 // MSYS2 上 cc1 静默失败，会把环境限制当成语料缺陷。
                 const r = spawnSync(ccPath, ['-fsyntax-only', '-I', ROOT, '-I', path.join(ROOT, 'tools', 'clc'), cFile], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'], env: envWithCompilerOnPath(ccPath) });
