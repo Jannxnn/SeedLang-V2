@@ -8655,9 +8655,19 @@ export function compileToC(source: string, options: any = {}): string {
             const arrValType = v ? exprType(v) : 'long long';
             const arrId = t.object?.type === 'Identifier' ? t.object.name : '';
             const arrElemT = arrId && arrayElementTypes.has(arrId) ? arrayElementTypes.get(arrId)! : '';
-            if (arrElemT === 'double' || arrValType === 'double') return `${pad}{ sl_arr_ensure(${obj}, (${prop})+1); sl_arr_set_dbl(${obj}, ${prop}, (double)(${val})); }`;
-            if (arrValType === 'long long') return `${pad}{ sl_arr_ensure(${obj}, (${prop})+1); sl_arr_set_int(${obj}, ${prop}, ${val}); }`;
-            return `${pad}{ sl_arr_ensure(${obj}, (${prop})+1); sl_arr_set(${obj}, ${prop}, ${boxFnForType(arrValType)}(${val})); }`;
+            /**
+             * **写路径与读路径同权补位级强转**：对象静态类型停在 long long
+             * （"没推出来"默认）时，读路径（5864 行一带）生成
+             * `sl_arr_get((SlArray*)sl_bi, 1)` 位往返，写路径却裸传 `sl_bi`
+             * → ptr-from-int（实测 bench_industry 的 `bi[4] = bi[4] - ...`，
+             * bodies 元素类型未知 → bi long long，200 条）。
+             * 只对 long long 默认补转；char*（字符串下标写）与已知容器保持原样。
+             */
+            const objT2 = t.object ? exprType(t.object) : 'long long';
+            const objSafe = objT2 === 'long long' ? `(SlArray*)${obj}` : obj;
+            if (arrElemT === 'double' || arrValType === 'double') return `${pad}{ sl_arr_ensure(${objSafe}, (${prop})+1); sl_arr_set_dbl(${objSafe}, ${prop}, (double)(${val})); }`;
+            if (arrValType === 'long long') return `${pad}{ sl_arr_ensure(${objSafe}, (${prop})+1); sl_arr_set_int(${objSafe}, ${prop}, ${val}); }`;
+            return `${pad}{ sl_arr_ensure(${objSafe}, (${prop})+1); sl_arr_set(${objSafe}, ${prop}, ${boxFnForType(arrValType)}(${val})); }`;
           }
         }
         const name = t?.name || (typeof t === 'string' ? t : 'v');

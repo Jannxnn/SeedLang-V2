@@ -1507,3 +1507,32 @@ locals/initExprs → scanCaptured 的 funcLevel（`currentFuncInitExprs.has(n)`�
   incompatible-ptr（result 变量 char*/SlArray* 多态）——既有家族在
   大文件上的分布，按族推进；
 - aggregate/classify 工具已固化可重复运行（记得删 tmp 缓存或换文件名）。
+
+## 35. 第二十八轮：数组下标写路径同权补强转（ptr-from-int 200→146）
+
+### 35.1 修法
+
+`x[i] = v` 的数组写路径（8654 行一带）裸传对象表达式——对象静态类型停在
+long long（"没推出来"默认）时，读路径早有位往返强转
+（`sl_arr_get((SlArray*)sl_bi, 1)`，5864 行一带），写路径却裸传 →
+`sl_arr_ensure(sl_bi, ...)` ptr-from-int。修：long long 默认时补
+`(SlArray*)` 强转（char* 下标写与已知容器保持原样）。实测形态：
+bench_industry 的 `bi = bodies[ai]`（bodies 元素类型未知）→ `bi[4] = ...`。
+
+### 35.2 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| 解锁文件总错误 | 667 | **613**（−54） |
+| ptr-from-int（args） | 200 | **146** |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 19 文件溯源后 --write，回归 0 diff |
+
+### 35.3 记账
+
+- **同名跨类型复用**（backtracking_advanced：顶层 `result = []`（4 行）与
+  `result = "OK:" + ...`（146 行）共用一个全局）——存储级多态，类型冲突
+  策略（首容器 init 优先 vs 现行 last-write）需要独立轮次定口径，
+  现状是错误在闭包使用点与 146 行之间搬运；
+- 下一批：incompatible-ptr ×86（同上一族）、int-from-ptr ×82（arr_set 侧
+  的镜像形态）。
