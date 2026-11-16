@@ -1266,3 +1266,48 @@ import 解析的非确定性）**逐个枚举 + 按根因归类**，结论：**�
 
 盘点工具已固化为 `tools/list-compile-rejects.js`（与 `classify-build-fails.js`
 的 gcc 错误层互补：一个管生成层拒绝、一个管 C 产物层编译）。
+
+## 29. 第二十二轮：嵌套 fn 脱糖为闭包变量（生成层拒绝 → 可编译）
+
+### 29.1 方案
+
+`compileToC` 入口加 **desugarNestedFns** 前置变换：函数体内的
+`fn name(...) {...}` 声明改写为 `name = fn(...) {...}` 赋值（Function 表达式），
+更深层嵌套递归脱糖。闭包机制（`compileClosure` + `sl_closure_callN`）对函数
+表达式本来就支持（`closure.seed` 是 bootstrap P0 用例），分析侧的闭包登记
+（analyzeNode 的 localClosures/closureParamCounts/closureReturnTypes）也已存在
+——缺的只是把"声明形态"归到"赋值形态"。配套三件：
+
+1. **analyzeNode 扩展**：`name = fn(...)` 赋值形态同样登记
+   closureParamCounts / closureReturnTypes（顶层 VarDecl 路径已有、赋值形态补齐）；
+2. **调用路径判定扩展**（exprType Call 尾部 + cExpr Call）：除全局
+   closureTypeVars 外，也认 `funcLocalVarTypes.get(currentFunc)?.get(name)`
+   为 SlClosure/SlClosure2——只查全局集合会让调用点落回 `sl_inc(...)`
+   未定义符号（原始失败形态 ①）；
+3. **scanNested 预扫保留**（脱糖后命不中，作未预期形态的防线）。
+
+### 29.2 语义边界（实测）
+
+- **指针型捕获**（数组/映射，dfs/backtracking/union-find 系的主要用法）：
+  按位复制 = 共享内容，变异正确，与解释器一致；
+- **标量捕获变异**：`closure_counter` 的 `count = count + 1` 在 CLC 下
+  **输出 6 与解释器一致**——早先审计记的"捕获按值复制不回传"已被此前的
+  闭包修复覆盖（对被捕获且被赋值的标量走引用语义）；EXPECT 仅解释器
+  runner（tests/seed/test-seed-runner.js）消费，无 CLC 侧断言。
+- ⚠️ **ClassDef 不特判进 insideFn**：首版把类体当函数体递归，方法
+  FunctionDef 被误转成闭包赋值、类整个摧毁（实测 CLC class Field Types 0/3、
+  closure Capture 7/10）——方法由类机制编译，嵌套 fn 脱糖对方法体不适用，
+  维持 scanNested 原行为。
+
+### 29.3 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| 生成层拒绝（全语料枚举） | 46 | **11**（全部为有意夹具：import 缺失/VM 宏/解析错误） |
+| 解锁文件 | — | **35**（嵌套 fn ~30 + 柯里化 ~3 + 方法内 2） |
+| `clc.seed` / `clc_cli_full` | 0 / 13 | 0 / 13（自举文件无嵌套 fn，持平） |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 37 文件 FAIL→真实哈希，--write 后 0 diff（compile failures 40→**5**） |
+
+解锁文件进入"可修复人群"但 gcc 层有错误（union-find 46 / backtracking 18 /
+dfs_problems 24）——它们此前连生成都不通过，现在与其他语料同一起跑线。

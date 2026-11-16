@@ -335,6 +335,73 @@ export function compileToC(source: string, options: any = {}): string {
   const program = parse(source);
   // Resolve `import` statements by inlining the referenced files' top-level definitions.
   expandImports(program, options.sourcePath);
+  /**
+   * **嵌套 `fn name(...) {...}` 脱糖为闭包变量赋值 `name = fn(...) {...}`。**
+   *
+   * 此前 CLC 在 strict 预扫（scanNested，429 行）直接拒绝嵌套 fn——语料里
+   * ~24 个文件因此编不过（dfs/backtracking/union-find 系 + closure 系）。
+   * 而闭包机制（`compileClosure` + `sl_closure_callN`）对**函数表达式**本来就是
+   * 支持的（`closure.seed` 的 `return fn(b){...}` 是 bootstrap P0 用例），
+   * 分析侧对嵌套 fn 的闭包登记（analyzeNode 的 localClosures /
+   * closureParamCounts / closureReturnTypes）也已存在——缺的只是把"声明形态"
+   * 归一到"赋值形态"。
+   *
+   * 语义：捕获沿用闭包的**按值复制**（指针型捕获——数组/映射——内容变异
+   * 正确，与解释器一致，覆盖 dfs 系的绝大多数用法）；标量捕获的**重新赋值**
+   * 不回传外层（既有闭包限制，见闭包捕获的说明）——`closure_counter` 的
+   * `count = count + 1` 在 CLC 下不回传，但该文件只被解释器断言（EXPECT
+   * 仅 tests/seed/test-seed-runner.js 消费），无 CLC 侧回归。
+   */
+  const desugarNestedFns = (node: any, insideFn: boolean): any => {
+    if (Array.isArray(node)) return node.map((s: any) => desugarNestedFns(s, insideFn));
+    if (!node || typeof node !== 'object') return node;
+    if (node.type === 'FunctionDef') {
+      if (insideFn && node.name) {
+        /**
+         * 嵌套 fn 声明 → 闭包变量赋值 `name = fn(...) {...}`；函数体继续
+         * 递归（更深层的嵌套 fn 同样脱糖）。
+         */
+        const fnExpr: any = { ...node, type: 'Function' };
+        fnExpr.body = Array.isArray(fnExpr.body)
+          ? fnExpr.body.map((e: any) => desugarNestedFns(e, true))
+          : desugarNestedFns(fnExpr.body, true);
+        return {
+          type: 'Assignment',
+          target: { type: 'Identifier', name: node.name },
+          value: fnExpr,
+        };
+      }
+      /**
+       * 顶层函数：保持形态，体内以 insideFn=true 递归。
+       */
+      const out: any = { ...node };
+      out.body = Array.isArray(node.body)
+        ? node.body.map((e: any) => desugarNestedFns(e, true))
+        : desugarNestedFns(node.body, true);
+      for (const k of Object.keys(node)) {
+        if (k === 'type' || k === 'body') continue;
+        const v = node[k];
+        if (Array.isArray(v)) out[k] = v.map((e: any) => desugarNestedFns(e, insideFn));
+        else if (v && typeof v === 'object') out[k] = desugarNestedFns(v, insideFn);
+      }
+      return out;
+    }
+    /**
+     * ⚠️ ClassDef **不特判**：方法由类机制编译（sl_Class_method 独立函数），
+     * 若把 insideFn=true 传进类体，方法 FunctionDef 会被误转成闭包赋值、
+     * 类整个被摧毁（实测 CLC class Field Types 0/3）。方法内的嵌套 fn 维持
+     * scanNested 的原行为（不脱糖）。
+     */
+    const out: any = { ...node };
+    for (const k of Object.keys(node)) {
+      if (k === 'type') continue;
+      const v = node[k];
+      if (Array.isArray(v)) out[k] = v.map((e: any) => desugarNestedFns(e, insideFn));
+      else if (v && typeof v === 'object') out[k] = desugarNestedFns(v, insideFn);
+    }
+    return out;
+  };
+  program.statements = desugarNestedFns(program.statements, false);
   if (options.verbose) options.acaeDiagnostics = true;
   const clcWarnings: string[] = [];
   /**
@@ -1924,7 +1991,14 @@ export function compileToC(source: string, options: any = {}): string {
         }
         const ret = funcReturnTypes.get(name);
         if (ret) return ret;
-        if (closureTypeVars.has(name)) {
+        /**
+         * 函数内的闭包变量（脱糖后的嵌套 fn）也算——只查全局 closureTypeVars
+         * 会漏掉函数内 `inc = fn(){...}` 的调用点。
+         */
+        const closureRetLocal = currentFuncName
+          ? funcLocalVarTypes.get(currentFuncName)?.get(name)
+          : undefined;
+        if (closureTypeVars.has(name) || closureRetLocal === 'SlClosure' || closureRetLocal === 'SlClosure2') {
           const crt = closureReturnTypes.get(name);
           return crt || 'long long';
         }
@@ -2675,6 +2749,29 @@ export function compileToC(source: string, options: any = {}): string {
       if (!node || typeof node !== 'object') return;
       if (Array.isArray(node)) { node.forEach(analyzeNode); return; }
 
+      /**
+       * **脱糖后的嵌套 fn（`name = fn(...){...}` 赋值，见 compileToC 的
+       * desugarNestedFns）**：函数内赋值形态的闭包也需要 paramCounts /
+       * returnTypes 登记——调用路径（closureTypeVars / funcLocalVarTypes 判定）
+       * 与 C 侧闭包调用都查这两张表。顶层 VarDecl 路径有自己的登记（4794 行
+       * 一带），这里补赋值形态。
+       */
+      if ((node.type === 'Assignment' || node.type === 'Assign' || node.type === 'VarDecl' || node.type === 'LetDecl')
+          && node.value && (node.value.type === 'Function' || node.value.type === 'ArrowFunction' || node.value.type === 'Arrow')) {
+        const aName = (node.target || node.left)?.name || node.name;
+        if (aName) {
+          closureParamCounts.set(aName, (node.value.params || []).length);
+          const closureBodyArr = Array.isArray(node.value.body) ? node.value.body : (node.value.body ? [node.value.body] : []);
+          let closureRet = 'long long';
+          for (const s of closureBodyArr) {
+            if ((s.type === 'Return' || s.type === 'ReturnStatement') && s.value) {
+              const et = localExprType(s.value);
+              if (et !== 'long long') { closureRet = et; break; }
+            }
+          }
+          if (closureRet !== 'long long') closureReturnTypes.set(aName, closureRet);
+        }
+      }
       if (node.type === 'FunctionDef') {
         const nestedName = node.name;
         if (nestedName) {
@@ -7399,7 +7496,16 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'strGt') return `sl_str_gt(${args[0]}, ${args[1]})`;
         if (name === 'strLe') return `sl_str_le(${args[0]}, ${args[1]})`;
         if (name === 'strGe') return `sl_str_ge(${args[0]}, ${args[1]})`;
-        if (closureTypeVars.has(name)) {
+        /**
+         * **函数内的闭包变量也算**：脱糖后的嵌套 fn（`inc = fn(){...}`）经
+         * analyzeFunctionTypes 的赋值登记进 funcLocalVarTypes（SlClosure），但
+         * 不在全局 closureTypeVars 里——只查全局集合会让调用点落回
+         * `sl_inc(...)` 未定义符号（嵌套 fn 原始失败形态 ①）。
+         */
+        const localClosureT = currentFuncName
+          ? funcLocalVarTypes.get(currentFuncName)?.get(name)
+          : undefined;
+        if (closureTypeVars.has(name) || localClosureT === 'SlClosure' || localClosureT === 'SlClosure2') {
           const paramCount = closureParamCounts.get(name) || 1;
           const crt = closureReturnTypes.get(name) || 'long long';
           const castArgs = args.map((a: string, i: number) => {
