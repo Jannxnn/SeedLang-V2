@@ -1813,6 +1813,14 @@ export function compileToC(source: string, options: any = {}): string {
           noteTypeHole('unknown-member-call', `${objType}::${methodProp}`);
           return 'long long';
         }
+        /**
+         * **闭包变量遮蔽内置**（与 cExpr Call 分支最前的判定同一语义）：
+         * `find = fn(x){... return char*}` 的调用类型按闭包返回类型，
+         * 不落内置 find 的 long long。
+         */
+        if (calleeObj?.type === 'Identifier' && isClosureVarName(name)) {
+          return closureReturnTypes.get(name) || 'long long';
+        }
         if (name === 'len') return 'long long';
         /**
          * `map()` 有两种含义：`arr.map(fn)` 是数组映射，`map()` 是"新建空映射"。
@@ -6074,6 +6082,43 @@ export function compileToC(source: string, options: any = {}): string {
     return r;
   }
 
+  /**
+   * **闭包变量调用判定 + 生成**（脱糖后的嵌套 fn / 顶层闭包赋值）。
+   * 判定顺序 = JS 遮蔽语义：局部（funcLocalVarTypes）/ 捕获（闭包上下文）/
+   * 全局（closureTypeVars）变量都**先于内置表**——否则 `find = fn(x){...}`
+   * 的 `find(x)` 会被内置 find 抢走（实测 union_find：
+   * `sl_arr_find(sl_x, undefined)`，'undefined' undeclared）。
+   * ⚠️ 必须是 **function 声明**（完全提升）：exprType 在 compileToC 的
+   * 定点循环就被调用，const 箭头（文件更靠后处才初始化）会 TDZ——实测
+   * "Cannot access 'isClosureVarName' before initialization"。
+   */
+  function isClosureVarName(name: string): boolean {
+    if (closureTypeVars.has(name)) return true;
+    const localT = currentFuncName ? funcLocalVarTypes.get(currentFuncName)?.get(name) : undefined;
+    if (localT === 'SlClosure' || localT === 'SlClosure2') return true;
+    const selfT = (!currentFuncName && currentClosureCaptured?.has(name) && currentClosureOuterFn)
+      ? funcLocalVarTypes.get(currentClosureOuterFn)?.get(name)
+      : undefined;
+    return selfT === 'SlClosure' || selfT === 'SlClosure2';
+  }
+  function genClosureCall(name: string, expr: any, args: string[]): string {
+    const paramCount = closureParamCounts.get(name) || 1;
+    const crt = closureReturnTypes.get(name) || 'long long';
+    const castArgs = args.map((a: string, i: number) => {
+      const argExpr = (expr.arguments || expr.args || [])[i];
+      const at = argExpr ? exprType(argExpr) : 'long long';
+      return at === 'char*' || at === 'SlArray*' || at === 'SlMap*' ? `(long long)(${a})` : a;
+    });
+    let call: string;
+    if (paramCount >= 2) call = `sl_closure_call2(*(SlClosure2*)&sl_${name}, ${castArgs.join(', ')})`;
+    else if (castArgs.length === 0) call = `sl_closure_call0(sl_${name})`;
+    else call = `sl_closure_call1(sl_${name}, ${castArgs[0]})`;
+    if (crt === 'char*') return `(char*)(${call})`;
+    if (crt === 'SlArray*') return `(SlArray*)(${call})`;
+    if (crt === 'SlMap*') return `(SlMap*)(${call})`;
+    return call;
+  }
+
   function cExpr(expr: any): string {
     if (!expr) return '0';
     switch (expr.type) {
@@ -6576,6 +6621,14 @@ export function compileToC(source: string, options: any = {}): string {
          */
         const args = (expr.arguments || expr.args || []).map((a: any) => cExpr(a));
         const name = typeof calleeName === 'string' ? calleeName : (calleeName.name || 'unknown');
+        /**
+         * **闭包变量调用优先于内置表**（JS 遮蔽语义）——必须在任何内置 if 链
+         * 之前判定，否则同名内置抢走调用（union_find 实测：`find = fn(x){...}`
+         * 的 `find(x)` 落到 `sl_arr_find(sl_i, undefined)`）。
+         */
+        if (calleeObj?.type === 'Identifier' && isClosureVarName(name)) {
+          return genClosureCall(name, expr, args);
+        }
         if (calleeObj?.type === 'Member') {
           const methodProp = typeof calleeObj.property === 'string' ? calleeObj.property : (calleeObj.property?.name || '');
           const objExpr = cExpr(calleeObj.object);
@@ -7531,41 +7584,11 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'strLe') return `sl_str_le(${args[0]}, ${args[1]})`;
         if (name === 'strGe') return `sl_str_ge(${args[0]}, ${args[1]})`;
         /**
-         * **函数内的闭包变量也算**：脱糖后的嵌套 fn（`inc = fn(){...}`）经
-         * analyzeFunctionTypes 的赋值登记进 funcLocalVarTypes（SlClosure），但
-         * 不在全局 closureTypeVars 里——只查全局集合会让调用点落回
-         * `sl_inc(...)` 未定义符号（嵌套 fn 原始失败形态 ①）。
+         * 闭包变量调用兜底（**遮蔽判定已在 Call 分支最前做过**）：嵌套 fn 脱糖 /
+         * 函数内赋值 / 自递归三种形态统一走 isClosureVarName。
          */
-        const localClosureT = currentFuncName
-          ? funcLocalVarTypes.get(currentFuncName)?.get(name)
-          : undefined;
-        /**
-         * 闭包体内的调用（含**自递归**）：currentFuncName 在 compileClosure 里
-         * 为 null，改查"本闭包捕获的名字 + 外层函数类型表"——命中则生成
-         * `sl_closure_callN(sl_dfs, ...)`（捕获名改写后即 `_c->dfs`，是合法的
-         * SlClosure 结构），而不是裸调用 `_c->dfs(...)`（called object is not
-         * a function，脱糖解锁文件的 not-a-function 主族）。
-         */
-        const closureSelfT = (!currentFuncName && currentClosureCaptured?.has(name) && currentClosureOuterFn)
-          ? funcLocalVarTypes.get(currentClosureOuterFn)?.get(name)
-          : undefined;
-        if (closureTypeVars.has(name) || localClosureT === 'SlClosure' || localClosureT === 'SlClosure2'
-            || closureSelfT === 'SlClosure' || closureSelfT === 'SlClosure2') {
-          const paramCount = closureParamCounts.get(name) || 1;
-          const crt = closureReturnTypes.get(name) || 'long long';
-          const castArgs = args.map((a: string, i: number) => {
-            const argExpr = (expr.arguments || expr.args || [])[i];
-            const at = argExpr ? exprType(argExpr) : 'long long';
-            return at === 'char*' || at === 'SlArray*' || at === 'SlMap*' ? `(long long)(${a})` : a;
-          });
-          let call: string;
-          if (paramCount >= 2) call = `sl_closure_call2(*(SlClosure2*)&sl_${name}, ${castArgs.join(', ')})`;
-          else if (castArgs.length === 0) call = `sl_closure_call0(sl_${name})`;
-          else call = `sl_closure_call1(sl_${name}, ${castArgs[0]})`;
-          if (crt === 'char*') return `(char*)(${call})`;
-          if (crt === 'SlArray*') return `(SlArray*)(${call})`;
-          if (crt === 'SlMap*') return `(SlMap*)(${call})`;
-          return call;
+        if (isClosureVarName(name)) {
+          return genClosureCall(name, expr, args);
         }
         /**
          * `SlClosure.fn` 的第二个形参是 `long long`，而闭包实参可能是
