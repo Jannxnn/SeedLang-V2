@@ -4590,7 +4590,15 @@ export function compileToC(source: string, options: any = {}): string {
             || funcParamElemTypes.get(c.caller)?.get(a.name)
             || null;
         }
-        if (!et || et === 'long long' || et === 'SlArray*') continue;
+        /**
+         * **嵌套数组的 SlArray\* 元素也要记**（第三十四轮）：原先一律跳过，
+         * `findRedundantConnection([[1 2] [2 3]])` 的 edges 元素（行数组）拿不到
+         * → `for edge in edges` 的 edge 落 long long → `edge[0]`/`union(edge[0] ...)`
+         * 全线 ptr-from-int（22 条）。ArrayLiteral 首元素是数组字面量 = 真嵌套
+         * 证据；`[x y]` 未知名仍跳过（long long 的"没推出来"形态）。
+         * 消费端（for-in 访问器 5873-5880、计算读 5823）本就处理 SlArray* 元素。
+         */
+        if (!et || et === 'long long') continue;
         const ekey = `${c.fn}#${i}`;
         let seen = elemSeen.get(ekey);
         if (!seen) { seen = new Set<string>(); elemSeen.set(ekey, seen); }

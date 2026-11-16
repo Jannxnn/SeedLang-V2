@@ -1401,6 +1401,32 @@ cExpr Binary 的 ==/!= 分派尾部（char*-char* 分支之后、裸 C 兜底之
 sl_to_int 对 SL_STR（atoll("30")=30）与 SL_INT（.ival=30）两种存储都得到 30，
 两种形态下比较均为真，与解释器宽松相等一致。
 
+## 41. 第三十四轮：嵌套数组元素类型落地（单轮最大收益 −95）
+
+### 41.1 根因
+
+round-13 的调用点元素收集守卫 `et === 'SlArray*'` 一律跳过——
+`findRedundantConnection([[1 2] [2 3]])` 的 edges 元素（**行数组**）拿不到 →
+`for edge in edges` 的 edge 落 long long → `edge[0]` / `union(edge[0] edge[1])`
+全线 ptr-from-int（redundant_connection 22 条 + 冗余可达同类文件）。
+嵌套数组（邻接表/网格/矩阵）是种子语料的普遍形态。
+
+### 41.2 修法
+
+删掉守卫里的 `|| et === 'SlArray*'`：ArrayLiteral 首元素是数组字面量 = 真嵌套
+证据（`[x y]` 未知名仍跳过——long long 的"没推出来"形态）；冲突作废机制
+（elemSeen）兜底混合形态。消费端（for-in 访问器 5873-5880、计算读 5823、
+mapValueTypes）本就处理 SlArray* 元素——删守卫后直接全线贯通。
+
+### 41.3 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| 解锁文件总错误（35 文件全量） | 605 | **510**（**−95**，单轮最大） |
+| redundant_connection | 68 | **15**（−53） |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 15 文件溯源后 --write，回归 0 diff |
+
 目标族净 −11、全局污染 +1（无分级版：局部 −5、污染 +16）——**分级是
 hints 路线成立的前提**这一判断被验证。
 
