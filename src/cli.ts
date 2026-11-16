@@ -669,6 +669,15 @@ export function compileToC(source: string, options: any = {}): string {
   const userFuncNames = new Set<string>();
   let currentClassName: string | null = null;
   let currentFuncName: string | null = null;
+  /**
+   * **闭包体上下文**：compileClosure 生成闭包体时 currentFuncName 被置 null，
+   * 体 内的调用点（含**自递归** `dfs(r+1, c)`）无法经 funcLocalVarTypes 判定
+   * 被调用者是不是闭包变量——记录"本闭包捕获了哪些名字 + 外层函数名"，
+   * 调用路径据此查外层的类型表，把 `sl_dfs(...)` 生成
+   * `sl_closure_callN(_c->dfs, ...)`（捕获名改写后），而不是裸调用。
+   */
+  let currentClosureCaptured: Set<string> | null = null;
+  let currentClosureOuterFn: string | null = null;
   let currentFuncParams: string[] = [];
   /**
    * 当前**词法上**包着这条语句的 `finally` 块（由内向外逆序无关，按栈序存）。
@@ -990,6 +999,10 @@ export function compileToC(source: string, options: any = {}): string {
     }
     currentFuncName = null;
     currentFuncParams = [];
+    const savedClosureCaptured = currentClosureCaptured;
+    const savedClosureOuterFn = currentClosureOuterFn;
+    currentClosureCaptured = new Set([...capturedVars.keys()]);
+    currentClosureOuterFn = savedFuncName;
 
     const bodyCode = withoutPendingFinally(() => body.map((s: any) => {
       return cStmt(s, 1);
@@ -1045,6 +1058,8 @@ export function compileToC(source: string, options: any = {}): string {
     }
     currentFuncName = savedFuncName;
     currentFuncParams = savedFuncParams;
+    currentClosureCaptured = savedClosureCaptured;
+    currentClosureOuterFn = savedClosureOuterFn;
 
     const hasReturn = body.some((s: any) => s.type === 'Return' || s.type === 'ReturnStatement');
     const footer = hasReturn ? '' : '\n    return 0;';
@@ -1998,7 +2013,15 @@ export function compileToC(source: string, options: any = {}): string {
         const closureRetLocal = currentFuncName
           ? funcLocalVarTypes.get(currentFuncName)?.get(name)
           : undefined;
-        if (closureTypeVars.has(name) || closureRetLocal === 'SlClosure' || closureRetLocal === 'SlClosure2') {
+        /**
+         * 闭包体内的调用（含**自递归**）：currentFuncName 在 compileClosure 里
+         * 为 null，改查"本闭包捕获的名字 + 外层函数类型表"。
+         */
+        const closureSelfRetT = (!currentFuncName && currentClosureCaptured?.has(name) && currentClosureOuterFn)
+          ? funcLocalVarTypes.get(currentClosureOuterFn)?.get(name)
+          : undefined;
+        if (closureTypeVars.has(name) || closureRetLocal === 'SlClosure' || closureRetLocal === 'SlClosure2'
+            || closureSelfRetT === 'SlClosure' || closureSelfRetT === 'SlClosure2') {
           const crt = closureReturnTypes.get(name);
           return crt || 'long long';
         }
@@ -2730,7 +2753,17 @@ export function compileToC(source: string, options: any = {}): string {
         const ret = funcReturnTypes.get(cname);
         return ret || 'long long';
       }
-      if (expr.type === 'ArrowFunction' || expr.type === 'Arrow' || expr.type === 'Function') return 'SlClosure';
+      if (expr.type === 'ArrowFunction' || expr.type === 'Arrow' || expr.type === 'Function') {
+        /**
+         * 按**参数数**区分 SlClosure/SlClosure2——compileClosure 生成结构体时
+         * 按 arity 选型（2 参 → SlClosure2），声明/赋值若一律 SlClosure 就是
+         * `incompatible types: SlClosure ← SlClosure2`（实测 island_problems 的
+         * 自递归闭包 dfs(2 参) 2 条）。exprType 的 Identifier 路径（1445 行）
+         * 早已按 closureParamCounts 区分，这里对齐的是**表达式**路径。
+         */
+        const cpc = (expr.params || []).length;
+        return cpc >= 2 ? 'SlClosure2' : 'SlClosure';
+      }
       if (expr.type === 'UnaryExpr' || expr.type === 'Unary') {
         if (expr.operator === '-' || expr.operator === '+') return localExprType(expr.operand);
         return 'long long';
@@ -3644,7 +3677,8 @@ export function compileToC(source: string, options: any = {}): string {
     for (const v of localStrings) localVarTypes.set(v, 'char*');
     for (const v of localArrays) localVarTypes.set(v, 'SlArray*');
     for (const v of localObjects) localVarTypes.set(v, 'SlMap*');
-    for (const v of localClosures) localVarTypes.set(v, 'SlClosure');
+    // 按 arity 区分 SlClosure/SlClosure2（与 compileClosure 的结构体选型一致）
+    for (const v of localClosures) localVarTypes.set(v, (closureParamCounts.get(v) || 1) >= 2 ? 'SlClosure2' : 'SlClosure');
     for (const [vn, vt] of localInstancePtrTypes) localVarTypes.set(vn, vt);
     for (const [objName, fields] of localObjectFields) {
       for (const [fname, ftype] of fields) {
@@ -4486,7 +4520,7 @@ export function compileToC(source: string, options: any = {}): string {
       for (const v of localFloats2) methodLocalVarTypes.set(v, 'double');
       for (const v of localStrings2) methodLocalVarTypes.set(v, 'char*');
       for (const v of localArrays2) methodLocalVarTypes.set(v, 'SlArray*');
-      for (const v of localClosures2) methodLocalVarTypes.set(v, 'SlClosure');
+      for (const v of localClosures2) methodLocalVarTypes.set(v, (closureParamCounts.get(v) || 1) >= 2 ? 'SlClosure2' : 'SlClosure');
       for (const p of mParams) methodLocalVarTypes.delete(p);
 
       const paramTypes: string[] = mParams.map((p: string) => mGetType(p));
@@ -7505,7 +7539,18 @@ export function compileToC(source: string, options: any = {}): string {
         const localClosureT = currentFuncName
           ? funcLocalVarTypes.get(currentFuncName)?.get(name)
           : undefined;
-        if (closureTypeVars.has(name) || localClosureT === 'SlClosure' || localClosureT === 'SlClosure2') {
+        /**
+         * 闭包体内的调用（含**自递归**）：currentFuncName 在 compileClosure 里
+         * 为 null，改查"本闭包捕获的名字 + 外层函数类型表"——命中则生成
+         * `sl_closure_callN(sl_dfs, ...)`（捕获名改写后即 `_c->dfs`，是合法的
+         * SlClosure 结构），而不是裸调用 `_c->dfs(...)`（called object is not
+         * a function，脱糖解锁文件的 not-a-function 主族）。
+         */
+        const closureSelfT = (!currentFuncName && currentClosureCaptured?.has(name) && currentClosureOuterFn)
+          ? funcLocalVarTypes.get(currentClosureOuterFn)?.get(name)
+          : undefined;
+        if (closureTypeVars.has(name) || localClosureT === 'SlClosure' || localClosureT === 'SlClosure2'
+            || closureSelfT === 'SlClosure' || closureSelfT === 'SlClosure2') {
           const paramCount = closureParamCounts.get(name) || 1;
           const crt = closureReturnTypes.get(name) || 'long long';
           const castArgs = args.map((a: string, i: number) => {

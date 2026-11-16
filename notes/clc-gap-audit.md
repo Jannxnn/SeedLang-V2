@@ -1311,3 +1311,45 @@ import 解析的非确定性）**逐个枚举 + 按根因归类**，结论：**�
 
 解锁文件进入"可修复人群"但 gcc 层有错误（union-find 46 / backtracking 18 /
 dfs_problems 24）——它们此前连生成都不通过，现在与其他语料同一起跑线。
+
+## 30. 第二十三轮：解锁文件的错误分类 + 自递归闭包修复
+
+### 30.1 分类（40 个解锁文件）
+
+3 个纯闭包文件**全净**（closure_counter / closure_zero_arg_direct /
+complex_closure_isolation），32 个有错误：not-a-function ×23、
+incompatible-ptr ×23、ptr-from-int ×21、init-incompat ×11。
+⚠️ 教训：首轮分类脚本把 gcc 套进了 `node` 前缀（execFileSync 统一入口的
+副作用），误报"35 全净"——工具的每个调用点都要人工核对一遍。
+
+### 30.2 修复（两个机制缺口）
+
+1. **闭包体内的自递归调用**：`dfs(r+1, c)` 在 dfs 自己的闭包体里——
+   compileClosure 置 `currentFuncName = null`，调用路径查不到类型表 →
+   `sl_dfs(...)` 被捕获名改写成 `_c->dfs(...)` → **called object is not a
+   function**（not-a-function 主族的根因）。修：新增
+   `currentClosureCaptured` / `currentClosureOuterFn` 上下文（compileClosure
+   保存/恢复），调用路径（exprType 尾部 + cExpr Call）在闭包体内改查
+   "捕获名 + 外层函数类型表"，命中即生成 `sl_closure_callN(sl_dfs, ...)`
+   （改写后 `_c->dfs` 是合法 SlClosure 结构）。
+2. **SlClosure/SlClosure2 按 arity 对齐**：compileClosure 按参数数选结构体
+   （2 参 → SlClosure2），但 localExprType 的 Function 分支与
+   funcLocalVarTypes 构建（3680/4522 行）一律 SlClosure——自递归 2 参闭包
+   `SlClosure sl_dfs ← (SlClosure2){...}`。修：三处统一按
+   `closureParamCounts >= 2` 区分（exprType 的 Identifier 路径 1445 行早已
+   区分，对齐的是表达式路径与落表路径）。
+
+### 30.3 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| island_problems（单一缺陷样板） | 10 | **0（首个全清零的解锁场景）** |
+| union_find / backtracking / dfs_problems | 46 / 18 / 24 | 41 / 15 / 22 |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 30 文件溯源后 --write，回归 0 diff |
+
+### 30.4 剩余族（解锁文件的错误主体）
+
+union-find 系剩 41 条等，是既有类型推断家族在新代码上的自然分布
+（ptr-from-int / incompatible-ptr / undeclared / init-incompat 混合），
+按既有打法逐步收敛即可；单文件攻坚性价比开始让位于**按族横向推进**。
