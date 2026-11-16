@@ -1536,3 +1536,29 @@ bench_industry 的 `bi = bodies[ai]`（bodies 元素类型未知）→ `bi[4] = 
   现状是错误在闭包使用点与 146 行之间搬运；
 - 下一批：incompatible-ptr ×86（同上一族）、int-from-ptr ×82（arr_set 侧
   的镜像形态）。
+
+## 36. 第二十九轮：computeClosureTypes——闭包返回类型分析期落地
+
+### 36.1 根因与修法
+
+`sl_t = (SlMap*)(sl_closure_call1(sl_makeTree, sl_d));` 配 `long long sl_t`
+——闭包返回类型在 **codegen 期**才由 compileClosure 填（closureReturnTypes），
+分析期的赋值登记看不到 → decl 落 long long、调用结果带 (SlMap*) 强转 →
+每处 1 条 int/pointer 错。
+
+修法：把第二十六轮的闭包扫描提取为 **computeClosureTypes(fnNode, hints)**
+（独立扫赋值字面量 / for-in / push，产出 varTypes / elemTypes / retType；
+retType 用临时表键注册 varTypes 后按 exprType 求值，用后即删）：
+- **compileClosure** 改调它（inline scan 删除；retType 循环删除）；
+- **分析期赋值登记**（脱糖形态）改用它——closureReturnTypes 在分析期落地，
+  顺带把闭包自有 varTypes 提前注册（codegen 期以同内容幂等重设）。
+
+### 36.2 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| 解锁文件总错误 | 613 | **611** |
+| bench_industry | 48 | **30**（−18，闭包调用赋值 decl 批量修正） |
+| backtracking_advanced | — | 9 |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 13 文件溯源后 --write，回归 0 diff |

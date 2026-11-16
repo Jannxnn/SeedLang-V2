@@ -754,6 +754,8 @@ export function compileToC(source: string, options: any = {}): string {
     }
   }
   let _closureId = 0;
+  /** computeClosureTypes 的临时表键计数（见该函数注释） */
+  let _clTypesCounter = 0;
   let destrCounter = 0;
 
   function ensureClosureWrapper(fnName: string, paramCount: number): string {
@@ -791,6 +793,99 @@ export function compileToC(source: string, options: any = {}): string {
    *   而「嵌套 fn + 返回」本来就被严格预检拒掉（`validateStrictSupport`），
    *   所以只有这一条路需要显式标注。
    */
+  /**
+   * **闭包作用域化类型计算**（第二十九轮）：独立扫闭包体（赋值字面量 /
+   * for-in 变量与元素 / push 元素），产出闭包自己的 varTypes / elemTypes 与
+   * **返回类型**。retType 用临时表键注册 varTypes 后按 exprType 求值——
+   * 此前分析期（analyzeFunctionTypes 的赋值形态登记）拿不到闭包返回类型
+   * （compileClosure 在 codegen 期才 set），`t = makeTree(d)` 的 decl 落
+   * long long 而调用结果带 (SlMap*) 强转 → 1 条 int/pointer 错/处。
+   * ⚠️ function 声明（提升）：分析定点循环即调用。临时键用后即删。
+   */
+  function computeClosureTypes(fnNode: any, paramTypeHints: string[] = []): { varTypes: Map<string, string>; elemTypes: Map<string, string>; retType: string } {
+    const params = fnNode.params || [];
+    let rawBody = fnNode.body || [];
+    if (rawBody.type === 'Block' || rawBody.type === 'BlockStatement') rawBody = rawBody.statements || [];
+    const cbody: any[] = Array.isArray(rawBody) ? rawBody : (rawBody ? [rawBody] : []);
+    const varTypes = new Map<string, string>();
+    const elemTypes = new Map<string, string>();
+    const cSetType = (n: string, t: string) => { if (n && !varTypes.has(n)) varTypes.set(n, t); };
+    params.forEach((p: any, pi: number) => {
+      const pn = typeof p === 'string' ? p : p.name;
+      const hint = pi < paramTypeHints.length ? paramTypeHints[pi] : undefined;
+      if (hint) cSetType(pn, hint);
+    });
+    const scan = (n: any): void => {
+      if (!n || typeof n !== 'object') return;
+      if (n.type === 'Function' || n.type === 'ArrowFunction' || n.type === 'Arrow' || n.type === 'FunctionDef') {
+        if (n.type === 'FunctionDef' && n.name) cSetType(n.name, closureTypeForParams((n.params || []).length));
+        return;
+      }
+      if (n.type === 'Assignment' || n.type === 'Assign' || n.type === 'VarDecl' || n.type === 'LetDecl') {
+        const t = n.target || n.left || (n.name ? { type: 'Identifier', name: n.name } : null);
+        const v = n.value || n.right || n.init;
+        const tn = t?.name || (typeof t === 'string' ? t : null);
+        if (tn && v) {
+          const et = exprType(v);
+          if (et && et !== 'long long') cSetType(tn, et);
+          else if (v.type === 'ArrayLiteral' && (v.elements || []).length > 0) {
+            const el = exprType(v.elements[0]);
+            if (el !== 'long long' && !elemTypes.has(tn)) elemTypes.set(tn, el);
+          }
+        }
+      }
+      if (n.type === 'ForIn' && n.variable && n.iterable) {
+        const itT = exprType(n.iterable);
+        if (itT === 'SlArray*') {
+          if (n.iterable.type === 'Identifier') cSetType(n.iterable.name, 'SlArray*');
+          cSetType(n.variable, 'SlArray*');
+          let el = 'long long';
+          if (n.iterable.type === 'ArrayLiteral' && (n.iterable.elements || []).length > 0) el = exprType(n.iterable.elements[0]);
+          else if (n.iterable.type === 'Identifier') {
+            el = elemTypes.get(n.iterable.name) || arrayElementTypes.get(n.iterable.name) || 'long long';
+          }
+          if (el !== 'long long' && !elemTypes.has(n.variable)) elemTypes.set(n.variable, el);
+        }
+      }
+      if ((n.type === 'Call' || n.type === 'FunctionCall') && (n.arguments || n.args || [])[0]?.type === 'Identifier') {
+        const cn = n.callee?.name || '';
+        const callArgs = n.arguments || n.args || [];
+        const recv = callArgs[0].name;
+        if (cn === 'push' && callArgs[1] && !elemTypes.has(recv)) {
+          const el = exprType(callArgs[1]);
+          if (el !== 'long long') elemTypes.set(recv, el);
+        }
+      }
+      for (const k of Object.keys(n)) {
+        if (k === 'type') continue;
+        const ch = n[k];
+        if (Array.isArray(ch)) ch.forEach(scan);
+        else if (ch && typeof ch === 'object') scan(ch);
+      }
+    };
+    cbody.forEach((s: any) => scan(s));
+    const tmpKey = `_cltypes_${fnNode.name || 'anon'}_${_clTypesCounter++}`;
+    funcLocalVarTypes.set(tmpKey, varTypes);
+    const savedCfn = currentFuncName;
+    currentFuncName = tmpKey;
+    const savedClCap = currentClosureCaptured;
+    const savedClOuter = currentClosureOuterFn;
+    currentClosureCaptured = null;
+    currentClosureOuterFn = null;
+    let retType = 'long long';
+    for (const s of cbody) {
+      if ((s.type === 'Return' || s.type === 'ReturnStatement') && s.value) {
+        const et = exprType(s.value);
+        if (et !== 'long long') { retType = et; break; }
+      }
+    }
+    currentFuncName = savedCfn;
+    currentClosureCaptured = savedClCap;
+    currentClosureOuterFn = savedClOuter;
+    funcLocalVarTypes.delete(tmpKey);
+    return { varTypes, elemTypes, retType };
+  }
+
   function compileClosure(fnNode: any, isReduce: boolean = false, paramTypeHints: string[] = [], sourceArrayName: string = '', captureLocalsByRef: boolean = false): string {
     const cid = ++_closureId;
     /** 闭包体后面会把 currentClassName 清掉，先记下"这个闭包写在哪个类的方法里" */
@@ -937,70 +1032,16 @@ export function compileToC(source: string, options: any = {}): string {
     const captureThis = !!thisClass && body.some(usesThis);
 
     /**
-     * **闭包体作用域化类型分析**（第二十六轮）：外层泄漏沙箱化后，闭包自己
-     * 的局部量（rowCopy/col/i/j…）没有类型结论，body codegen 的 varType 查
-     * 全局集合落 long long。这里独立扫一遍闭包体，把结论登记进
-     * funcLocalVarTypes[fnName] / funcLocalArrayElemTypes[fnName]，body codegen
-     * 期 `currentFuncName = fnName` 让既有查表机制（"本函数自己的局部类型
-     * 优先"）自动命中。ctx 字段类型也按本表细化（外层结论是 long long 默认时）。
+     * **闭包体作用域化类型分析**（第二十五/二十九轮）：外层泄漏沙箱化后，
+     * 闭包自己的局部量没有类型结论——computeClosureTypes 独立扫闭包体并
+     * 产出 varTypes / elemTypes / retType，登记进 funcLocalVarTypes[fnName] /
+     * funcLocalArrayElemTypes[fnName]，body codegen 期 `currentFuncName =
+     * fnName` 让既有查表机制（"本函数自己的局部类型优先"）自动命中。
+     * ctx 字段类型也按本表细化（外层结论是 long long 默认时）。
      */
-    const closureVarTypes = new Map<string, string>();
-    const closureElemTypes = new Map<string, string>();
-    const cSetType = (n: string, t: string) => { if (n && !closureVarTypes.has(n)) closureVarTypes.set(n, t); };
-    params.forEach((p: any, pi: number) => {
-      const pn = typeof p === 'string' ? p : p.name;
-      const hint = pi < paramTypeHints.length ? paramTypeHints[pi] : undefined;
-      if (hint) cSetType(pn, hint);
-    });
-    const closureScan = (n: any): void => {
-      if (!n || typeof n !== 'object') return;
-      if (n.type === 'Function' || n.type === 'ArrowFunction' || n.type === 'Arrow' || n.type === 'FunctionDef') {
-        if (n.type === 'FunctionDef' && n.name) cSetType(n.name, closureTypeForParams((n.params || []).length));
-        return;
-      }
-      if (n.type === 'Assignment' || n.type === 'Assign' || n.type === 'VarDecl' || n.type === 'LetDecl') {
-        const t = n.target || n.left || (n.name ? { type: 'Identifier', name: n.name } : null);
-        const v = n.value || n.right || n.init;
-        const tn = t?.name || (typeof t === 'string' ? t : null);
-        if (tn && v) {
-          const et = exprType(v);
-          if (et && et !== 'long long') cSetType(tn, et);
-          else if (v.type === 'ArrayLiteral' && (v.elements || []).length > 0) {
-            const el = exprType(v.elements[0]);
-            if (el !== 'long long' && !closureElemTypes.has(tn)) closureElemTypes.set(tn, el);
-          }
-        }
-      }
-      if (n.type === 'ForIn' && n.variable && n.iterable) {
-        const itT = exprType(n.iterable);
-        if (itT === 'SlArray*') {
-          if (n.iterable.type === 'Identifier') cSetType(n.iterable.name, 'SlArray*');
-          cSetType(n.variable, 'SlArray*');
-          let el = 'long long';
-          if (n.iterable.type === 'ArrayLiteral' && (n.iterable.elements || []).length > 0) el = exprType(n.iterable.elements[0]);
-          else if (n.iterable.type === 'Identifier') {
-            el = closureElemTypes.get(n.iterable.name) || arrayElementTypes.get(n.iterable.name) || 'long long';
-          }
-          if (el !== 'long long' && !closureElemTypes.has(n.variable)) closureElemTypes.set(n.variable, el);
-        }
-      }
-      if ((n.type === 'Call' || n.type === 'FunctionCall') && (n.arguments || n.args || [])[0]?.type === 'Identifier') {
-        const cn = n.callee?.name || '';
-        const callArgs = n.arguments || n.args || [];
-        const recv = callArgs[0].name;
-        if (cn === 'push' && callArgs[1] && !closureElemTypes.has(recv)) {
-          const el = exprType(callArgs[1]);
-          if (el !== 'long long') closureElemTypes.set(recv, el);
-        }
-      }
-      for (const k of Object.keys(n)) {
-        if (k === 'type') continue;
-        const ch = n[k];
-        if (Array.isArray(ch)) ch.forEach(closureScan);
-        else if (ch && typeof ch === 'object') closureScan(ch);
-      }
-    };
-    body.forEach((s: any) => closureScan(s));
+    const ctInfo = computeClosureTypes(fnNode, paramTypeHints);
+    const closureVarTypes = ctInfo.varTypes;
+    const closureElemTypes = ctInfo.elemTypes;
     funcLocalVarTypes.set(fnName, closureVarTypes);
     funcLocalArrayElemTypes.set(fnName, new Map(closureElemTypes));
 
@@ -1133,13 +1174,7 @@ export function compileToC(source: string, options: any = {}): string {
       }
     }
 
-    let returnType = 'long long';
-    for (const s of body) {
-      if ((s.type === 'Return' || s.type === 'ReturnStatement') && s.value) {
-        returnType = exprType(s.value);
-        break;
-      }
-    }
+    let returnType = ctInfo.retType;
 
     stringVars.clear(); for (const v of savedStringVars) stringVars.add(v);
     arrayVars.clear(); for (const v of savedArrayVars) arrayVars.add(v);
@@ -2906,15 +2941,17 @@ export function compileToC(source: string, options: any = {}): string {
         const aName = (node.target || node.left)?.name || node.name;
         if (aName) {
           closureParamCounts.set(aName, (node.value.params || []).length);
-          const closureBodyArr = Array.isArray(node.value.body) ? node.value.body : (node.value.body ? [node.value.body] : []);
-          let closureRet = 'long long';
-          for (const s of closureBodyArr) {
-            if ((s.type === 'Return' || s.type === 'ReturnStatement') && s.value) {
-              const et = localExprType(s.value);
-              if (et !== 'long long') { closureRet = et; break; }
-            }
-          }
-          if (closureRet !== 'long long') closureReturnTypes.set(aName, closureRet);
+          /**
+           * **闭包返回类型在分析期即计算**（第二十九轮）：computeClosureTypes
+           * 用闭包自有作用域类型（临时表键）求 retType——此前用外层上下文的
+           * localExprType，`return node`（闭包内 `node = {...}`）推不出 →
+           * `t = makeTree(d)` 的 decl 落 long long、调用结果带 (SlMap*) 强转。
+           * 顺带把闭包自有 varTypes 落到 funcLocalVarTypes[aName]——
+           * codegen 期 compileClosure 会以同内容重设（幂等）。
+           */
+          const ctInfoA = computeClosureTypes(node.value);
+          if (ctInfoA.retType !== 'long long') closureReturnTypes.set(aName, ctInfoA.retType);
+          funcLocalVarTypes.set(aName, ctInfoA.varTypes);
         }
       }
       if (node.type === 'FunctionDef') {
