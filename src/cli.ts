@@ -2599,10 +2599,42 @@ export function compileToC(source: string, options: any = {}): string {
         }
         if (cname === 'gpuRange' || cname === 'gpuScale' || cname === 'gpuAdd' || cname === 'gpuMultiply' || cname === 'gpuMatmul' || cname === 'gpuMatmulTiled' || cname === 'cudaMatmul') return 'SlArray*';
         if (cname === 'gpuDot' || cname === 'gpuAvailable' || cname === 'cudaAvailable' || cname === 'cudaSum') return 'long long';
-        if (cname === 'abs' || cname === 'sqrt' || cname === 'sin' || cname === 'cos' || cname === 'tan' || cname === 'log' || cname === 'exp' || cname === 'pow') {
+        if (cname === 'sqrt' || cname === 'sin' || cname === 'cos' || cname === 'tan'
+            || cname === 'log' || cname === 'exp'
+            || cname === 'asin' || cname === 'acos' || cname === 'atan' || cname === 'atan2'
+            || cname === 'log2' || cname === 'log10') {
+          /**
+           * 无条件 double 组——与 exprType（1774-1790 行）逐项对齐。此前 local
+           * 缺 asin 系/log2/log10（落 long long）、且把 sqrt 系错放实参传染组
+           * （整型实参也被传染，与 exprType 不一致）。
+           */
+          return 'double';
+        }
+        if (cname === 'abs' || cname === 'pow' || cname === 'min' || cname === 'max') {
+          /**
+           * 实参传染组：首实参 double → double，否则 long long（exprType 同款）。
+           * 此前 local 缺 pow/min/max → 函数内 `x = max(a 1.5)` 的 double 被截断登记。
+           */
           const callArgs = expr.arguments || expr.args || [];
           if (callArgs.length > 0 && localExprType(callArgs[0]) === 'double') return 'double';
         }
+        if (cname === 'random') {
+          /* Lowering 与 exprType 同一分支（1795 行）：0 参 → [0,1) double；1+ 参 → 整数。 */
+          const ra = expr.arguments || expr.args || [];
+          if (ra.length >= 1) return 'long long';
+          return 'double';
+        }
+        /**
+         * **返回容器/字符串的内置**——此前 local 整组缺失，落 long long：
+         * 函数内 `sorted = arr_sort(a)` / `j = join(a "")` / `env = getEnv(k)`
+         * 的赋值目标全部被登记成 long long（§25.1 清单的 Call 行）。
+         * 只补**与 long long 默认有分歧**的项；pop/shift/indexOf/time 等本来就
+         * 是 long long，不重复登记。
+         */
+        if (cname === 'reverse' || cname === 'sort' || cname === 'slice' || cname === 'concat'
+            || cname === 'args' || cname === 'values') return 'SlArray*';
+        if (cname === 'join' || cname === 'format' || cname === 'getEnv' || cname === 'replaceAll'
+            || cname === 'toLower' || cname === 'toUpper') return 'char*';
         const ret = funcReturnTypes.get(cname);
         return ret || 'long long';
       }
@@ -8339,7 +8371,23 @@ export function compileToC(source: string, options: any = {}): string {
             rhs = 'sl_arr_new(64)';
           }
         }
-        const vt = varType(name);
+        /**
+         * 包装类型必须跟**被赋值变量的实际声明**一致。varType 会先查
+         * `funcLocalVarTypes`（本函数局部分析），而走到保存/恢复包装的赋值
+         * 写的是**文件作用域的全局**（topLocals）——同名跨作用域时两者会错位：
+         * 顶层 `reversed = reverseWords(...)` 是 char*、reverseWords 函数内的
+         * 局部 `reversed = reverse(chars)` 推成 SlArray*，包装若按局部类型生成
+         * 就是 `{ SlArray* _old = sl_reversed; ... }` 对 char* 全局（实测
+         * scn_cipher_algorithms 两条 incompatible pointer）。
+         * topLocals 命中时用"屏蔽 currentFuncName 的 varType"拿全局类型。
+         */
+        let vt = varType(name);
+        if (topLocals.has(name) && currentFuncName) {
+          const savedCfnVt = currentFuncName;
+          currentFuncName = null;
+          vt = varType(name);
+          currentFuncName = savedCfnVt;
+        }
         if (vt === 'char*') {
           if (v && (v.type === 'StringLiteral' || v.type === 'TextLiteral')) {
             return `${pad}{ char* _old = sl_${name}; sl_${name} = strdup(${rhs}); sl_release_str(_old); }`;

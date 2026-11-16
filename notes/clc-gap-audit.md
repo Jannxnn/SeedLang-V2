@@ -1176,3 +1176,40 @@ save/restore 包装错型，clc.seed 最后 1 条 + clc_cli_full 2 条）；`set
 Unary 是否传染、Conditional 优先序）是第十七轮证明会炸的雷区——必须逐项带
 "部分登记=混合态"守门测试单独评估。建议顺序：先机械对齐（预计还能清 5-10 条），
 再评估语义分歧的每一条是否值得动。
+
+## 26. 第十九轮：机械对齐第一批（内置表）+ 保存/恢复包装类型修正
+
+### 26.1 改动（全部镜像 exprType 已有语义，无新规则）
+
+1. **localExprType 内置表补齐**（§25.1 清单的 Call 行）：
+   - 无条件 double 组：sqrt/sin/cos/tan/log/exp/asin/acos/atan/atan2/log2/log10
+     ——此前 local 缺 asin 系/log2/log10（落 long long），且把 sqrt 系错放实参
+     传染组；
+   - 实参传染组：abs/pow/min/max（首实参 double → double）；
+   - random 按 arity：0 参 double、1+ 参 long long；
+   - 容器/字符串组：reverse/sort/slice/concat/args/values → SlArray*；
+     join/format/getEnv/replaceAll/toLower/toUpper → char*。
+   只补**与 long long 默认有分歧**的项（pop/shift/time 等本就 long long，不重复）。
+2. **保存/恢复包装类型跟随文件作用域声明**：varType 先查 funcLocalVarTypes，
+   而走到 `{ T _old = sl_x; ... }` 包装的赋值写的是 topLocals 全局——同名跨作用域
+   时（顶层 `reversed = reverseWords(...)` 是 char*、函数内局部推成 SlArray*）
+   包装类型与全局声明错位（实测 scn_cipher_algorithms 两条 incompatible
+   pointer）。修：topLocals 命中时屏蔽 currentFuncName 重取 varType。
+
+### 26.2 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| `clc.seed` | 0 | 0（保持清零） |
+| `clc_cli_full` | 14 | **13** |
+| 快照 43 文件全量新旧对比 | — | **净 −40**（29 改善 / 10 持平 / 4 恶化 +9） |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+
+### 26.3 记账
+
+- 4 个恶化文件（binary_search_optimization +3、subarray_problems +3、
+  pipeline_pattern +2、calculator +1）逐个溯源为同一**同名跨作用域**族：
+  包装类型改对后，RHS 的多态赋值错误显形（错误搬运而非新缺陷）。
+  `reversed` 的案例已存档：顶层 char* / 函数内 SlArray* 同名——名字级集合的
+  既有约束（求解器注释 4820 行一带早有声明）。
+- 下一批机械对齐：比较 → bool、Logical 分支（§25.1 BinaryExpr/Logical 行）。
