@@ -1431,3 +1431,43 @@ closureReturnTypes['find'] 经 `find 返回 parent[x]` ↔ `parent[x] = find(...
   （`_c->r` 等被外层不完备分析拖成 long long）与**捕获判定**（for-in 循环
   变量 r 被当成捕获进 ctx）——需要闭包捕获机制的专项理解，不适合盲修；
 - ≥5 参闭包无 ABI（emit warning 路径未做，语料未出现）。
+
+## 33. 第二十六轮：闭包体作用域化（沙箱 + 自有类型表 + ctx 细化）
+
+### 33.1 根因链（实测钉死）
+
+analyzeNode 的闭包体遍历把闭包自己的局部量泄漏进**外层**函数的类型集合
+（ForIn 分支的 setType(keyVar)、赋值 handler 的 setType）→ 泄漏后
+scanBodyLocals 的 isFreeName 把闭包自己的 for-in 变量当外层作用域名
+（parentScopeVars 命中）→ 不进 bodyLocalVars → scanCaptured 当 func 级
+捕获进 ctx → 字段 long long → `_c->r->len` invalid-type、`_c->r = ...aval`
+不兼容赋值（dfs/backtracking invalid-type-arg 主族）。
+
+### 33.2 修法（三层）
+
+1. **分析沙箱**：FunctionDef 分支的闭包体遍历前快照 9 个局部集合、走完恢复；
+   泛型递归跳过 Function/ArrowFunction/Arrow 体；
+2. **闭包自有类型表**：compileClosure 独立扫闭包体（赋值字面量 / for-in 变量
+   与元素 / push 元素），登记 funcLocalVarTypes[fnName] +
+   funcLocalArrayElemTypes[fnName]，body codegen 期 `currentFuncName = fnName`
+   ——既有"本函数自己的局部类型优先"查表机制自动命中；
+3. **ctx 字段细化**：外层结论是 long long 默认时按闭包自有表细化。
+
+### 33.3 量测与代价
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| binary_search_range | 31 | **15**（−16，闭包体数组类型正确落地） |
+| dfs_problems / backtracking / union_find | 9 / 14 / 42 | 11 / 15 / 43（+4：沙箱切断意外依赖——闭包体数组曾靠泄漏喂全局表） |
+| island_problems | 0 | 0 |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 38 文件溯源后 --write，回归 0 diff |
+
+净 −12。+4 的代价是"闭包体数组靠泄漏喂全局表"的既有依赖被切断——
+正确的长期形态就是作用域化，这些文件随闭包体类型分析的规则补全继续收敛。
+
+### 33.4 流程教训（第三次，升级为铁律）
+
+探针命令里**永远不放 git checkout**——本轮 declareTop 探针把未提交的
+第二十六轮改动整体抹掉（靠 HEAD diff 复盘发现），全部重做。规则升级：
+**轮内每完成一个可验证单元立即 commit；探针一律先提交或改副本**。
