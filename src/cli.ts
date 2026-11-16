@@ -3921,7 +3921,22 @@ export function compileToC(source: string, options: any = {}): string {
       for (let i = 0; i < ps.length && i < ts.length; i++) {
         const t = k[i];
         if (!t || conflicted.get(fn)!.has(i)) continue;
-        if (ts[i] === 'long long') ts[i] = t;
+        /**
+         * **`: any` 占位也接受调用点的数组证据**：实参是 ArrayLiteral 时实参类型
+         * 无歧义（`argType` 直接给 SlArray*），但形参被 `any` 承载成 SlMap*，
+         * 原先的 `ts[i] === 'long long'` 闸门挡住了它。实测
+         * `fn sumAll(items: any)` + `sumAll([1 2 3])`：形参停在 SlMap*，调用点把
+         * 数组强转成 (SlMap*) 传进去，函数体内 `for it in items` 生成
+         * `sl_map_keys(数组指针)` → 0xC0000005。
+         *
+         * 只放开 SlArray* 一种：容器-vs-容器（占位 SlMap* → 数组）；实参是
+         * 字符串/映射等其余结论不覆盖，保持保守。多个调用点彼此矛盾时
+         * `conflicted` 已把结论清空，不会走到这里。
+         */
+        if (ts[i] === 'long long'
+            || (funcAnyParams.get(fn)?.has(i) && t === 'SlArray*' && ts[i] === 'SlMap*')) {
+          ts[i] = t;
+        }
       }
     }
 
@@ -3931,7 +3946,16 @@ export function compileToC(source: string, options: any = {}): string {
      * 只推断"容器类型"（`SlArray*`）是不够的 —— 元素类型决定循环变量 /
      * 回调形参怎么声明。`joinAll(["a","b"])` 的元素是 `char*`，`sumAll([1,2,3])`
      * 的是 `long long`，两者 C 代码完全不同。取不到证据就保持默认，不猜。
+     *
+     * **整数元素也要记**（第十三轮）：原先 `et === 'long long'` 一律跳过，于是
+     * `sumAll([1 2 3])` 的元素类型拿不到，for-in 循环变量退回 char* 默认读
+     * `.sval`，`s + it` 变字符串拼接、返回类型被 refine 升成 char*，`printf("%s")`
+     * 打数字 → 0xC0000005。但只认**数字字面量**首元素（与
+     * `ensureFieldLiteralTypesScanned` 同一保守口径）：`[x y]` 这种类型未知的
+     * 标识符元素仍不算证据——那是 long long 的"没推出来"形态，记下来会把真
+     * 字符串数组逼成整数访问器。同一形参见到**互相冲突**的元素证据时整体作废。
      */
+    const elemSeen = new Map<string, Set<string>>();
     for (const c of calls) {
       for (let i = 0; i < c.args.length && i < c.params.length; i++) {
         const a = c.args[i];
@@ -3939,18 +3963,40 @@ export function compileToC(source: string, options: any = {}): string {
         let et: string | null = null;
         if (a.type === 'ArrayLiteral') {
           const els = a.elements || [];
-          if (els.length > 0) et = exprType(els[0]);
+          if (els.length > 0) {
+            const e0 = els[0];
+            if (e0 && (e0.type === 'NumberLiteral' || e0.type === 'Number')) {
+              et = (typeof e0.value === 'number' && !Number.isInteger(e0.value))
+                || (typeof e0.raw === 'string' && e0.raw.includes('.'))
+                ? 'double' : 'long long';
+            } else {
+              et = exprType(e0);
+            }
+          }
         } else if (a.type === 'Identifier') {
           et = arrayElementTypes.get(a.name)
             || funcParamElemTypes.get(c.caller)?.get(a.name)
             || null;
         }
         if (!et || et === 'long long' || et === 'SlArray*') continue;
+        const ekey = `${c.fn}#${i}`;
+        let seen = elemSeen.get(ekey);
+        if (!seen) { seen = new Set<string>(); elemSeen.set(ekey, seen); }
+        seen.add(et);
+        if (seen.size > 1) continue;   // 冲突：两个调用点给的元素类型不同，作废
         let m = funcParamElemTypes.get(c.fn);
         if (!m) { m = new Map<string, string>(); funcParamElemTypes.set(c.fn, m); }
         const pname = c.params[i];
-        if (pname && !m.has(pname)) m.set(pname, et);
+        if (pname) m.set(pname, et);
       }
+    }
+    // 冲突清理：见过多种证据的形参，把已写入的条目删掉
+    for (const [ekey, seen] of elemSeen) {
+      if (seen.size <= 1) continue;
+      const [fn, idxStr] = ekey.split('#');
+      const pname = fnParams.get(fn)?.[Number(idxStr)];
+      const m = funcParamElemTypes.get(fn);
+      if (pname && m) m.delete(pname);
     }
   }
 
@@ -4626,12 +4672,25 @@ export function compileToC(source: string, options: any = {}): string {
    * 必须在下面的定点迭代之前建好，以免依赖函数定义顺序。
    */
   const funcAnnotArrayParamIdx = new Map<string, number[]>();
+  /**
+   * 形参里的 **`: any` 占位**（`fn -> idx 集合`）。`cTypeFromTypeNode` 把 `any`
+   * 承载成 SlMap*，但那只是"类型未知"的占位，不是真约束——调用点若有确凿的
+   * 数组实参证据（ArrayLiteral），允许把它细化成 SlArray*（见
+   * `inferFunctionParamTypesFromCalls` 的回写）。
+   */
+  const funcAnyParams = new Map<string, Set<number>>();
   for (const s0 of program.statements as any[]) {
     if (s0.type !== 'FunctionDef' || !s0.name) continue;
     const pts: any[] = s0.paramTypes || [];
     const idxs: number[] = [];
-    pts.forEach((tn: any, i: number) => { if (tn && tn.kind === 'array') idxs.push(i); });
+    const anyIdxs = new Set<number>();
+    pts.forEach((tn: any, i: number) => {
+      if (tn && tn.kind === 'array') idxs.push(i);
+      if (tn && tn.kind !== 'array' && tn.kind !== 'object'
+          && String(tn.name || '').toLowerCase() === 'any') anyIdxs.add(i);
+    });
     if (idxs.length > 0) funcAnnotArrayParamIdx.set(s0.name, idxs);
+    if (anyIdxs.size > 0) funcAnyParams.set(s0.name, anyIdxs);
   }
 
   const typeSignatures = new Map<string, string>();

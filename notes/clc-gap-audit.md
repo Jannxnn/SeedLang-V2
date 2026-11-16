@@ -908,3 +908,50 @@ spawnSync EBUSY（间歇性拿到 0 条错误）更隐蔽——两者都会把�
 
 验收：套件 1527/1527；bootstrap 10/10；`identity + r.a`、直连字面量、浮点字段
 三个最小案例 exit=0 且与解释器输出一致。
+
+## 20. 第十三轮：数组形参的元素类型（§19.3 遗留）
+
+### 20.1 根因：基础设施已在位，被两道闸门挡死
+
+§19.3 的崩溃案例（`fn sumAll(items: any)` + `sumAll([1 2 3])`）根因链：
+调用点元素类型推断**本来就有**（`inferFunctionParamTypesFromCalls` 末尾的
+`funcParamElemTypes` 收集，消费端 `arrayElemTypeOf` 也已接线），但：
+
+1. **容器类型回写被闸门挡住**：回写条件 `ts[i] === 'long long'` 只覆盖默认值，
+   `any` 占位承载的 `SlMap*` 不被覆盖。于是形参停在 SlMap*，调用点按第七轮
+   规则把数组强转 `(SlMap*)` 传进去，函数体内 `for it in items` 走 map 迭代
+   （`sl_map_keys(数组指针)`）→ 0xC0000005。
+2. **整数元素被显式跳过**：`if (et === 'long long' || et === 'SlArray*') continue;`
+   ——注释自己举了 `sumAll([1,2,3])` 是 long long 的例子，代码却把它扔了。
+   元素类型拿不到 → for-in 循环变量退 char* 默认读 `.sval` → `s + it` 变字符串
+   拼接 → 返回类型被第十一轮 refine 升成 char* → `printf("%s")` 打数字。
+
+### 20.2 修复
+
+1. **`funcAnyParams` 登记 + 回写放开**：形参里 `: any` 的下标集合（与
+   `funcAnnotArrayParamIdx` 同一预扫描）。回写条件增加：`any` 占位（当前
+   SlMap*）+ 调用点证据 SlArray* → 放行。只放开数组一种（容器-vs-容器），
+   其余实参结论不覆盖；多调用点矛盾由既有 `conflicted` 机制清空。
+2. **整数元素也记录**（只认数字字面量首元素，与 §19.1 的 `ensureFieldLiteralTypesScanned`
+   同一保守口径）：`[1 2 3]` → long long、`[1.5]` → double、`["a"]` → char*
+   （原逻辑）；`[x y]` 类型未知的标识符元素仍不算证据（long long 的"没推出来"
+   形态）。同一形参见到互相冲突的元素证据（`elemSeen`）整体作废。
+
+### 20.3 效果与量测
+
+- `sumAll([1 2 3])`：解释器 6；CLC 原 segfault → **6**，且 for-in 直接降成
+  `sl_items->i32` + `#pragma omp simd` 整数快速通道，签名/返回/printf 全对。
+- `joinAll(["a" "b" "c"])`：字符串元素路径不变。
+- **语料 340 文件 0 diff**（改动只对语料里不存在的形态生效）；`clc.seed` 6、
+  `clc_cli_full` 33 持平；套件 1527/1527。
+
+### 20.4 记账
+
+- **函数内 `let s = "hi"` 的字面量初始化类型缺口**（预先存在，新旧编译器探针
+  逐字节同错）：局部 let 拿字符串字面量初始化，类型不登记、声明缺失、
+  return 落 long long 孔。这是 §19.1 字段证据的**函数内变量**同构问题，
+  下一轮首选。人工多态用例（同一形参既喂字符串数组又喂整数数组）新旧都
+  编不过——elem 冲突作废只是把"静默错误"变"响亮错误"。
+- **套件 flaky 一次**：本轮首跑 1521/1528（7 失败且总数 +1），随后 3 连跑
+  全干净。未溯源到具体用例，疑似条件用例/环境负载；后续复现需留日志。
+- §19.3 的 `==` 宽松相等强制仍在待办。
