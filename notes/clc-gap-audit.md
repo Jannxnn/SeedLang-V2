@@ -1298,6 +1298,44 @@ import 解析的非确定性）**逐个枚举 + 按根因归类**，结论：**�
 109 = 旧缓存假象）。本轮起统一口径：**35 个解锁文件全量编译 = 611**（当前）。
 套件 1527/1527、bootstrap 10/10 恒定；快照零 diff（本轮零代码改动）。
 
+## 39. 第三十二轮：对象字面量方法闭包的 this 绑定
+
+### 39.1 形态与语义
+
+`createBST()` 返回 `{ root: null, insert: fn(val){ this.root ... } }`——`this`
+指字面量自身（调用点 `obj.insert(5)` 的动态绑定）。此前 this 按类实例编译成
+`self->X`，非类上下文 self 未声明（hell_suite_4 'self' undeclared ×10）。
+
+### 39.2 实现
+
+1. compileClosure 新参 `selfMapMode/selfExpr`：ctx 字段 `SlMap* self` +
+   init `_ctx.self = ${selfExpr}`（字面量构建期指针已有效，后续 map_set
+   填充对闭包可见）；类路径（captureThis）不变；
+2. cExpr `this.X` 读：map 模式 → `sl_to_int(sl_map_get(_c->self, "X", sl_int(0)))`
+   （位保持——指针位往返与旧 (long long)self->value 等价，null 检查在
+   union 语义下成立）；
+3. cStmt `this.X = v` 写：map 模式 → `sl_map_set(_c->self, "X", 装箱值)`；
+4. cExpr 裸 `this`：map 模式 → `_c->self`；
+5. ObjectLiteral：Function/Arrow 值属性以 selfMapMode + selfExpr=objId 编译；
+6. currentClosureSelfMap 旗标在 compileClosure 设置/恢复（与捕获上下文同款）。
+
+### 39.3 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| hell_suite_4 | 155 | **148**（self 族清除） |
+| hell_suite_2 / hell_suite_3 | 61 / 14 | 61 / 14 持平 |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 1 文件溯源后 --write，回归 0 diff |
+
+### 39.4 记账
+
+- hell_suite_4 剩 148 条是多族混合大杂烩（sl_int 收容器实参、arr_get 索引
+  char* 化、push_int 不兼容——多为 result/t 命名多态与 elem 链问题）；
+- this 的字段级类型（this.value 是数组）在位保持读取下靠位往返，精度有限——
+  若后续需要 this.X 的强类型读，可把字面量字段的 exprType 结论挂进
+  ctx 字段细化（与 §26 的 closureVarTypes 同手法）。
+
 ## 38. 第三十一轮：argTypeConf 证据分级落地（§37.2 规格）
 
 ### 38.1 实现

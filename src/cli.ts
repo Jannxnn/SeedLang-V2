@@ -679,6 +679,14 @@ export function compileToC(source: string, options: any = {}): string {
   let currentClosureCaptured: Set<string> | null = null;
   let currentClosureOuterFn: string | null = null;
   /**
+   * **对象字面量方法闭包的 this 绑定**（第三十二轮）：`{ insert: fn(val){ this.root
+   * ... } }` 的 `this` 指向字面量自身（调用点 `obj.insert(5)` 的动态绑定在解释器
+   * 里即如此）——闭包捕获字面量（SlMap*）进 ctx.self，`this.X` 走 map 读写。
+   * 此前 this 按类实例编译成 `self->X`，非类上下文里 self 未声明
+   * （实测 hell_suite_4 'self' undeclared ×10）。
+   */
+  let currentClosureSelfMap = false;
+  /**
    * 闭包 ABI 类型按参数数分层（0-1 → SlClosure，2 → SlClosure2，3 → SlClosure3，
    * 4+ → SlClosure4）。⚠️ function 声明（提升）：exprType 在定点循环即调用。
    */
@@ -893,7 +901,7 @@ export function compileToC(source: string, options: any = {}): string {
     return { varTypes, elemTypes, retType };
   }
 
-  function compileClosure(fnNode: any, isReduce: boolean = false, paramTypeHints: string[] = [], sourceArrayName: string = '', captureLocalsByRef: boolean = false): string {
+  function compileClosure(fnNode: any, isReduce: boolean = false, paramTypeHints: string[] = [], sourceArrayName: string = '', captureLocalsByRef: boolean = false, selfMapMode: boolean = false, selfExpr: string = ''): string {
     const cid = ++_closureId;
     /** 闭包体后面会把 currentClassName 清掉，先记下"这个闭包写在哪个类的方法里" */
     const thisClass = currentClassName;
@@ -1037,6 +1045,12 @@ export function compileToC(source: string, options: any = {}): string {
       return false;
     };
     const captureThis = !!thisClass && body.some(usesThis);
+    /**
+     * **对象字面量方法闭包**（selfMapMode）：`this` 绑定字面量自身——
+     * ctx 字段 `SlMap* self`、init `_ctx.self = ${selfExpr}`（字面量构建期
+     * 指针已有效，后续 map_set 填充对闭包可见）。类路径（captureThis）不变。
+     */
+    const selfMapUsed = selfMapMode && body.some(usesThis);
 
     /**
      * **闭包体作用域化类型分析**（第二十五/二十九轮）：外层泄漏沙箱化后，
@@ -1055,6 +1069,7 @@ export function compileToC(source: string, options: any = {}): string {
     const ctxStructName = `SlCtx_${fnName}_${cid}`;
     const ctxFields: string[] = [];
     if (captureThis) ctxFields.push(`    Sl${thisClass}* self;`);
+    else if (selfMapUsed) ctxFields.push('    SlMap* self;');
     /** local 捕获是否按引用（只有不逃逸的数组回调才允许） */
     const localByRef = (kind: string): boolean => kind === 'top' || captureLocalsByRef;
     for (const [v, kind] of capturedVars) {
@@ -1149,6 +1164,8 @@ export function compileToC(source: string, options: any = {}): string {
     const savedClosureOuterFn = currentClosureOuterFn;
     currentClosureCaptured = new Set([...capturedVars.keys()]);
     currentClosureOuterFn = savedFuncName;
+    const savedClosureSelfMap = currentClosureSelfMap;
+    currentClosureSelfMap = selfMapUsed;
 
     const bodyCode = withoutPendingFinally(() => body.map((s: any) => {
       return cStmt(s, 1);
@@ -1200,6 +1217,7 @@ export function compileToC(source: string, options: any = {}): string {
     currentFuncParams = savedFuncParams;
     currentClosureCaptured = savedClosureCaptured;
     currentClosureOuterFn = savedClosureOuterFn;
+    currentClosureSelfMap = savedClosureSelfMap;
 
     const hasReturn = body.some((s: any) => s.type === 'Return' || s.type === 'ReturnStatement');
     const footer = hasReturn ? '' : '\n    return 0;';
@@ -1276,6 +1294,8 @@ export function compileToC(source: string, options: any = {}): string {
       if (ctxFields.length > 0) {
         const initFields: string[] = [];
         if (captureThis) initFields.push('    _ctx.self = self;');
+      else if (selfMapUsed) initFields.push('    _ctx.self = ' + selfExpr + ';');
+        else if (selfMapUsed) initFields.push('    _ctx.self = ' + selfExpr + ';');
         for (const [v, kind] of capturedVars) {
           if (localByRef(kind)) {
             initFields.push(`    _ctx.${v} = &sl_${v};`);
@@ -1291,6 +1311,7 @@ export function compileToC(source: string, options: any = {}): string {
     if (ctxFields.length > 0) {
       const initFields: string[] = [];
       if (captureThis) initFields.push('    _ctx.self = self;');
+      else if (selfMapUsed) initFields.push('    _ctx.self = ' + selfExpr + ';');
       for (const [v, kind] of capturedVars) {
         if (localByRef(kind)) {
           initFields.push(`    _ctx.${v} = &sl_${v};`);
@@ -6495,6 +6516,7 @@ export function compileToC(source: string, options: any = {}): string {
          * 实测（TS CLC 编 `tests/seed/scenarios/*.seed`）：
          * `sl_this` 是语料里出现次数最多的未声明标识符（25 个文件）。
          */
+        if (n === 'this' && currentClosureSelfMap) return '_c->self';
         if (n === 'this' && currentClassName) return 'self';
         const et = exprType(expr);
         if (et === 'SlClosure' || et === 'SlClosure2') {
@@ -6638,6 +6660,14 @@ export function compileToC(source: string, options: any = {}): string {
         }
         const objName = expr.object?.name || '';
         if (expr.object?.type === 'Identifier' && expr.object.name === 'this') {
+          /**
+           * 对象字面量方法闭包（第三十二轮）：`this.X` 是**map 字段读**——
+           * 位保持读取（sl_to_int 保留指针位，写侧 sl_map_set 装箱），
+           * null 检查（`this.root == null`）在 .ival=0 ⇔ NULL 的 union 语义下成立。
+           */
+          if (currentClosureSelfMap) {
+            return `sl_to_int(sl_map_get(_c->self, "${propName}", sl_int(0)))`;
+          }
           const currentClsName = currentClassName;
           if (currentClsName && parentHasProperty(classDefs.get(currentClsName)?.superClass, propName)) {
             return `self->_super.${propName}`;
@@ -6811,7 +6841,14 @@ export function compileToC(source: string, options: any = {}): string {
             lines.push(`   sl_map_merge(${objId}, ${spreadObj});`);
           } else if (entry.kind === 'property' || entry.key !== undefined) {
             const key = typeof entry.key === 'string' ? entry.key : (entry.key?.name || '');
-            let val = entry.value ? cExpr(entry.value) : '0';
+            /**
+             * **对象字面量方法闭包**（第三十二轮）：Function/Arrow 值以
+             * selfMapMode 编译——闭包的 `this` 经 ctx.self 绑定到本字面量
+             * （`_ctx.self = ${objId}`，构建期指针已有效，后续填充对闭包可见）。
+             */
+            let val = entry.value && (entry.value.type === 'Function' || entry.value.type === 'ArrowFunction' || entry.value.type === 'Arrow')
+              ? compileClosure(entry.value, false, [], '', false, true, objId)
+              : (entry.value ? cExpr(entry.value) : '0');
             const valExpr = entry.value;
             let vt = valExpr ? exprType(valExpr) : 'long long';
             /**
@@ -8783,6 +8820,14 @@ export function compileToC(source: string, options: any = {}): string {
           if (!t.computed) {
             const objName = t.object?.name || '';
             if (t.object?.type === 'Identifier' && t.object.name === 'this') {
+              /**
+               * 对象字面量方法闭包（第三十二轮）：`this.X = v` 是**map 字段写**
+               * （_ctx.self 指向字面量自身）——值按自身类型装箱。
+               */
+              if (currentClosureSelfMap) {
+                const valType2 = v ? exprType(v) : 'long long';
+                return `${pad}sl_map_set(_c->self, "${propName}", ${boxFnForType(valType2)}(${valType2 === 'long long' ? '(long long)' : ''}${val}));`;
+              }
               if (currentClassName && parentHasProperty(classDefs.get(currentClassName)?.superClass, propName)) {
                 return `${pad}self->_super.${propName} = ${val};`;
               }
