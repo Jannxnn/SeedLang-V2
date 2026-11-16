@@ -901,6 +901,14 @@ export function compileToC(source: string, options: any = {}): string {
       for (const key of Object.keys(node)) {
         if (key === 'type' || key === 'loc' || key === 'range') continue;
         const child = node[key];
+        /**
+         * **不进闭包体**（与 collectLocalVars / analyzeNode 的沙箱同一语义）：
+         * 嵌套闭包（Function/Arrow 表达式）的局部量不是本闭包的 bodyLocalVars。
+         */
+        if (child && typeof child === 'object'
+            && ((child as any).type === 'Function' || (child as any).type === 'ArrowFunction' || (child as any).type === 'Arrow')) {
+          continue;
+        }
         if (Array.isArray(child)) child.forEach((c: any) => scanBodyLocals(c));
         else if (child && typeof child === 'object') scanBodyLocals(child);
       }

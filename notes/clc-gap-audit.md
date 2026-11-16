@@ -1471,3 +1471,39 @@ scanBodyLocals 的 isFreeName 把闭包自己的 for-in 变量当外层作用域
 探针命令里**永远不放 git checkout**——本轮 declareTop 探针把未提交的
 第二十六轮改动整体抹掉（靠 HEAD diff 复盘发现），全部重做。规则升级：
 **轮内每完成一个可验证单元立即 commit；探针一律先提交或改副本**。
+
+## 34. 第二十七轮：收集器沙箱补全（undeclared 116→49）
+
+### 34.1 根因
+
+第二十六轮沙箱只覆盖了 analyzeNode 与 compileClosure 的 scanBodyLocals；
+**collectLocalVars（src/cli/compiler_shared.ts）的泛型递归同样走进脱糖闭包体**
+——`qsort = fn(a lo hi){ pivot = ... }` 的 pivot/qi/qj 被记成**外层**的
+locals/initExprs → scanCaptured 的 funcLevel（`currentFuncInitExprs.has(n)`）
+判真 → 误捕获进 ctx → ctx 初始化引用外层不存在的名字（实测 bench_industry
+`_ctx.pivot = sl_pivot` 的 'undeclared' ×116）。aggregate 脚本修正缓存 bug 后
+才看到全貌：解锁文件 735 条（此前 109 是 3 文件的假象）。
+
+### 34.2 修法（沙箱原则补全到收集器）
+
+- `collectLocalVars`（compiler_shared.ts）泛型递归跳过 Function/Arrow 体
+  （FunctionDef 已有 findModifications 特判）；
+- `compileClosure` 的 scanBodyLocals 同跳过（闭包内的闭包）。
+
+### 34.3 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| 解锁文件总错误（35 文件全量编译） | 735 | **667**（−68） |
+| undeclared 族 | 116 | **49** |
+| bench_industry / industry_clc / bench_seed | 57 / 54 / 2 | **48 / 47 / 2** |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 25 文件溯源后 --write，回归 0 diff |
+
+### 34.4 记账
+
+- 剩余主力转向 **bench_industry 系**（62+61 条）：`sl_arr_get((SlArray*)sl_bi, 4)
+  - sl_dx * ...` 的 ptr-from-int（算术里数组元素读取的 elem 类型）、
+  incompatible-ptr（result 变量 char*/SlArray* 多态）——既有家族在
+  大文件上的分布，按族推进；
+- aggregate/classify 工具已固化可重复运行（记得删 tmp 缓存或换文件名）。

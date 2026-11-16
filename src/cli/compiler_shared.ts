@@ -137,6 +137,19 @@ export function collectLocalVars(body: any[], params: string[], outerLocals?: Se
         }
         const nextInForIn = inForIn || isForIn;
         for (const val of Object.values(node)) {
+            /**
+             * **不进闭包体**（Function/ArrowFunction/Arrow 表达式）：脱糖后的
+             * 嵌套 fn（`qsort = fn(a lo hi){...}`）赋值形态会让闭包自己的
+             * 局部量（pivot/qi/qj…）泄漏进**外层**函数的 locals/initExprs ——
+             * 泄漏让 scanCaptured 的 funcLevel 判真 → 误捕获进 ctx →
+             * ctx 初始化引用外层不存在的名字（实测 bench_industry：
+             * `_ctx.pivot = sl_pivot` 的 'undeclared' ×116）。
+             * FunctionDef 节点已在上面特判（findModifications 后 return）。
+             */
+            if (val && typeof val === 'object'
+                && ((val as any).type === 'Function' || (val as any).type === 'ArrowFunction' || (val as any).type === 'Arrow')) {
+                continue;
+            }
             if (typeof val === 'object' && val !== null) {
                 walk(val, isBranch, nextInForIn);
             }
