@@ -1429,6 +1429,17 @@ export function compileToC(source: string, options: any = {}): string {
         if (stringVars.has(expr.name)) return 'char*';
         if (arrayVars.has(expr.name)) return 'SlArray*';
         if (objectVars.has(expr.name)) return 'SlMap*';
+        /**
+         * **集合变量也要表态**（与 `varType` 的 setVars 检查对称，varType 一直有、
+         * exprType 漏了）。缺口实测形态：保存/恢复对
+         *   saved = gDeclaredVars   // gDeclaredVars 是顶层 `= set()` 的集合
+         *   ... gDeclaredVars = saved
+         * 赋值登记走 `localExprType` → 顶层名委托 exprType（2472 行）→ 无 setVars
+         * 检查 → long long → 两个方向各自报 int-conversion（实测 clc.seed
+         * `savedDeclared`/`gDeclaredVars` + clc_cli_full 的 savedParamVars/
+         * savedDeclared 共 7 条）。
+         */
+        if (setVars.has(expr.name)) return 'SlSet*';
         if (instanceVars.has(expr.name)) return `Sl${instanceVars.get(expr.name)}*`;
         if (topLocalClassPtrTypes.has(expr.name)) return topLocalClassPtrTypes.get(expr.name)!;
         if (closureTypeVars.has(expr.name)) {
@@ -2995,7 +3006,26 @@ export function compileToC(source: string, options: any = {}): string {
         }
         const tName = t?.name || (typeof t === 'string' ? t : null);
         if (tName && v) {
-          const et = localExprType(v);
+          let et = localExprType(v);
+          /**
+           * **函数局部分析无结论时回退全局 exprType。**
+           *
+           * `collectFuncOwnedLocals` 的 ownsLocal 启发式（"函数内赋值过 → 是自己的
+           * 局部"）会把函数内修改的**顶层全局**也当私有局部（本仓库种子大量用
+           * `gXxx = ...` 全局可变状态），于是 `localExprType` 在 Identifier 分支
+           * 提前返回 long long、拒绝查全局。实测形态：保存/恢复对
+           *   saved = gDeclaredVars   // 顶层 `= set()` 的集合，函数内清空/恢复
+           *   ... gDeclaredVars = saved
+           * 目标 `savedDeclared` 被声明成 long long，两个方向各报一条
+           * int-conversion（clc.seed 2 条 + clc_cli_full 5 条）。
+           *
+           * 只在局部结论是"没推出来"默认值时回退：任何已有局部结论（localXxx
+           * 集合）都不会走到这里，不会推翻影子变量等既有判定。
+           */
+          if ((et === 'long long' || !et) && v.type === 'Identifier') {
+            const etG = exprType(v);
+            if (etG && etG !== 'long long') et = etG;
+          }
           if (et === 'SlMap*' && (v.type === 'ObjectLiteral' || v.type === 'Object')) {
             localObjects.add(tName);
             localInts.delete(tName); localFloats.delete(tName); localStrings.delete(tName); localArrays.delete(tName);
@@ -6078,6 +6108,28 @@ export function compileToC(source: string, options: any = {}): string {
           if (effT === 'double') return `sl_map_get(${mapObj}, "${propName}", sl_dbl(0)).dval`;
           if (effT.startsWith('Sl') && effT.endsWith('*')) {
             return `(SlMap*)${mapObj}`;
+          }
+        }
+        /**
+         * **char* 的名字级证据也要接上——前提是有强转依据。**
+         *
+         * 第十二轮刻意没放 char*（怕对象无强转依据时把能编过的 sl_to_int 换成
+         * int-conversion），但它反过来制造了 exprType / cExpr 的**不一致**：
+         * `exprType(Member)` 经 `fieldNameHints`（"字段出现在字符串拼接/比较里
+         * → char*"）返回 char*，而这条兜底仍生成 `sl_to_int(...)` —— 于是
+         * `gCIntExpr(stmt.value)` 的实参按 char* 形参判断"无需转型"，实际生成的
+         * C 却是整数（实测 clc.seed `makes integer from pointer` 2 条、
+         * `sl_str(sl_to_int(...))` 1 条：sl_str 的外层包装按 exprType 的 char*
+         * 选型，内层读取却走整数）。
+         *
+         * 闸门：`mapObjectForField` 实际产出 `(SlMap*)` 前缀（对象有字段提示/
+         * 同对象任一字段有提示等强转依据）才放行；没有依据时保持原 sl_to_int
+         * 兜底，与第十二轮的保守口径一致。
+         */
+        if (propT0 === 'char*' && expr.object && propName) {
+          const mapObj = mapObjectForField(expr.object, propName);
+          if (mapObj.startsWith('(SlMap*)')) {
+            return `sl_map_get(${mapObj}, "${propName}", sl_str("")).sval`;
           }
         }
         // 即使字段本身没有类型提示（布尔字段如 `expr.computed`），只要同一对象上

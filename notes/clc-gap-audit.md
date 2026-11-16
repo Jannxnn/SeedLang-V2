@@ -998,3 +998,50 @@ diff 方向全部正确：`char* sl_s = strdup("hello")` + `%s`（此前
   **编译干净**，字符串调用点运行正确，整数调用点仍垃圾值/崩溃（elem 冲突作废
   → char* 默认读整数箱）。源码级多态在 CLC 无解， Interpreter 语义正确即验收。
   §19.3 的 `==` 宽松相等强制仍在待办。
+
+## 22. 第十五轮：exprType/cExpr 读取一致化（char* 接入 + 全局类型回退）
+
+### 22.1 两个不一致缺口
+
+1. **char* 名字级证据只影响类型判断、不影响读取**。第十二轮刻意没让
+   `fieldNameHints` 的 char* 进 cExpr 兜底（怕无强转依据时把能编过的 sl_to_int
+   换成 int-conversion），但它反向制造了 **exprType / cExpr 分歧**：
+   `exprType(stmt.value)` 经 fieldNameHints（"字段出现在字符串拼接里"）返回
+   char*，读取却仍生成 `sl_to_int(...)`——于是调用点转型判断按 char* 认为
+   "无需转型"，实际 C 是整数（实测 clc.seed `gCIntExpr(stmt.value)` 2 条
+   `makes integer from pointer` + ObjectLiteral 里 `sl_str(sl_to_int(...))` 1 条
+   ——外层包装按 char* 选型、内层读取走整数）。
+   修：char* 接入兜底，**闸门是 `mapObjectForField` 实际产出 `(SlMap*)` 前缀**
+   （对象有字段提示/同对象任一字段有提示），没有依据时保持原 sl_to_int。
+2. **exprType 的 Identifier 分支漏了 setVars**（`varType` 一直有、exprType 没有）。
+   加上对称检查 + **赋值登记的全局回退**：`collectFuncOwnedLocals` 的
+   ownsLocal 启发式（"函数内赋值过 → 私有局部"）会把函数内修改的顶层全局当
+   私有（种子大量 `gXxx = ...` 全局可变状态），`saved = gDeclaredVars` 的源类型
+   被 long long 吞掉。修：赋值登记在局部结论是 long long 默认值时回退全局
+   exprType（任何已有局部结论不回退，不推翻影子变量判定）。
+
+### 22.2 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| `clc.seed` | 6 | **3** |
+| `clc_cli_full` | 33 | **24** |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 2 文件（仅两自举文件）溯源后 --write，回归 0 diff |
+
+diff 全部是 `sl_to_int(sl_map_get(...))` → `sl_map_get(..., sl_str("")).sval`
+（强转保留）。
+
+### 22.3 记账
+
+- **语义翻转点**：`if stmt.value == 0` 现在生成 `sval == 0`（指针比整数）。
+  与 §19.3 的 `age == "30"` 同族——源码级多态，`==` 的数值↔字符串宽松相等
+  强制仍是总解。
+- **save/restore 族根因是结构顺序**：`setVars`/顶层容器定型（4840/4867/5096
+  行一带）在函数分析定点循环（4739 行）**之后**，分析期 exprType 永远看不到
+  集合类型。本轮的全局回退只救了 2 条（savedParamVars/savedDeclared 在
+  clc_cli_full 里的形态）；clc.seed 剩 3 条仍卡在声明期。下一候选：把顶层
+  容器定型前移到定点循环之前（或加一次 ensure 预扫），风险面大需单独一轮。
+- **套件 flaky 已两次，签名固定**：`Published Package Usability` 300s 超时
+  （内部 npm pack/install 涉网络），7 = 它的子用例数，总数同步少 7。复现时
+  重跑即可，勿误读为回归。
