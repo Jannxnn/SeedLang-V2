@@ -928,13 +928,82 @@ export function compileToC(source: string, options: any = {}): string {
     };
     const captureThis = !!thisClass && body.some(usesThis);
 
+    /**
+     * **闭包体作用域化类型分析**（第二十六轮）：外层泄漏沙箱化后，闭包自己
+     * 的局部量（rowCopy/col/i/j…）没有类型结论，body codegen 的 varType 查
+     * 全局集合落 long long。这里独立扫一遍闭包体，把结论登记进
+     * funcLocalVarTypes[fnName] / funcLocalArrayElemTypes[fnName]，body codegen
+     * 期 `currentFuncName = fnName` 让既有查表机制（"本函数自己的局部类型
+     * 优先"）自动命中。ctx 字段类型也按本表细化（外层结论是 long long 默认时）。
+     */
+    const closureVarTypes = new Map<string, string>();
+    const closureElemTypes = new Map<string, string>();
+    const cSetType = (n: string, t: string) => { if (n && !closureVarTypes.has(n)) closureVarTypes.set(n, t); };
+    params.forEach((p: any, pi: number) => {
+      const pn = typeof p === 'string' ? p : p.name;
+      const hint = pi < paramTypeHints.length ? paramTypeHints[pi] : undefined;
+      if (hint) cSetType(pn, hint);
+    });
+    const closureScan = (n: any): void => {
+      if (!n || typeof n !== 'object') return;
+      if (n.type === 'Function' || n.type === 'ArrowFunction' || n.type === 'Arrow' || n.type === 'FunctionDef') {
+        if (n.type === 'FunctionDef' && n.name) cSetType(n.name, closureTypeForParams((n.params || []).length));
+        return;
+      }
+      if (n.type === 'Assignment' || n.type === 'Assign' || n.type === 'VarDecl' || n.type === 'LetDecl') {
+        const t = n.target || n.left || (n.name ? { type: 'Identifier', name: n.name } : null);
+        const v = n.value || n.right || n.init;
+        const tn = t?.name || (typeof t === 'string' ? t : null);
+        if (tn && v) {
+          const et = exprType(v);
+          if (et && et !== 'long long') cSetType(tn, et);
+          else if (v.type === 'ArrayLiteral' && (v.elements || []).length > 0) {
+            const el = exprType(v.elements[0]);
+            if (el !== 'long long' && !closureElemTypes.has(tn)) closureElemTypes.set(tn, el);
+          }
+        }
+      }
+      if (n.type === 'ForIn' && n.variable && n.iterable) {
+        const itT = exprType(n.iterable);
+        if (itT === 'SlArray*') {
+          if (n.iterable.type === 'Identifier') cSetType(n.iterable.name, 'SlArray*');
+          cSetType(n.variable, 'SlArray*');
+          let el = 'long long';
+          if (n.iterable.type === 'ArrayLiteral' && (n.iterable.elements || []).length > 0) el = exprType(n.iterable.elements[0]);
+          else if (n.iterable.type === 'Identifier') {
+            el = closureElemTypes.get(n.iterable.name) || arrayElementTypes.get(n.iterable.name) || 'long long';
+          }
+          if (el !== 'long long' && !closureElemTypes.has(n.variable)) closureElemTypes.set(n.variable, el);
+        }
+      }
+      if ((n.type === 'Call' || n.type === 'FunctionCall') && (n.arguments || n.args || [])[0]?.type === 'Identifier') {
+        const cn = n.callee?.name || '';
+        const callArgs = n.arguments || n.args || [];
+        const recv = callArgs[0].name;
+        if (cn === 'push' && callArgs[1] && !closureElemTypes.has(recv)) {
+          const el = exprType(callArgs[1]);
+          if (el !== 'long long') closureElemTypes.set(recv, el);
+        }
+      }
+      for (const k of Object.keys(n)) {
+        if (k === 'type') continue;
+        const ch = n[k];
+        if (Array.isArray(ch)) ch.forEach(closureScan);
+        else if (ch && typeof ch === 'object') closureScan(ch);
+      }
+    };
+    body.forEach((s: any) => closureScan(s));
+    funcLocalVarTypes.set(fnName, closureVarTypes);
+    funcLocalArrayElemTypes.set(fnName, new Map(closureElemTypes));
+
     const ctxStructName = `SlCtx_${fnName}_${cid}`;
     const ctxFields: string[] = [];
     if (captureThis) ctxFields.push(`    Sl${thisClass}* self;`);
     /** local 捕获是否按引用（只有不逃逸的数组回调才允许） */
     const localByRef = (kind: string): boolean => kind === 'top' || captureLocalsByRef;
     for (const [v, kind] of capturedVars) {
-      const vt = varType(v);
+      let vt = varType(v);
+      if ((vt === 'long long' || !vt) && closureVarTypes.has(v)) vt = closureVarTypes.get(v)!;
       if (localByRef(kind)) {
         ctxFields.push(`    ${vt}* ${v};`);
       } else {
@@ -1010,7 +1079,13 @@ export function compileToC(source: string, options: any = {}): string {
       else if (vt === 'SlMap*') { objectVars.add(v); integerVars.delete(v); }
       else if (vt === 'double') { floatVars.add(v); integerVars.delete(v); }
     }
-    currentFuncName = null;
+    /**
+     * body codegen 期 `currentFuncName = fnName`：varType / exprType /
+     * arrayElemTypeOf 经"本函数自己的局部类型优先"查到闭包自己的表
+     * （closureVarTypes / closureElemTypes，见上面的作用域化分析）。
+     * 捕获变量不在表里 → 落全局集合（与外层一致）。
+     */
+    currentFuncName = fnName;
     currentFuncParams = [];
     const savedClosureCaptured = currentClosureCaptured;
     const savedClosureOuterFn = currentClosureOuterFn;
@@ -2047,7 +2122,7 @@ export function compileToC(source: string, options: any = {}): string {
          * 闭包体内的调用（含**自递归**）：currentFuncName 在 compileClosure 里
          * 为 null，改查"本闭包捕获的名字 + 外层函数类型表"。
          */
-        const closureSelfRetT = (!currentFuncName && currentClosureCaptured?.has(name) && currentClosureOuterFn)
+        const closureSelfRetT = (currentClosureCaptured?.has(name) && currentClosureOuterFn)
           ? funcLocalVarTypes.get(currentClosureOuterFn)?.get(name)
           : undefined;
         if (closureTypeVars.has(name) || isClosureType(closureRetLocal) || isClosureType(closureSelfRetT)) {
@@ -2846,6 +2921,21 @@ export function compileToC(source: string, options: any = {}): string {
         }
         if (node.body) {
           const bodyArr = Array.isArray(node.body) ? node.body : [node.body];
+          /**
+           * **闭包体分析沙箱**：嵌套函数体内的 setType（for-in 循环变量、赋值
+           * 目标……）不得外泄到外层函数的类型集合。泄漏实测后果：闭包自己的
+           * for-in 变量 `r` 进入外层 funcLocalVarTypes → scanBodyLocals 的
+           * isFreeName 把它当外层作用域名（parentScopeVars 命中）→ 不进
+           * bodyLocalVars → scanCaptured 把它当 func 级捕获进 ctx → 字段
+           * long long → `_c->r->len` invalid-type（backtracking/dfs 系的
+           * invalid-type-arg 主族）。nestedRetType 计算在沙箱内完成。
+           */
+          const snap = {
+            ints: new Set(localInts), floats: new Set(localFloats), strings: new Set(localStrings),
+            arrays: new Set(localArrays), objects: new Set(localObjects), closures: new Set(localClosures),
+            objFields: new Map(localObjectFields), arrElems: new Map(localArrayElementTypes),
+            instPtrs: new Map(localInstancePtrTypes),
+          };
           bodyArr.forEach(analyzeNode);
           if (nestedName) {
             let nestedRetType = 'long long';
@@ -2859,6 +2949,15 @@ export function compileToC(source: string, options: any = {}): string {
               closureReturnTypes.set(nestedName, nestedRetType);
             }
           }
+          localInts.clear(); snap.ints.forEach((x) => localInts.add(x));
+          localFloats.clear(); snap.floats.forEach((x) => localFloats.add(x));
+          localStrings.clear(); snap.strings.forEach((x) => localStrings.add(x));
+          localArrays.clear(); snap.arrays.forEach((x) => localArrays.add(x));
+          localObjects.clear(); snap.objects.forEach((x) => localObjects.add(x));
+          localClosures.clear(); snap.closures.forEach((x) => localClosures.add(x));
+          localObjectFields.clear(); snap.objFields.forEach((v2, k2) => localObjectFields.set(k2, v2));
+          localArrayElementTypes.clear(); snap.arrElems.forEach((v2, k2) => localArrayElementTypes.set(k2, v2));
+          localInstancePtrTypes.clear(); snap.instPtrs.forEach((v2, k2) => localInstancePtrTypes.set(k2, v2));
         }
         return;
       }
@@ -3365,6 +3464,18 @@ export function compileToC(source: string, options: any = {}): string {
         }
       }
       for (const val of Object.values(node)) {
+        /**
+         * **不进闭包体**（Function/ArrowFunction/Arrow 表达式）：闭包自己的
+         * 局部量不得经泛型递归外泄到外层函数的类型集合——泄漏让
+         * scanBodyLocals 的 isFreeName 把闭包自己的 for-in 变量当外层
+         * 作用域名（parentScopeVars 命中）→ 不进 bodyLocalVars → 被
+         * scanCaptured 捕获进 ctx → 字段 long long（backtracking/dfs 的
+         * invalid-type-arg 主族）。FunctionDef 节点已在上面的分支里沙箱化。
+         */
+        if (val && typeof val === 'object'
+            && ((val as any).type === 'Function' || (val as any).type === 'ArrowFunction' || (val as any).type === 'Arrow')) {
+          continue;
+        }
         if (typeof val === 'object' && val !== null) analyzeNode(val);
       }
     }
@@ -6117,7 +6228,7 @@ export function compileToC(source: string, options: any = {}): string {
     if (closureTypeVars.has(name)) return true;
     const localT = currentFuncName ? funcLocalVarTypes.get(currentFuncName)?.get(name) : undefined;
     if (isClosureType(localT)) return true;
-    const selfT = (!currentFuncName && currentClosureCaptured?.has(name) && currentClosureOuterFn)
+    const selfT = (currentClosureCaptured?.has(name) && currentClosureOuterFn)
       ? funcLocalVarTypes.get(currentClosureOuterFn)?.get(name)
       : undefined;
     return isClosureType(selfT);
