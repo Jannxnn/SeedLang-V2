@@ -678,6 +678,19 @@ export function compileToC(source: string, options: any = {}): string {
    */
   let currentClosureCaptured: Set<string> | null = null;
   let currentClosureOuterFn: string | null = null;
+  /**
+   * 闭包 ABI 类型按参数数分层（0-1 → SlClosure，2 → SlClosure2，3 → SlClosure3，
+   * 4+ → SlClosure4）。⚠️ function 声明（提升）：exprType 在定点循环即调用。
+   */
+  function closureTypeForParams(pc: number): string {
+    if (pc >= 4) return 'SlClosure4';
+    if (pc === 3) return 'SlClosure3';
+    if (pc === 2) return 'SlClosure2';
+    return 'SlClosure';
+  }
+  function isClosureType(t: string | undefined): boolean {
+    return !!t && t.startsWith('SlClosure');
+  }
   let currentFuncParams: string[] = [];
   /**
    * 当前**词法上**包着这条语句的 `finally` 块（由内向外逆序无关，按栈序存）。
@@ -744,7 +757,7 @@ export function compileToC(source: string, options: any = {}): string {
   let destrCounter = 0;
 
   function ensureClosureWrapper(fnName: string, paramCount: number): string {
-    const suffix = paramCount <= 1 ? '' : '2';
+    const suffix = paramCount <= 1 ? '' : String(paramCount);
     const wrapperName = `_cl_wrap${suffix}_${fnName}`;
     if (generatedWrappers.has(wrapperName)) return wrapperName;
     generatedWrappers.add(wrapperName);
@@ -1030,7 +1043,7 @@ export function compileToC(source: string, options: any = {}): string {
       if (paramNames.has(v)) continue;
       if (capturedVars.has(v)) continue;   // 会被改写成 `_c->v`
       const vt = varType(v);
-      if (vt === 'SlClosure' || vt === 'SlClosure2') {
+      if (isClosureType(vt)) {
         closureDecls.push(`    ${vt} sl_${v};`);
       } else {
         closureDecls.push(`    ${vt} sl_${v} = 0;`);
@@ -1124,6 +1137,15 @@ export function compileToC(source: string, options: any = {}): string {
 
     const useClosure2 = isReduce || params.length >= 2;
     if (useClosure2) {
+      /**
+       * ABI 分层（第二十五轮）：结构体类型与 fn 字段按**参数数**选型——
+       * 此前一律 SlClosure2，3/4 参闭包的 fn 签名不匹配
+       * （initialization of 'long long (*)(void*, ll, ll)' from incompatible
+       * 'long long (*)(void*, ll, ll, ll)'，实测 backtracking 的 isSafe）。 */
+      const abiType = isReduce ? 'SlClosure2' : closureTypeForParams(params.length);
+      const fnField = abiType === 'SlClosure' ? 'fn'
+        : abiType === 'SlClosure2' ? 'fn2'
+        : abiType === 'SlClosure3' ? 'fn3' : 'fn4';
       if (ctxFields.length > 0) {
         const initFields: string[] = [];
         if (captureThis) initFields.push('    _ctx.self = self;');
@@ -1134,9 +1156,9 @@ export function compileToC(source: string, options: any = {}): string {
             initFields.push(`    _ctx.${v} = sl_${v};`);
           }
         }
-        return `({ ${ctxStructName} _ctx = {0}; \n${initFields.join('\n')}\n    ${ctxStructName}* _hp = (${ctxStructName}*)malloc(sizeof(${ctxStructName})); memcpy(_hp, &_ctx, sizeof(${ctxStructName})); (SlClosure2){ .fn2 = ${closureFnName}, .ctx = _hp }; })`;
+        return `({ ${ctxStructName} _ctx = {0}; \n${initFields.join('\n')}\n    ${ctxStructName}* _hp = (${ctxStructName}*)malloc(sizeof(${ctxStructName})); memcpy(_hp, &_ctx, sizeof(${ctxStructName})); (${abiType}){ .${fnField} = ${closureFnName}, .ctx = _hp }; })`;
       }
-      return `(SlClosure2){ .fn2 = ${closureFnName}, .ctx = NULL }`;
+      return `(${abiType}){ .${fnField} = ${closureFnName}, .ctx = NULL }`;
     }
 
     if (ctxFields.length > 0) {
@@ -1526,7 +1548,7 @@ export function compileToC(source: string, options: any = {}): string {
         if (topLocalClassPtrTypes.has(expr.name)) return topLocalClassPtrTypes.get(expr.name)!;
         if (closureTypeVars.has(expr.name)) {
           const pc = closureParamCounts.get(expr.name) || 1;
-          return pc >= 2 ? 'SlClosure2' : 'SlClosure';
+          return closureTypeForParams(pc);
         }
         if (boolVars.has(expr.name)) return 'bool';
         if (floatVars.has(expr.name)) return 'double';
@@ -2028,8 +2050,7 @@ export function compileToC(source: string, options: any = {}): string {
         const closureSelfRetT = (!currentFuncName && currentClosureCaptured?.has(name) && currentClosureOuterFn)
           ? funcLocalVarTypes.get(currentClosureOuterFn)?.get(name)
           : undefined;
-        if (closureTypeVars.has(name) || closureRetLocal === 'SlClosure' || closureRetLocal === 'SlClosure2'
-            || closureSelfRetT === 'SlClosure' || closureSelfRetT === 'SlClosure2') {
+        if (closureTypeVars.has(name) || isClosureType(closureRetLocal) || isClosureType(closureSelfRetT)) {
           const crt = closureReturnTypes.get(name);
           return crt || 'long long';
         }
@@ -2770,7 +2791,7 @@ export function compileToC(source: string, options: any = {}): string {
          * 早已按 closureParamCounts 区分，这里对齐的是**表达式**路径。
          */
         const cpc = (expr.params || []).length;
-        return cpc >= 2 ? 'SlClosure2' : 'SlClosure';
+        return closureTypeForParams(cpc);
       }
       if (expr.type === 'UnaryExpr' || expr.type === 'Unary') {
         if (expr.operator === '-' || expr.operator === '+') return localExprType(expr.operand);
@@ -3686,7 +3707,7 @@ export function compileToC(source: string, options: any = {}): string {
     for (const v of localArrays) localVarTypes.set(v, 'SlArray*');
     for (const v of localObjects) localVarTypes.set(v, 'SlMap*');
     // 按 arity 区分 SlClosure/SlClosure2（与 compileClosure 的结构体选型一致）
-    for (const v of localClosures) localVarTypes.set(v, (closureParamCounts.get(v) || 1) >= 2 ? 'SlClosure2' : 'SlClosure');
+    for (const v of localClosures) localVarTypes.set(v, closureTypeForParams(closureParamCounts.get(v) || 1));
     for (const [vn, vt] of localInstancePtrTypes) localVarTypes.set(vn, vt);
     for (const [objName, fields] of localObjectFields) {
       for (const [fname, ftype] of fields) {
@@ -3837,7 +3858,7 @@ export function compileToC(source: string, options: any = {}): string {
       for (const s of stmt.body) collect(s, fields);
       if (fields.size > 0) funcReturnFields.set(name, fields);
     }
-    if (returnType === 'SlClosure' || returnType === 'SlClosure2') {
+    if (isClosureType(returnType)) {
       for (const s of stmt.body) {
         if ((s.type === 'Return' || s.type === 'ReturnStatement') && s.value) {
           const retExpr = s.value;
@@ -4404,7 +4425,7 @@ export function compileToC(source: string, options: any = {}): string {
         localInts2.delete(tName); localFloats2.delete(tName); localStrings2.delete(tName); localArrays2.delete(tName); localClosures2.delete(tName);
         if (et === 'char*') localStrings2.add(tName);
         else if (et === 'SlArray*') localArrays2.add(tName);
-        else if (et === 'SlClosure' || et === 'SlClosure2') localClosures2.add(tName);
+        else if (isClosureType(et)) localClosures2.add(tName);
         else if (et === 'double') localFloats2.add(tName);
         else if (et.startsWith('Sl') && et.endsWith('*')) localClassPtrs.set(tName, et);
         else localInts2.add(tName);
@@ -4528,7 +4549,7 @@ export function compileToC(source: string, options: any = {}): string {
       for (const v of localFloats2) methodLocalVarTypes.set(v, 'double');
       for (const v of localStrings2) methodLocalVarTypes.set(v, 'char*');
       for (const v of localArrays2) methodLocalVarTypes.set(v, 'SlArray*');
-      for (const v of localClosures2) methodLocalVarTypes.set(v, (closureParamCounts.get(v) || 1) >= 2 ? 'SlClosure2' : 'SlClosure');
+      for (const v of localClosures2) methodLocalVarTypes.set(v, closureTypeForParams(closureParamCounts.get(v) || 1));
       for (const p of mParams) methodLocalVarTypes.delete(p);
 
       const paramTypes: string[] = mParams.map((p: string) => mGetType(p));
@@ -5093,7 +5114,7 @@ export function compileToC(source: string, options: any = {}): string {
       else if (t === 'SlMap*') objectVars.add(name);
       else if (t === 'SlSet*') setVars.add(name);
       else if (t === 'double') floatVars.add(name);
-      else if (t === 'SlClosure' || t === 'SlClosure2') closureTypeVars.add(name);
+      else if (isClosureType(t)) closureTypeVars.add(name);
       else {
         const m = /^Sl(\w+)\*$/.exec(t);
         if (m && solverClassNames.has(m[1])) instanceVars.set(name, m[1]);
@@ -5349,7 +5370,7 @@ export function compileToC(source: string, options: any = {}): string {
           else if (et === 'SlMap*') objectVars.add(t.name);
           else if (et === 'SlSet*') setVars.add(t.name);
           else if (et === 'double') floatVars.add(t.name);
-          else if (et === 'SlClosure' || et === 'SlClosure2') closureTypeVars.add(t.name);
+          else if (isClosureType(et)) closureTypeVars.add(t.name);
           else if (et.startsWith('Sl') && et.endsWith('*')) instanceVars.set(t.name, et.slice(2, -1));
           else integerVars.add(t.name);
         }
@@ -5819,7 +5840,7 @@ export function compileToC(source: string, options: any = {}): string {
     if (topLocalClassPtrTypes.has(name)) return topLocalClassPtrTypes.get(name)!;
     if (closureTypeVars.has(name)) {
       const pc = closureParamCounts.get(name) || 1;
-      return pc >= 2 ? 'SlClosure2' : 'SlClosure';
+      return closureTypeForParams(pc);
     }
     if (boolVars.has(name)) return 'long long';
     if (floatVars.has(name)) return 'double';
@@ -6054,7 +6075,7 @@ export function compileToC(source: string, options: any = {}): string {
           varDecls.push(`${vt} sl_${v} = ${cExpr(init)};`);
         }
         varInitedInDecl.add(v);
-      } else if (vt === 'SlClosure' || vt === 'SlClosure2') {
+      } else if (isClosureType(vt)) {
         varDecls.push(`${vt} sl_${v};`);
       } else {
         varDecls.push(`${vt} sl_${v} = 0;`);
@@ -6095,11 +6116,11 @@ export function compileToC(source: string, options: any = {}): string {
   function isClosureVarName(name: string): boolean {
     if (closureTypeVars.has(name)) return true;
     const localT = currentFuncName ? funcLocalVarTypes.get(currentFuncName)?.get(name) : undefined;
-    if (localT === 'SlClosure' || localT === 'SlClosure2') return true;
+    if (isClosureType(localT)) return true;
     const selfT = (!currentFuncName && currentClosureCaptured?.has(name) && currentClosureOuterFn)
       ? funcLocalVarTypes.get(currentClosureOuterFn)?.get(name)
       : undefined;
-    return selfT === 'SlClosure' || selfT === 'SlClosure2';
+    return isClosureType(selfT);
   }
   function genClosureCall(name: string, expr: any, args: string[]): string {
     const paramCount = closureParamCounts.get(name) || 1;
@@ -6110,8 +6131,16 @@ export function compileToC(source: string, options: any = {}): string {
       return at === 'char*' || at === 'SlArray*' || at === 'SlMap*' ? `(long long)(${a})` : a;
     });
     let call: string;
-    if (paramCount >= 2) call = `sl_closure_call2(*(SlClosure2*)&sl_${name}, ${castArgs.join(', ')})`;
-    else if (castArgs.length === 0) call = `sl_closure_call0(sl_${name})`;
+    if (paramCount >= 2) {
+      /**
+       * ABI 分层（第二十五轮）：call2/3/4 配 SlClosure2/3/4——此前一律 call2，
+       * 3/4 参闭包的调用点报 too many arguments（isSafe(board row col)、
+       * dfs(r c visited prevHeight)）。
+       */
+      const abiN = paramCount >= 4 ? 4 : paramCount;
+      const abiT = abiN === 2 ? 'SlClosure2' : abiN === 3 ? 'SlClosure3' : 'SlClosure4';
+      call = `sl_closure_call${abiN}(*(${abiT}*)&sl_${name}, ${castArgs.slice(0, abiN).join(', ')})`;
+    } else if (castArgs.length === 0) call = `sl_closure_call0(sl_${name})`;
     else call = `sl_closure_call1(sl_${name}, ${castArgs[0]})`;
     if (crt === 'char*') return `(char*)(${call})`;
     if (crt === 'SlArray*') return `(SlArray*)(${call})`;
@@ -8186,7 +8215,7 @@ export function compileToC(source: string, options: any = {}): string {
         if (isNested) {
           const closureVal = compileClosure(stmt, (stmt.params || []).length >= 2);
           const pc = (stmt.params || []).length;
-          const closureType = pc >= 2 ? 'SlClosure2' : 'SlClosure';
+          const closureType = closureTypeForParams(pc);
           closureTypeVars.add(stmt.name);
           closureParamCounts.set(stmt.name, pc);
           return `${pad}${closureType} sl_${stmt.name} = ${closureVal};`;

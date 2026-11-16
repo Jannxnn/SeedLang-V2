@@ -1390,3 +1390,44 @@ closureReturnTypes['find'] 经 `find 返回 parent[x]` ↔ `parent[x] = find(...
 流程把未提交的轮内改动回退了两次（第二次靠 tmp 里的产物对比发现 dist 回退、
 快照"0 diff"暴露）。规则：**探针前先提交**（或 probe 只改 dist 副本）；
 轮内每完成一个可验证单元立即 commit。
+
+## 32. 第二十五轮：闭包 ABI 扩展到 3/4 参（SlClosure3/4 + call3/4）
+
+### 32.1 背景
+
+"too many arguments to function 'sl_closure_call2'" ×14（§30.1 聚合）的根因：
+运行时 ABI 只有 0/1/2 参（SlClosure/SlClosure2），而种子的嵌套回调有
+3 参（backtracking 的 `isSafe(board row col)`）和 4 参（dfs_problems 的
+`dfs(r c visited prevHeight)`）——compileClosure 把 4 参 fn 塞进 2 参结构体
+（fn 签名不匹配），调用点把全部实参塞进 call2（too many arguments）。
+审计 §14 早有预言："把闭包 ABI 改成逐形参签名，属独立课题"。
+
+### 32.2 改动（全镜像 SlClosure2 既有模式）
+
+1. **运行时**（tools/clc/sl_runtime.h）：SlClosure3/4 结构体 + call3/call4；
+2. **compileClosure 结构体发射**：按 params.length 分层选型（isReduce 恒 SlClosure2）；
+3. **genClosureCall**：call2/3/4 配 SlClosure2/3/4；
+4. **arity 决策点收编**：exprType Identifier（1529）/ localExprType Function
+   （2773）/ varType（5822）/ VarDecl 闭包（8189）/ funcLocalVarTypes 落表
+   （3689/4531）→ `closureTypeForParams(pc)`；
+5. **判定收编**：isClosureVarName / exprType 尾部 / setType 系的
+   `=== 'SlClosure' || === 'SlClosure2'` 配对 → `isClosureType(t)`（startsWith）；
+6. **ensureClosureWrapper 后缀**：`'2'` → String(paramCount)（3/4 参包装不再
+   与 2 参撞名）。
+
+### 32.3 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| dfs_problems | 22 | **9**（4 参 dfs 解锁） |
+| backtracking | 15 | **14**（isSafe ABI 错误清除） |
+| union_find / island | 42 / 0 | 42 / 0 持平 |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 快照 | 0 diff | 335 文件 = **内嵌运行时头部更新**（逐文件核对 island：用户代码零变化），--write 归零 |
+
+### 32.4 记账
+
+- backtracking 剩 14 条与 dfs_problems 剩 9 条的主体是 **ctx 字段类型串**
+  （`_c->r` 等被外层不完备分析拖成 long long）与**捕获判定**（for-in 循环
+  变量 r 被当成捕获进 ctx）——需要闭包捕获机制的专项理解，不适合盲修；
+- ≥5 参闭包无 ABI（emit warning 路径未做，语料未出现）。

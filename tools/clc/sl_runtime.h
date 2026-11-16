@@ -2297,6 +2297,18 @@ typedef struct {
     void* ctx;
 } SlClosure2;
 
+/* 3/4 参闭包 ABI（第二十五轮）：种子里的嵌套回调（isSafe(board row col)、
+ * dfs(r c visited prevHeight)）需要与 SlClosure2 同构的扩展。 */
+typedef struct {
+    long long (*fn3)(void*, long long, long long, long long);
+    void* ctx;
+} SlClosure3;
+
+typedef struct {
+    long long (*fn4)(void*, long long, long long, long long, long long);
+    void* ctx;
+} SlClosure4;
+
 static long long sl_closure_call1(SlClosure c, long long arg) {
     return c.fn(c.ctx, arg);
 }
@@ -2307,6 +2319,14 @@ static long long sl_closure_call0(SlClosure c) {
 
 static long long sl_closure_call2(SlClosure2 c, long long a1, long long a2) {
     return c.fn2(c.ctx, a1, a2);
+}
+
+static long long sl_closure_call3(SlClosure3 c, long long a1, long long a2, long long a3) {
+    return c.fn3(c.ctx, a1, a2, a3);
+}
+
+static long long sl_closure_call4(SlClosure4 c, long long a1, long long a2, long long a3, long long a4) {
+    return c.fn4(c.ctx, a1, a2, a3, a4);
 }
 
 static SlArray* sl_arr_map_closure(SlArray* arr, SlClosure cl) {
