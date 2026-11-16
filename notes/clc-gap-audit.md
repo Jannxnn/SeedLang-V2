@@ -1089,3 +1089,45 @@ stringVars/arrayVars/objectVars/setVars/floatVars。
 - `clc_cli_full` 剩 16 条构成：gClass\* 映射的 mapValueTypes（cur/superName 作
   键）、`expr.args[i]` 元素类型、sbBuild 返回类型、若干一次性形态。下一候选
   仍是 `==` 宽松相等强制（牵动共享比较路径）与 mapValueTypes 收集补全。
+
+## 24. 第十七轮：mapGet/mapSet 值类型（试过并回退）
+
+### 24.1 思路与实测
+
+§23.3 点名的 gClass\* 族（~9 条）根因是 `mapGet(X k)` 恒返回 long long
+（`BUILTIN_RETURN_TYPES`/`localExprType` 双处硬编码），而值类型证据就在
+`mapSet(X k v)` 调用里。方案：mapSet 填 `mapValueTypes`（按 map 名、先到先得），
+exprType/localExprType 的 mapGet 分支查表，cExpr 按 `exprType` 分派
+（char* → `.sval`、SlArray* → `.aval` + retain，与 Member 兜底同构）。
+
+实测两个方向都更差：
+1. **只加填充+消费**：`clc_cli_full` 16 → **37**（+21）。gClassOwnMethods/
+   gClassCtorParams 的值（局部 `[]` 数组）登记成功，`ms`/`parentParams` 变成
+   指针；但 gClassSuper 没登记——它的值 `superName` 在**分析期**是 long long，
+   于是 `cur` 仍是 int 作键（int-conversion ×11）而数组读法已生效（新增
+   release_arr(int) ×4）——**部分登记造成指针/整数混合态，比整齐的 long long
+   更差**。
+2. **补 localExprType Member 的映射默认 char\***（与 exprType 1592 行对齐，
+   这是 exprType/cExpr 不一致的第三处实例）：→ **35**，级联更广
+   （`constructorParams = m.params` 等形态把数组字段误判成 char*，连锁污染
+   gClassCtorParams 的登记值）。
+
+### 24.2 探针确认的事实（供下次直接用）
+
+- analyzeNode 的递归（`Object.values` 全量）能到达 if 嵌套里的 mapSet，
+  4 个 gClass mapSet 全部命中填充点；被拒原因是 `localExprType(args[2])`
+  返回 long long（superName 经 `localExprType(cNode.superClass)` → Member
+  分支无映射默认 → long long；constructorParams 经 for-in 内的
+  `= m.params` 重赋值被 setType 成 long long 覆盖了 `= []` 的 SlArray*）。
+- `mapValueTypes` 现有两个写入点（`m[k] = v` 收集 + 本轮未落地的 mapSet 收集）
+  与两个消费点（computed `m[k]` 读 + 未落地的 mapGet）；表本身按名全局共享，
+  多态 map 名（同名不同值型）没有冲突作废机制——落地方案必须先补冲突作废。
+
+### 24.3 结论
+
+与 2353 行一带注释的旧结论同构：**在类型推断里继续加规则，只会把错误在
+"类型不兼容 / 整数当指针用"之间搬运**。gClass\* 族的正确修法是先统一
+localExprType 与 exprType 的 Member 语义（一个函数收编另一个，而不是各补各的
+兜底），再谈 mapGet 值类型——工程量是一个独立轮次以上，且必须带
+"部分登记 = 混合态"的守门测试（本轮回退的 +21 就是它的模样）。
+本轮零改动提交，基线 1/16 保持，套件 1527/1527。
