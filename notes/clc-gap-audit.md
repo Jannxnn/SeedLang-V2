@@ -1213,3 +1213,35 @@ Unary 是否传染、Conditional 优先序）是第十七轮证明会炸的雷�
   `reversed` 的案例已存档：顶层 char* / 函数内 SlArray* 同名——名字级集合的
   既有约束（求解器注释 4820 行一带早有声明）。
 - 下一批机械对齐：比较 → bool、Logical 分支（§25.1 BinaryExpr/Logical 行）。
+
+## 27. 第二十轮：机械对齐第二批（比较/Logical → bool）+ bool 的 C 落地
+
+### 27.1 改动
+
+1. **localExprType 补比较/位运算/Logical 分支**（镜像 exprType 1620-1623/1942 行）：
+   比较 → bool、位运算 → long long、`+` 数组分支 → SlArray*、Logical 整支补上。
+   此前 `return a == b` / `return a and b` 的函数返回类型推不出 bool。
+2. **'bool' 的 C 落地口径统一**：生成 C 的前导没有 stdbool，`bool` 只在 gcc 的
+   C23 默认下碰巧可用、tcc 报 `'bool' undeclared`。三处归一化：
+   `funcType`（签名）、Return 分支的两个 `_r` 声明点（`exprType(val) === 'bool'`
+   → long long）——**顺带修复了预先存在的隐患**：exprType 的 'bool' 一直在泄漏
+   进 `_r` 声明，20 个语料文件里都有 `bool _r = 0;`（tcc 不可编译），全部归一化。
+
+### 27.2 量测
+
+| 指标 | 上轮 | 本轮 |
+|---|---:|---:|
+| `clc.seed` / `clc_cli_full` | 0 / 13 | 0 / 13（持平——bool 缺口不在自举文件咬人） |
+| 快照 20 文件新旧对比 | — | 错误数全部持平（delta 0）；`bool _r` 残留清零 |
+| 套件 / bootstrap | 1527 + 10 | **1527/1527 + 10/10** |
+| 产物 `bool` 出现次数 | ~20 处 | **0** |
+
+### 27.3 记账
+
+- 本轮是**语义中立的一致性修复**：错误数不变，价值在（a）两套 exprType 又
+  对齐两支；（b）tcc 兼容性隐患清零；（c）funcReturnTypes 从此可能出现 'bool'
+  而不产生坏签名。
+- §25.4 清单剩余：语义分歧三条（映射默认 char\* 是否进 local、Unary ± 传染
+  方向、Conditional 优先序）——每条需带守门测试单独评估，不适合批量。
+- 40 个 snapshot compile failures 未盘点（与 tcc bool 隐患可能有交集，值得
+  单独一轮统计归类）。

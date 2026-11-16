@@ -2537,9 +2537,27 @@ export function compileToC(source: string, options: any = {}): string {
         return 'long long';
       }
       if (expr.type === 'BinaryExpr' || expr.type === 'Binary' || expr.type === 'BinaryOp') {
-        if (expr.operator === '+' && (isStringyLocal(expr.left) || isStringyLocal(expr.right))) return 'char*';
+        const op0 = String(expr.operator ?? '');
+        if (op0 === '+' && (isStringyLocal(expr.left) || isStringyLocal(expr.right))) return 'char*';
+        /**
+         * `+` 数组分支与 exprType（1613 行）对齐：数组拼接 → SlArray*。
+         */
+        if (op0 === '+' && (localExprType(expr.left) === 'SlArray*' || localExprType(expr.right) === 'SlArray*')) return 'SlArray*';
+        /**
+         * 比较与位运算和 exprType（1620-1623 行）对齐：比较 → bool。
+         * 此前 local 落 long long——`return a == b` 的函数返回类型推不出 bool。
+         */
+        if (op0 === '==' || op0 === '!=' || op0 === '<' || op0 === '>' || op0 === '<=' || op0 === '>=') return 'bool';
+        if (op0 === '&' || op0 === '|' || op0 === '^' || op0 === '<<' || op0 === '>>' || op0 === '>>>') return 'long long';
         if (localExprType(expr.left) === 'double' || localExprType(expr.right) === 'double') return 'double';
         return 'long long';
+      }
+      /**
+       * Logical 与 exprType（1942 行）对齐：and/or → bool。local 原先整支缺失
+       * （落 long long）——`return a and b` 的函数同理推不出。
+       */
+      if (expr.type === 'Logical' || expr.type === 'LogicalExpr' || expr.type === 'And' || expr.type === 'Or') {
+        return 'bool';
       }
       if (expr.type === 'Call' || expr.type === 'FunctionCall') {
         const calleeObj = expr.callee;
@@ -5714,7 +5732,13 @@ export function compileToC(source: string, options: any = {}): string {
   }
 
   function funcType(name: string): string {
-    return funcReturnTypes.get(name) || 'long long';
+    /**
+     * `bool` 落地为 long long：CLC 用整数表示布尔（cTypeFromTypeNode 5483 行
+     * 同一口径），且生成 C 的前导没有 stdbool——直接透传 `bool` 会生成
+     * 编译器不认的签名（tcc 实测 `'bool' undeclared`）。
+     */
+    const t = funcReturnTypes.get(name) || 'long long';
+    return t === 'bool' ? 'long long' : t;
   }
 
   const funcDefs: string[] = [];
@@ -8162,7 +8186,13 @@ export function compileToC(source: string, options: any = {}): string {
         const finallyChain = activeFinallys.length > 0 ? emitPendingFinally(indent + 1) : '';
         if (finallyChain) {
           const retVar = `_ret_${++_tempIdCounter}`;
-          const valT0 = exprType(val);
+          /**
+           * 'bool' 落地为 long long（与 funcType 5716 行同一口径）：生成 C 的
+           * 前导没有 stdbool，`bool` 只在 gcc 的 C23 默认下碰巧可用，tcc 报
+           * `'bool' undeclared`（实测 tmp 产物 6415 行）。
+           */
+          const valT0raw = exprType(val);
+          const valT0 = valT0raw === 'bool' ? 'long long' : valT0raw;
           // 函数声明返回 char* 但该分支返回的是数字（常见 `return 0` 表示假）：
           // 统一按 char* 声明临时量并转型，否则生成 `long long _r = 0; return _r;`
           // 在 char* 函数里 gcc 报 makes pointer from integer。
@@ -8185,7 +8215,8 @@ export function compileToC(source: string, options: any = {}): string {
           ? genCleanup(funcLocalVarTypes.get(currentFuncName) || new Map(), retExclude, true)
           : '';
         if (cleanup) {
-          const valT1 = exprType(val);
+          const valT1raw = exprType(val);
+          const valT1 = valT1raw === 'bool' ? 'long long' : valT1raw;
           const retType = fnRetT === 'char*' && valT1 !== 'char*' ? 'char*' : valT1;
           const retExpr1 = fnRetT === 'char*' && valT1 !== 'char*' ? `(char*)(${expr})` : expr;
           return `${pad}${retType} _r = ${retExpr1};\n${cleanup}\n${pad}return _r;`;
