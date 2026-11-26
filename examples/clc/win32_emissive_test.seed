@@ -1,0 +1,180 @@
+// ============================================================================
+// 材质自发光照亮场景 —— 最小测试场景
+// ============================================================================
+// 目的：验证「光照来自材质本身」，而不是点光源。
+//   · 三个彩色发光面（红 / 绿 / 蓝）悬在地面上方，emis=255，朝下发光
+//   · 地面接收它们投下的 RGB 辐照度（CUDA 面光源积分 → RGBA16F 贴图 → D3D12）
+//   · 一根不发光柱子挡在红光和地面之间，用来看阴影/遮挡
+//
+// 运行：
+//   node dist/cli.js examples/clc/win32_emissive_test.seed --compile-c --subsystem windows \
+//     -o scratch/win32_emissive_test.c
+//   SEED_RENDER_W=1280 SEED_RENDER_H=720 SEED_GPU_EM=1 SEED_GPU_EMDEBUG=1 \
+//     SEED_WIN32_AUTOCLOSE=1 SEED_WIN32_AUTOCLOSE_MS=900 \
+//     SEED_GPU_DUMP_BMP=scratch/em_on.bmp SEED_GPU_DUMP_FRAME=8 \
+//     scratch/win32_emissive_test.exe
+//   （关掉 SEED_GPU_EM 即 A/B 对照）
+// ============================================================================
+
+CW = win32.width()
+CH = win32.height()
+if CW <= 0 { CW = 1280 }
+if CH <= 0 { CH = 720 }
+W = win32.envInt("SEED_RENDER_W", CW)
+H = win32.envInt("SEED_RENDER_H", CH)
+
+VB = []
+VI = 0
+
+fn ci(r g b) {
+    return -16777216 + b * 65536 + g * 256 + r
+}
+
+fn vert(wx wy wz nx ny nz uu vv col emis alfa flags) {
+    VB[VI] = int(wx * 256.0)
+    VB[VI + 1] = int(wy * 256.0)
+    VB[VI + 2] = int(wz * 256.0)
+    VB[VI + 3] = int(nx * 256.0)
+    VB[VI + 4] = int(ny * 256.0)
+    VB[VI + 5] = int(nz * 256.0)
+    VB[VI + 6] = int(uu * 1024.0)
+    VB[VI + 7] = int(vv * 1024.0)
+    VB[VI + 8] = col
+    VB[VI + 9] = emis
+    VB[VI + 10] = alfa
+    VB[VI + 11] = flags
+    VI = VI + 12  // clc:global-ok
+}
+
+// 轴对齐盒子。ct=顶面色 cs=侧面色；emis 作用于所有面。
+fn box5(cx cy cz hx hy hz ct cs emis flags) {
+    yt = cy + hy
+    yb = cy - hy
+    xa = cx - hx
+    xb = cx + hx
+    za = cz - hz
+    zb = cz + hz
+    vert(xa yt za 0.0 1.0 0.0 0.0 0.0 ct emis 255 flags)
+    vert(xb yt za 0.0 1.0 0.0 1.0 0.0 ct emis 255 flags)
+    vert(xb yt zb 0.0 1.0 0.0 1.0 1.0 ct emis 255 flags)
+    vert(xa yt za 0.0 1.0 0.0 0.0 0.0 ct emis 255 flags)
+    vert(xb yt zb 0.0 1.0 0.0 1.0 1.0 ct emis 255 flags)
+    vert(xa yt zb 0.0 1.0 0.0 0.0 1.0 ct emis 255 flags)
+    vert(xb yb za 1.0 0.0 0.0 0.0 0.0 cs emis 255 flags)
+    vert(xb yb zb 1.0 0.0 0.0 1.0 0.0 cs emis 255 flags)
+    vert(xb yt zb 1.0 0.0 0.0 1.0 1.0 cs emis 255 flags)
+    vert(xb yb za 1.0 0.0 0.0 0.0 0.0 cs emis 255 flags)
+    vert(xb yt zb 1.0 0.0 0.0 1.0 1.0 cs emis 255 flags)
+    vert(xb yt za 1.0 0.0 0.0 0.0 1.0 cs emis 255 flags)
+    vert(xa yb za -1.0 0.0 0.0 0.0 0.0 cs emis 255 flags)
+    vert(xa yt zb -1.0 0.0 0.0 1.0 1.0 cs emis 255 flags)
+    vert(xa yb zb -1.0 0.0 0.0 1.0 0.0 cs emis 255 flags)
+    vert(xa yb za -1.0 0.0 0.0 0.0 0.0 cs emis 255 flags)
+    vert(xa yt za -1.0 0.0 0.0 0.0 1.0 cs emis 255 flags)
+    vert(xa yt zb -1.0 0.0 0.0 1.0 1.0 cs emis 255 flags)
+    vert(xa yb zb 0.0 0.0 1.0 0.0 0.0 cs emis 255 flags)
+    vert(xb yt zb 0.0 0.0 1.0 1.0 1.0 cs emis 255 flags)
+    vert(xb yb zb 0.0 0.0 1.0 1.0 0.0 cs emis 255 flags)
+    vert(xa yb zb 0.0 0.0 1.0 0.0 0.0 cs emis 255 flags)
+    vert(xa yt zb 0.0 0.0 1.0 0.0 1.0 cs emis 255 flags)
+    vert(xb yt zb 0.0 0.0 1.0 1.0 1.0 cs emis 255 flags)
+    vert(xa yb za 0.0 0.0 -1.0 0.0 0.0 cs emis 255 flags)
+    vert(xb yb za 0.0 0.0 -1.0 1.0 0.0 cs emis 255 flags)
+    vert(xb yt za 0.0 0.0 -1.0 1.0 1.0 cs emis 255 flags)
+    vert(xa yb za 0.0 0.0 -1.0 0.0 0.0 cs emis 255 flags)
+    vert(xb yt za 0.0 0.0 -1.0 1.0 1.0 cs emis 255 flags)
+    vert(xa yt za 0.0 0.0 -1.0 0.0 1.0 cs emis 255 flags)
+}
+
+fn buildWorld() {
+    // 地面：暗灰，接收发光材质投下的光
+    box5(0.0 -0.25 0.0 14.0 0.25 14.0 ci(58 62 70) ci(48 52 60) 0 0)
+    // 不发光柱子：挡在红光与地面之间，用来看遮挡
+    box5(-3.5 1.6 -3.0 0.35 1.6 0.35 ci(90 96 108) ci(70 76 88) 0 0)
+    box5(3.5 1.6 3.0 0.35 1.6 0.35 ci(90 96 108) ci(70 76 88) 0 0)
+}
+
+// 单面四边形：水平（法线 ±Y）与竖直（法线 ±X）两种，用于面光源证明。
+fn emitFlat(cx cy cz hx hz col) {
+    vert(cx - hx cy cz - hz 0.0 1.0 0.0 0.0 0.0 col 255 255 0)
+    vert(cx + hx cy cz - hz 0.0 1.0 0.0 1.0 0.0 col 255 255 0)
+    vert(cx + hx cy cz + hz 0.0 1.0 0.0 1.0 1.0 col 255 255 0)
+    vert(cx - hx cy cz - hz 0.0 1.0 0.0 0.0 0.0 col 255 255 0)
+    vert(cx + hx cy cz + hz 0.0 1.0 0.0 1.0 1.0 col 255 255 0)
+    vert(cx - hx cy cz + hz 0.0 1.0 0.0 0.0 1.0 col 255 255 0)
+}
+
+fn emitVertical(cx cy cz hx hy col) {
+    vert(cx cy - hy cz - hx 1.0 0.0 0.0 0.0 0.0 col 255 255 0)
+    vert(cx cy + hy cz - hx 1.0 0.0 0.0 1.0 0.0 col 255 255 0)
+    vert(cx cy + hy cz + hx 1.0 0.0 0.0 1.0 1.0 col 255 255 0)
+    vert(cx cy - hy cz - hx 1.0 0.0 0.0 0.0 0.0 col 255 255 0)
+    vert(cx cy + hy cz + hx 1.0 0.0 0.0 1.0 1.0 col 255 255 0)
+    vert(cx cy - hy cz + hx 1.0 0.0 0.0 0.0 1.0 col 255 255 0)
+}
+
+fn buildEmitters() {
+    // SEED_EM_PROOF=1/2/3：面光源证明（单块绿面）
+    //   1 = 水平面 hx=hz=1.2，面积 5.76（基准）
+    //   2 = 水平面 hx=hz=0.6，面积 1.44（1/4）→ 若光斑也约 1/4，证明面积参与积分
+    //   3 = 竖直面 hx=hy=1.2，面积同为 5.76 但法线水平 → 若光斑消失，证明法线余弦参与积分
+    // 点光源没有面积/法线概念，这三种情况光斑应完全相同。
+    proof = win32.envInt("SEED_EM_PROOF", 0)
+    if proof == 1 {
+        emitFlat(0.0 5.0 0.0 1.2 1.2 ci(40 255 40))
+    } else if proof == 2 {
+        emitFlat(0.0 5.0 0.0 0.6 0.6 ci(40 255 40))
+    } else if proof == 3 {
+        emitVertical(0.0 5.0 0.0 1.2 1.2 ci(40 255 40))
+    // 三盏彩色发光面，悬在地面上方 5m。朝下那一面会把光投到地面。
+    // SEED_EM_ROT=1：把三块材质颜色轮换（红→绿位、绿→蓝位、蓝→红位），
+    // 用于验证地面光斑是「材质颜色驱动的」而不是位置/固定色。
+    } else if win32.envInt("SEED_EM_ROT", 0) == 1 {
+        box5(-6.0 5.0 -5.0 1.2 0.18 1.2 ci(40 255 40) ci(30 220 30) 255 0)
+        box5(0.0 5.0 0.0 1.2 0.18 1.2 ci(40 90 255) ci(30 70 220) 255 0)
+        box5(6.0 5.0 5.0 1.2 0.18 1.2 ci(255 40 40) ci(220 30 30) 255 0)
+    } else {
+        box5(-6.0 5.0 -5.0 1.2 0.18 1.2 ci(255 40 40) ci(220 30 30) 255 0)
+        box5(0.0 5.0 0.0 1.2 0.18 1.2 ci(40 255 40) ci(30 220 30) 255 0)
+        box5(6.0 5.0 5.0 1.2 0.18 1.2 ci(40 90 255) ci(30 70 220) 255 0)
+    }
+}
+
+gpu.init()
+gpu.res(W H)
+gpu.tex(0 ":2")
+gpu.fog(0.05 0.06 0.09 40.0 160.0)
+gpu.grade(1.25 0.40 0.8)
+// 体积光（丁达尔）：语言内置 gpu.godray(sigmaS, sigmaT, winR)，空参 = 关闭
+gpu.godray(0.009 0.011 0.0)
+
+// 固定机位：俯视能看到三块地面光斑
+camYaw = 0.62
+camPitch = 0.62
+camDist = 26.0
+fx = 0.0
+fy = 1.0
+fz = 0.0
+eyeX = fx + camDist * camYaw * 0.7
+eyeY = fy + camDist * camPitch
+eyeZ = fz + camDist * 0.62
+
+while win32.pollEvents() {
+    win32.setWindowTitle("EMISSIVE MATERIAL TEST  SEED_GPU_EM=1 / =0 A-B")
+
+    gpu.begin(0.02 0.025 0.035)
+    gpu.camera(eyeX eyeY eyeZ fx fy fz 50.0 0.1 320.0)
+    // 主光压得很低：让自发光成为场景里唯一明显的彩色光源
+    gpu.light(0.5 0.85 0.3 0.06 0.07 0.10)
+    gpu.bind(0)
+    VI = 0
+    buildWorld()
+    gpu.mesh(VB, VI / 12)
+
+    gpu.bind(1)
+    VI = 0
+    buildEmitters()
+    gpu.mesh(VB, VI / 12)
+
+    gpu.end()
+}

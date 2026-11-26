@@ -1,0 +1,177 @@
+// ============================================================================
+// 丁达尔（体积光）测试场景 v2 —— 参照真实照片的四个特征重写
+//
+//   ① 多而窄的光束：一整面「花格窗」（格子孔洞阵列），不是几道宽缝
+//   ② 逆光：相机朝窗口看，前向散射最强，光柱才亮
+//   ③ 强对比：房间其余部分接近全黑，只有光柱发光
+//   ④ 辉光：靠 bloom 把光柱边缘晕开（gpu.grade 的 bloom 参数）
+//
+// 唯一光源是太阳，从窗口外侧射入。画面里所有亮度都来自
+//   「太阳 → 穿过孔洞 → 平行光阴影图放行 → 雾里散射」。
+// ============================================================================
+
+VB = []
+VI = 0
+
+// 房间
+RX0 = -6.0
+RX1 = 6.0
+RZ0 = -9.0
+RZ1 = 9.0
+RH = 6.0
+
+// 花格窗阵列：列间距 / 行间距 / 孔半宽
+SX = 1.0
+SY = 0.9
+HW = 0.20
+COLS = 11
+ROWS = 6
+Y0 = 0.9
+
+C_FLOOR = ci(24 23 21)
+C_WALL = ci(26 27 31)
+C_CEIL = ci(20 20 24)
+
+fn ci(r g b) {
+    return -16777216 + b * 65536 + g * 256 + r
+}
+
+fn vert(wx wy wz nx ny nz uu vv col emis alfa flags) {
+    VB[VI] = int(wx * 256.0)
+    VB[VI + 1] = int(wy * 256.0)
+    VB[VI + 2] = int(wz * 256.0)
+    VB[VI + 3] = int(nx * 256.0)
+    VB[VI + 4] = int(ny * 256.0)
+    VB[VI + 5] = int(nz * 256.0)
+    VB[VI + 6] = int(uu * 1024.0)
+    VB[VI + 7] = int(vv * 1024.0)
+    VB[VI + 8] = col
+    VB[VI + 9] = emis
+    VB[VI + 10] = alfa
+    VB[VI + 11] = flags
+    VI = VI + 12  // clc:global-ok
+}
+
+fn quad(ax ay az bx by bz cx cy cz dx dy dz nx ny nz col emis) {
+    vert(ax ay az nx ny nz 0.0 0.0 col emis 255 0)
+    vert(bx by bz nx ny nz 1.0 0.0 col emis 255 0)
+    vert(cx cy cz nx ny nz 1.0 1.0 col emis 255 0)
+    vert(ax ay az nx ny nz 0.0 0.0 col emis 255 0)
+    vert(cx cy cz nx ny nz 1.0 1.0 col emis 255 0)
+    vert(dx dy dz nx ny nz 0.0 1.0 col emis 255 0)
+}
+
+fn buildFloor() {
+    x = RX0
+    while x <= RX1 - 0.001 {
+        z = RZ0
+        while z <= RZ1 - 0.001 {
+            quad(x 0.0 z  x+CELL 0.0 z  x+CELL 0.0 z+CELL  x 0.0 z+CELL  0.0 1.0 0.0 C_FLOOR 0)
+            z = z + CELL
+        }
+        x = x + CELL
+    }
+}
+
+// 实心天花板
+fn buildCeil() {
+    quad(RX0 RH RZ0  RX1 RH RZ0  RX1 RH RZ1  RX0 RH RZ1  0.0 -1.0 0.0 C_CEIL 0)
+}
+
+// 左右两面实心墙
+fn buildSides() {
+    quad(RX0 0.0 RZ1  RX0 0.0 RZ0  RX0 RH RZ0  RX0 RH RZ1  1.0 0.0 0.0 C_WALL 0)
+    quad(RX1 0.0 RZ0  RX1 0.0 RZ1  RX1 RH RZ1  RX1 RH RZ0  -1.0 0.0 0.0 C_WALL 0)
+}
+
+// 花格窗墙（z = RZ0，朝房间法线 +Z）：每个格子由 4 条窄边框组成，
+// 中间留一个 2*HW 的方形孔洞。孔洞即光束出口。
+fn buildLattice() {
+    i = 0
+    while i < COLS {
+        xc = RX0 + SX * 0.5 + i * SX
+        j = 0
+        while j < ROWS {
+            yc = Y0 + j * SY
+            tx = SX * 0.5
+            ty = SY * 0.5
+            // 上边框
+            quad(xc-tx yc+HW RZ0  xc+tx yc+HW RZ0  xc+tx yc+ty RZ0  xc-tx yc+ty RZ0  0.0 0.0 1.0 C_WALL 0)
+            // 下边框
+            quad(xc-tx yc-ty RZ0  xc+tx yc-ty RZ0  xc+tx yc-HW RZ0  xc-tx yc-HW RZ0  0.0 0.0 1.0 C_WALL 0)
+            // 左边框
+            quad(xc-tx yc-HW RZ0  xc-HW yc-HW RZ0  xc-HW yc+HW RZ0  xc-tx yc+HW RZ0  0.0 0.0 1.0 C_WALL 0)
+            // 右边框
+            quad(xc+HW yc-HW RZ0  xc+tx yc-HW RZ0  xc+tx yc+HW RZ0  xc+HW yc+HW RZ0  0.0 0.0 1.0 C_WALL 0)
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// 前景遮挡：两张矮台 + 一根横梁，让光束被真实切断
+fn box(cx cz sx sy sz) {
+    x0 = cx - sx * 0.5
+    x1 = cx + sx * 0.5
+    z0 = cz - sz * 0.5
+    z1 = cz + sz * 0.5
+    quad(x0 sy z0  x1 sy z0  x1 sy z1  x0 sy z1  0.0 1.0 0.0 C_FLOOR 0)
+    quad(x0 0.0 z1  x1 0.0 z1  x1 sy z1  x0 sy z1  0.0 0.0 1.0 C_FLOOR 0)
+    quad(x1 0.0 z0  x0 0.0 z0  x0 sy z0  x1 sy z0  0.0 0.0 -1.0 C_FLOOR 0)
+    quad(x1 0.0 z1  x1 0.0 z0  x1 sy z0  x1 sy z1  1.0 0.0 0.0 C_FLOOR 0)
+    quad(x0 0.0 z0  x0 0.0 z1  x0 sy z1  x0 sy z0  -1.0 0.0 0.0 C_FLOOR 0)
+}
+
+CELL = 1.0
+
+// ============================================================================
+gpu.init()
+gpu.res(1600 900)
+gpu.tex(0 ":4")
+gpu.fog(0.0 0.0 0.0 1000.0 2000.0)
+// 曝光 / bloom 强度 / 颗粒：bloom 拉到 0.55 让光柱有真实照片那种晕开
+gpu.grade(1.0 0.40 0.8)
+
+// 体积光：房间极暗、光束集中，σs 可以推得比较高而不泛白
+gpu.godray(0.28 0.32 0.0 32)
+// 密度噪声：0.7 对应 1.4 米特征，16~32 步能分辨
+gpu.godNoise(0.7 0.55)
+// 雾贴地：6 米高的房间若用默认 0.12，天花板处还剩 49% 密度，朝天看会糊一层灰
+gpu.godFog(0.55)
+// 太阳对雾的散射强度：封闭室内给 0，开孔场景 0.1~0.5
+gpu.godSun(0.12)
+
+// 相机逆光：朝花格窗看
+camX = 0.0
+camY = 2.2
+camZ = 7.4
+tgtX = 0.0
+tgtY = 1.9
+tgtZ = -9.0
+
+while win32.pollEvents() {
+    win32.setWindowTitle("GODRAY LATTICE  SEED_GPU_EM=1 / SEED_GPU_RAD=1")
+
+    gpu.begin(0.0 0.0 0.0)
+    gpu.camera(camX camY camZ tgtX tgtY tgtZ 72.0 0.05 120.0)
+    // gpu.light 前三个参数是「指向光源」的方向：-Z = 光源在花格窗外侧（逆光）
+    gpu.light(0.10 0.22 -1.0 0.0 0.0 0.0)
+
+    gpu.bind(0)
+    VI = 0
+    buildFloor()
+    gpu.mesh(VB, VI / 12)
+
+    VI = 0
+    buildCeil()
+    buildSides()
+    buildLattice()
+    gpu.mesh(VB, VI / 12)
+
+    VI = 0
+    box(-2.6 0.5 1.4 0.9 1.4)
+    box(2.2 -1.5 1.6 1.5 1.2)
+    gpu.mesh(VB, VI / 12)
+
+    gpu.end()
+}
