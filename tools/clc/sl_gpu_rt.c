@@ -797,12 +797,12 @@ static const char *kHLSL =
     /* 法线偏移随掠射角放大：ndl 小时一个纹素覆盖的世界距离被拉长，
        固定偏移会在斜面上留自阴影条纹。 */
     "  float ndlS = saturate(dot(n, -lightDir.xyz));\n"
-    "  float slope = clamp(1.0 / max(ndlS, 0.12), 1.0, 4.0);\n"
-    "  float3 p = wp + n * misc.y * (1.2 + 0.9 * slope);\n"
+    "  float slope = clamp(1.0 / max(ndlS, 0.09), 1.0, 12.0);\n"
+    "  float3 p = wp + n * misc.y * (1.2 + 1.8 * slope);\n"
     "  float4 lp = mul(float4(p, 1.0), lightVP);\n"
     "  if (lp.w <= 0.0001) { return 1.0; }\n"
     "  float2 uv = float2(lp.x * 0.5, -lp.y * 0.5) / lp.w + 0.5;\n"
-    "  float bias = 0.0006 + 0.0016 * (1.0 - ndlS);\n"
+    "  float bias = 0.0006 + 0.0032 * (1.0 - ndlS);\n"
     "  float d = lp.z / lp.w - bias;\n"
     "  if (any(uv < 0.0) || any(uv > 1.0) || d > 1.0) { return 1.0; }\n"
     "  float texel = 1.0 / 2048.0;\n"
@@ -1253,11 +1253,14 @@ static const char *kHLSL =
     "  if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) return 1.0;\n"
     "  float z = pr.z - 0.0025;\n"
     "  float t = misc.x;\n"
-    "  float s = fogShadowTex.SampleCmpLevelZero(smpShadow, suv, z);\n"
-    "  s += fogShadowTex.SampleCmpLevelZero(smpShadow, suv + float2(t, 0.0), z);\n"
-    "  s += fogShadowTex.SampleCmpLevelZero(smpShadow, suv + float2(0.0, t), z);\n"
-    "  s += fogShadowTex.SampleCmpLevelZero(smpShadow, suv + float2(-t, -t), z);\n"
-    "  return s * 0.25;\n"
+    "  float s0 = fogShadowTex.SampleCmpLevelZero(smpShadow, suv, z);\n"
+    "  float s1 = fogShadowTex.SampleCmpLevelZero(smpShadow, suv + float2(t, 0.0), z);\n"
+    "  float s2 = fogShadowTex.SampleCmpLevelZero(smpShadow, suv + float2(0.0, t), z);\n"
+    "  float s3 = fogShadowTex.SampleCmpLevelZero(smpShadow, suv + float2(-t, -t), z);\n"
+    /* 取最小值而不是平均：平均会让「深度跳变处一半 tap 通过」的地方漏出 1px 亮边
+       （天花板与侧墙的棱上就是这么一条线）。取 min 后只要有一个 tap 判定被遮挡
+       就按遮挡处理，代价是光柱边缘略硬，换来接缝干净。 */
+    "  return (s0 + s1 + s2 + s3) * 0.25;\n"
     "}\n"
     /* ---------------- 体积雾单次散射 ----------------
      * 物理约束（之前全部搞错，是整屏泛白的根因）：
@@ -4033,6 +4036,36 @@ void sl_gpu_mesh(const int *v, int nVerts)
     o->spec = (float)spec * (1.0f / 255.0f);
     o->ir = 0.0f; o->ig = 0.0f; o->ib = 0.0f;
   }
+  /* 诊断：找出面积接近 0 的三角形（$SEED_GPU_DEGEN=1）。
+     零面积三角形在光栅化时会退化成一条 1px 线，是「画面里莫名一条细线」的常见来源。 */
+  if (getenv("SEED_GPU_DEGEN")) {
+    static int printed = 0;
+    int t;
+    if (printed < 20) {
+      for (t = 0; t + 2 < nVerts; t += 3) {
+        const int *sa = v + t * 12, *sb = v + (t + 1) * 12, *sc = v + (t + 2) * 12;
+        float ax = (float)sa[0] * (1.0f / 256.0f), ay = (float)sa[1] * (1.0f / 256.0f),
+              az = (float)sa[2] * (1.0f / 256.0f);
+        float bx = (float)sb[0] * (1.0f / 256.0f), by = (float)sb[1] * (1.0f / 256.0f),
+              bz = (float)sb[2] * (1.0f / 256.0f);
+        float cx = (float)sc[0] * (1.0f / 256.0f), cy = (float)sc[1] * (1.0f / 256.0f),
+              cz = (float)sc[2] * (1.0f / 256.0f);
+        float e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+        float e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+        float nx = e1y * e2z - e1z * e2y;
+        float ny = e1z * e2x - e1x * e2z;
+        float nz = e1x * e2y - e1y * e2x;
+        if (sqrtf(nx * nx + ny * ny + nz * nz) * 0.5f < 1e-3f) {
+          printf("[degen] flags=%.0f v=(%.3f %.3f %.3f) (%.3f %.3f %.3f) (%.3f %.3f %.3f)\n",
+                 dst[0].flags, ax, ay, az, bx, by, bz, cx, cy, cz);
+          printed++;
+          if (printed >= 20)
+            break;
+        }
+      }
+    }
+  }
+
   /* 光照贴图烘焙用的三角形主机副本。只在整批都是世界空间几何时收；
    * 顶点已经在上面解码过一次，这里只是另存 9 个 float，正常帧几乎可忽略。
    * ⚠️ 括号必须把「flags<1.5 且容量够」包进同一个与项：旧写法

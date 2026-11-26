@@ -19,11 +19,26 @@ RX1 = 6.0
 RZ0 = -9.0
 RZ1 = 9.0
 RH = 6.0
+// 相邻四边形在共享棱上各三角化，光栅化可能留 1px 未覆盖的缝。
+// 让一侧的面向外多铺 EPS，缝就被盖住（经典 skirt 做法）。
+EPS = 0.02
+// 花格窗墙是零厚度面，太阳会沿它的边擦过去从侧面漏光。
+// 让它与天花板/侧墙真正重叠（压进去 0.3 米），而不是只差 0.02。
+LAP = 0.30
+// 所有面都向外伸进相邻面 LAPF，让它们真正互相穿插（相切会漏光）
+LAPF = 0.10
+// 负数法线单独放变量：-1.0 紧跟表达式时会被并进上一个参数
+NXM = -1.0
+// 墙厚：零厚度遮挡体在掠射角下阴影图里深度没差，光会从边缘渗出。
+// 复制一层后移 WT，让遮挡体在阴影图里有真实体积。
+WT = 0.15
+WZ = RZ0
 
 // 花格窗阵列：列间距 / 行间距 / 孔半宽
 SX = 1.0
 SY = 0.9
 HW = 0.20
+OV = 0.01   // 每格边框外扩，保证格子之间、格子与补条之间都有重叠
 COLS = 11
 ROWS = 6
 Y0 = 0.9
@@ -62,10 +77,10 @@ fn quad(ax ay az bx by bz cx cy cz dx dy dz nx ny nz col emis) {
 }
 
 fn buildFloor() {
-    x = RX0
-    while x <= RX1 - 0.001 {
-        z = RZ0
-        while z <= RZ1 - 0.001 {
+    x = RX0-LAPF
+    while x <= RX1+LAPF - 0.001 {
+        z = RZ0-LAPF
+        while z <= RZ1+LAPF - 0.001 {
             quad(x 0.0 z  x+CELL 0.0 z  x+CELL 0.0 z+CELL  x 0.0 z+CELL  0.0 1.0 0.0 C_FLOOR 0)
             z = z + CELL
         }
@@ -75,18 +90,18 @@ fn buildFloor() {
 
 // 实心天花板
 fn buildCeil() {
-    quad(RX0 RH RZ0  RX1 RH RZ0  RX1 RH RZ1  RX0 RH RZ1  0.0 -1.0 0.0 C_CEIL 0)
+    quad(RX0-LAPF RH RZ0-LAPF  RX1+LAPF RH RZ0-LAPF  RX1+LAPF RH RZ1+LAPF  RX0-LAPF RH RZ1+LAPF  0.0 -1.0 0.0 C_CEIL 0)
 }
 
 // 左右两面实心墙
 fn buildSides() {
-    quad(RX0 0.0 RZ1  RX0 0.0 RZ0  RX0 RH RZ0  RX0 RH RZ1  1.0 0.0 0.0 C_WALL 0)
-    quad(RX1 0.0 RZ0  RX1 0.0 RZ1  RX1 RH RZ1  RX1 RH RZ0  -1.0 0.0 0.0 C_WALL 0)
+    quad(RX0 0.0-LAPF RZ1+LAPF  RX0 0.0-LAPF RZ0-LAPF  RX0 RH+LAPF RZ0-LAPF  RX0 RH+LAPF RZ1+LAPF  1.0 0.0 0.0 C_WALL 0)
+    quad(RX1 0.0-LAPF RZ0-LAPF  RX1 0.0-LAPF RZ1+LAPF  RX1 RH+LAPF RZ1+LAPF  RX1 RH+LAPF RZ0-LAPF  NXM 0.0 0.0 C_WALL 0)
 }
 
 // 花格窗墙（z = RZ0，朝房间法线 +Z）：每个格子由 4 条窄边框组成，
 // 中间留一个 2*HW 的方形孔洞。孔洞即光束出口。
-fn buildLattice() {
+fn buildLattice(wz) {
     i = 0
     while i < COLS {
         xc = RX0 + SX * 0.5 + i * SX
@@ -96,20 +111,50 @@ fn buildLattice() {
             tx = SX * 0.5
             ty = SY * 0.5
             // 上边框
-            quad(xc-tx yc+HW RZ0  xc+tx yc+HW RZ0  xc+tx yc+ty RZ0  xc-tx yc+ty RZ0  0.0 0.0 1.0 C_WALL 0)
+            quad(xc-tx-OV yc+HW wz  xc+tx+OV yc+HW wz  xc+tx+OV yc+ty+OV wz  xc-tx-OV yc+ty+OV wz  0.0 0.0 1.0 C_WALL 0)
             // 下边框
-            quad(xc-tx yc-ty RZ0  xc+tx yc-ty RZ0  xc+tx yc-HW RZ0  xc-tx yc-HW RZ0  0.0 0.0 1.0 C_WALL 0)
+            quad(xc-tx-OV yc-ty-OV wz  xc+tx+OV yc-ty-OV wz  xc+tx+OV yc-HW wz  xc-tx-OV yc-HW wz  0.0 0.0 1.0 C_WALL 0)
             // 左边框
-            quad(xc-tx yc-HW RZ0  xc-HW yc-HW RZ0  xc-HW yc+HW RZ0  xc-tx yc+HW RZ0  0.0 0.0 1.0 C_WALL 0)
+            quad(xc-tx-OV yc-HW wz  xc-HW yc-HW wz  xc-HW yc+HW wz  xc-tx-OV yc+HW wz  0.0 0.0 1.0 C_WALL 0)
             // 右边框
-            quad(xc+HW yc-HW RZ0  xc+tx yc-HW RZ0  xc+tx yc+HW RZ0  xc+HW yc+HW RZ0  0.0 0.0 1.0 C_WALL 0)
+            quad(xc+HW yc-HW wz  xc+tx+OV yc-HW wz  xc+tx+OV yc+HW wz  xc+HW yc+HW wz  0.0 0.0 1.0 C_WALL 0)
             j = j + 1
         }
         i = i + 1
     }
 }
 
-// 前景遮挡：两张矮台 + 一根横梁，让光束被真实切断
+// 补边：花格窗阵列按格子铺，必然盖不满整面墙。
+// 实测漏洞：上边 y 5.85..6.0、下边 y 0..0.45、右边 x 5.0..6.0 各有一条缝，
+// 太阳会从这些缝里直接射进来，变成一条贯穿画面的横向/纵向光带。
+// 这里用三块实心把洞封死 —— 光只能从设计的方孔里进来。
+fn buildLatticeFill(wz) {
+    tx = SX * 0.5
+    ty = SY * 0.5
+    top = Y0 + (ROWS - 1) * SY + ty
+    bot = Y0 - ty
+    right = RX0 + tx + (COLS - 1) * SX + tx
+    // 下边条
+    quad(RX0-LAP 0.0-LAP wz  RX1+LAP 0.0-LAP wz  RX1+LAP bot wz  RX0-LAP bot wz  0.0 0.0 1.0 C_WALL 0)
+    // 上边条
+    if top < RH {
+        quad(RX0-LAP top wz  RX1+LAP top wz  RX1+LAP RH+LAP wz  RX0-LAP RH+LAP wz  0.0 0.0 1.0 C_WALL 0)
+    }
+    // 右边条
+    if right < RX1 {
+        quad(right 0.0-LAP wz  RX1+LAP 0.0-LAP wz  RX1+LAP RH wz  right RH wz  0.0 0.0 1.0 C_WALL 0)
+    }
+}
+
+// 封边：把前后两层墙的四周连成闭合体。没有它，掠射角能看到两层之间的缝。
+fn buildLatticeRim(wz0 wz1) {
+    quad(RX0-LAP 0.0-LAP wz0  RX1+LAP 0.0-LAP wz0  RX1+LAP 0.0-LAP wz1  RX0-LAP 0.0-LAP wz1  0.0 -1.0 0.0 C_WALL 0)
+    quad(RX0-LAP RH+LAP wz1  RX1+LAP RH+LAP wz1  RX1+LAP RH+LAP wz0  RX0-LAP RH+LAP wz0  0.0 1.0 0.0 C_WALL 0)
+    quad(RX0-LAP 0.0-LAP wz1  RX0-LAP RH+LAP wz1  RX0-LAP RH+LAP wz0  RX0-LAP 0.0-LAP wz0  -1.0 0.0 0.0 C_WALL 0)
+    quad(RX1+LAP 0.0-LAP wz0  RX1+LAP RH+LAP wz0  RX1+LAP RH+LAP wz1  RX1+LAP 0.0-LAP wz1  1.0 0.0 0.0 C_WALL 0)
+}
+
+// 前景遮挡：两张矮台，让光束被真实切断
 fn box(cx cz sx sy sz) {
     x0 = cx - sx * 0.5
     x1 = cx + sx * 0.5
@@ -142,6 +187,8 @@ gpu.godFog(0.55)
 gpu.godSun(0.12)
 
 // 相机逆光：朝花格窗看
+DBG = win32.envInt("SEED_DBG_BATCH", 0)
+SUNF = 0
 camX = 0.0
 camY = 2.2
 camZ = 7.4
@@ -155,23 +202,43 @@ while win32.pollEvents() {
     gpu.begin(0.0 0.0 0.0)
     gpu.camera(camX camY camZ tgtX tgtY tgtZ 72.0 0.05 120.0)
     // gpu.light 前三个参数是「指向光源」的方向：-Z = 光源在花格窗外侧（逆光）
-    gpu.light(0.10 0.22 -1.0 0.0 0.0 0.0)
+    // 太阳左右扫动：把细线的形成过程看清。周期约 400 帧。
+    SUNF = SUNF + 1
+    SUNPH = SUNF % 400
+    SUNT = SUNPH / 400.0
+    if SUNT < 0.5 {
+        SUNX = -0.85 + 3.4 * SUNT
+    } else {
+        SUNX = 0.85 - 3.4 * (SUNT - 0.5)
+    }
+    gpu.light(SUNX 0.30 -1.0 0.0 0.0 0.0)
 
     gpu.bind(0)
-    VI = 0
-    buildFloor()
-    gpu.mesh(VB, VI / 12)
-
-    VI = 0
-    buildCeil()
-    buildSides()
-    buildLattice()
-    gpu.mesh(VB, VI / 12)
-
-    VI = 0
-    box(-2.6 0.5 1.4 0.9 1.4)
-    box(2.2 -1.5 1.6 1.5 1.2)
-    gpu.mesh(VB, VI / 12)
+    // 批次隔离开关：SEED_DBG_BATCH=0 全开，1=只地板 2=只墙/天花板/花格窗 3=只箱子
+    if DBG == 0 or DBG == 1 {
+        VI = 0
+        buildFloor()
+        gpu.mesh(VB, VI / 12)
+    }
+    if DBG == 0 or DBG == 2 {
+        VI = 0
+        buildCeil()
+        buildSides()
+        // 真实厚度：内表面 + 后移 WT 的外表面 + 四边封口。
+        // 零厚度遮挡体在阴影图里与接收面同深度，掠射角下 bias 挡不住，会渗光。
+        buildLattice(RZ0)
+        buildLatticeFill(RZ0)
+        buildLattice(RZ0 - WT)
+        buildLatticeFill(RZ0 - WT)
+        buildLatticeRim(RZ0 RZ0 - WT)
+        gpu.mesh(VB, VI / 12)
+    }
+    if DBG == 0 or DBG == 3 {
+        VI = 0
+        box(-2.6 0.5 1.4 0.9 1.4)
+        box(2.2 -1.5 1.6 1.5 1.2)
+        gpu.mesh(VB, VI / 12)
+    }
 
     gpu.end()
 }
