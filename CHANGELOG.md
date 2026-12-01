@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased] — 2026-11-30
+
+### 新增
+- `examples/clc/seedthree.seed`：Three.JS 风格场景图库（Vec3/Material/Mesh/PerspectiveCamera/DirectionalLight/Scene + 几何池 + `s3Box`/`s3Plane` + `s3Render`）。
+- `examples/clc/seed_three_demo.seed`：场景图库验收 demo（地面 + 高台 + 金字塔方块 + 环绕动画方块），支持 `--compile-c --subsystem windows` 与 `SEED_GPU_DUMP_BMP` 无头出图。
+
+### 修复
+- 清理 `src/cli.ts` 遗留的 `SEED_CLC_DEBUG` 插桩，CLC 链分派/类型推断回归全绿。
+- 修复 seedthree 几何池偏移按顶点序号误乘 6、相机 `near/far` 与 Win32 宏冲突、类方法链字段降级 map 读、方法局部浮点截断等问题（详见 `docs/CLC_CODEGEN_FIXES.md` §21）。
+- 三端对齐（§39）：VM 变量形式 `for v in coro` 改运行期分流按需 resume；解释器 `async fn` + `yield` 按协程工厂处理；CLC 类方法形参标注（`init(m: Material)`）真正参与类型推断；CLC 协程/异步包装器补前置声明。
+- 门禁：`diff-engines` 把 `gpu.*` 判为 GUI（只编译不运行）并先剔除注释，消除 seedthree 假 build-fail 与 cuda_tex_probe 误判超时。
+- 修复 `while` 块内 `for-in` 生成 `'sl_x' undeclared`：ACAE 的 `int _si_*` 影子把内层循环变量的**声明**当成赋值，现在循环体内声明过的名字不再做外层影子（影响面 4 个文件，新增语料 `forin_in_while.seed`）。
+
+### 验证
+- `node tests/test-suite.js` 1824/1824；`npm run verify:clc-feature` 56/56；`npm run test:bootstrap` 10/10。
+- `diff-engines --clc --jobs 4`：341 文件 311 match / 24 gui-skip / 2 unsupported / 4 timeout，0 需关注；`clc-codegen-snapshot` 415 文件全一致（基线已刷新）。
+
 ## [2.0.0] — 2026-05-09
 
 ### 新增

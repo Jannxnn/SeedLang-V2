@@ -31,6 +31,7 @@ Thumbs.db
 *.7z
 *.zip
 .seedlang_db
+.seedlang_ast.db
 
 # Root-local compile / bench artefacts (CLC --compile-c probes, self-host output)
 # Regenerate with: node dist/cli.js <file.seed> --compile-c -o <name>.c
@@ -69,6 +70,15 @@ scratch/
 /bench/bin/
 /bench/industry/bin/
 /bench/samples/*.exe
+# 数据集（prepare_mnist.js 生成，几十 MB，不入库）
+/bench/nn/data/
+# bench/nn 模块拆分/调试留下的源码备份（*.bak），不入库
+bench/nn/**/*.bak
+# bench/nn 生成物：CLC --compile-c 产物、GPT checkpoint、编译日志与 Python 缓存
+bench/nn/*.c
+bench/nn/*.ckpt
+bench/nn/gcc_err.txt
+bench/nn/__pycache__/
 
 _clc_*.txt
 _err_*.txt
@@ -109,6 +119,8 @@ src/*.bak
 
 *.log
 *.tmp
+# 任何位置的备份文件（.bak / .bak2 / .bak-20261202 ...）
+*.bak*
 *.swp
 *~
 .DS_Store
@@ -125,8 +137,51 @@ tests/unit/test-vm-opcodes.js
 tests/unit/test-vm-frame-limits.js
 tests/unit/test-vm-jit.js
 
+# Local render/debug captures and document exports (keep curated docs/shots tracked)
+/*.ppm
+/*.png
+/*.bmp
+/*.pptx
+examples/clc/*.ppm
+examples/clc/*.bmp
+examples/clc/*.bak
+examples/clc/*.bak-*
+src/**/*.bak-*
+notes/*.before-*.ts
+notes/*.before-*.js
+notes/*.before-*.json
+notes/*.bak
+tools/clc/*.bak-*
+
+# Editor/agent local state and Windows reserved-name artefacts
+.zcode/
+/nul
+
 # Local runtime artefacts of test-compile-to-js.js (regenerated on each run)
 tests/unit/_tmp_compile_test.*
 .workbuddy-ai/
 .workbuddy/
 /tmp/
+
+# bench/experiments: 复现脚本与原始采样入库，编译产物不入库
+bench/experiments/*.c
+bench/experiments/*.exe
+bench/experiments/downclock/*.exe
+bench/experiments/downclock/prod/
+# 临时工作目录（生成的 .c/.exe/.seed/日志都在这里，不进库）
+bench/experiments/out/
+# 降频实测的原始吞吐日志是证据，覆盖上面的 *.log
+!bench/experiments/downclock/*.log
+
+# 二进制备份：clc_cli.exe.bak / .bak2 ... / .pre-*.bak（*.exe 只挡得住原名）
+selfhost/clc/*.bak*
+# MSVC 链接器导出的二进制符号表（生成物，不可读）
+tools/clc/*.exp
+# 与本仓库无关的本地工具数据（编辑器文件系统索引）
+/novel-helper/
+# 临时工作目录
+tools/_native_abi_tmp-*/
+# 编译输出
+/build_out.txt
+# 测试生成的 C（与上面的 tests/*.c 同源，这里补递归版本）
+tests/**/*.c

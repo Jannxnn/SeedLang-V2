@@ -153,7 +153,8 @@ npm run build
 > 与通配 `_` 外，现在可用 **范围 `1..10`**（**含两端**）、**或模式 `1 | 3 | 5`**、
 > **守卫 `<pattern> if <cond>`**（守卫不成立时继续看后面的 case，不是直接兜底）。
 > 范围模式带**类型门槛** —— 只对数字生效，字符串 `"5"` 不会落进 `1..10`（与解释器一致）。
-> **未实现**：解构（数组/对象）、类型模式、标识符绑定。
+> **CLC 后端未实现**：解构（数组/对象）、类型模式、标识符绑定。
+> **解释器侧这几种模式是实现的**（数组/对象解构、类型模式、标识符绑定），两条路径能力不一致，勿混谈。
 > 验收：`npm run verify:clc-feature match`（15 条探针）；实现细节见
 > **[docs/CLC_CODEGEN_FIXES.md](docs/CLC_CODEGEN_FIXES.md) §14**。
 
@@ -225,6 +226,17 @@ class Person {
 // 异步 / 协程
 async fn fetch() { ... }
 coro gen() { yield 1 }
+// 协程：解释器 / VM 跨平台；--compile-c 的原生协程依赖 Windows Fiber
+// 自动宏常量：__LINE__ / __FILE__ / __COUNTER__
+
+// match 模式匹配：字面量 / 范围(含两端) / 或模式 / 守卫 / 通配
+r = match score {
+  100 => "满分"
+  90..99 => "优秀"        // 范围，只对数字生效
+  1 | 3 | 5 => "奇数"     // 或模式
+  n if n > 10 => "大数"   // 守卫，不成立则继续下一个 case
+  _ => "其它"
+}
 
 // 错误处理
 try { ... } catch(e) { ... }
@@ -233,6 +245,8 @@ try { ... } catch(e) { ... }
 import math; import utils as u
 export fn helper() { ... }
 ```
+
+> match 的**解构 / 类型模式 / 标识符绑定**在解释器侧可用，CLC 后端暂未实现（见上文）。
 
 **宏（编译期）**：`macro name(params) { … }`，调用 `name!(args)`。宏体里**新引入**的绑定会重命名，避免和调用方作用域撞名；**形参**代入调用处的实参，可读写调用方变量（规范里称为「部分卫生」）。详见 [LANGUAGE_SPEC_REFACTOR_DRAFT.md §7.4](docs/LANGUAGE_SPEC_REFACTOR_DRAFT.md#74-macro-system)。
 
@@ -257,7 +271,8 @@ node dist/cli.js --compile app.seed --minify
 - **编码压缩数组** — 若干紧凑表示的尝试，非通用高性能数据结构保证
 - **OpenMP** — `--parallel` 可能在部分循环上插入 pragma，需自行验证语义与安全
 - **`--gpu`（OpenCL）** — 演示向路径，覆盖有限算子
-- **`--cuda` / cuBLAS** — 演示向路径，依赖环境齐全时才值得一试
+- **`--cuda`** — 只是 `cuda=true; gpu=true` 的开关，走 CLC 路径，依赖环境齐全时才值得一试；**不等于**下一条
+- **`--compile-cu`** — 独立的 CUDA codegen 路径，生成 `.cu` 需 nvcc；配套 `--cu-precision` / `--cu-kernel` / `--cu-out` / `--cu-window`
 - **`--subsystem windows`** — 小型 Win32 示例向窗口管线，非 GUI 框架
 
 ```bash
@@ -265,8 +280,11 @@ node dist/cli.js --compile-c app.seed
 node dist/cli.js --compile-c app.seed --parallel
 node dist/cli.js --compile-c app.seed --gpu
 node dist/cli.js --compile-c app.seed --cuda
+node dist/cli.js app.seed --compile-cu --cu-kernel my_kernel --cu-out out.cu
 node dist/cli.js --compile-c win32_app.seed --subsystem windows
 ```
+
+其它常用 CLI 开关（完整解析见 `src/cli/cli_argv.ts`）：`--eval/-e`（内联执行）、`--watch/-w`、`--ast` / `--ast-db` / `--tokens`（AST 检查）、`--format` / `--lint` / `--stats`、`--js-cache` / `--source-map` / `--no-memo`、`--clc-cache` / `--clc-strict` / `--clc-require-native`、`--debug` / `--debugger` / `--verbose` / `--time`。实验向 Profiles：`--web` / `--agent` / `--game` / `--graphics`。
 
 ## 项目结构
 
@@ -342,7 +360,7 @@ seedlang/
 | `npm run build` | TypeScript 编译 |
 | `npm run start` | 运行 CLI |
 | `npm run repl` | 启动 REPL |
-| `npm test` | 运行全量测试 |
+| `npm test` | 运行标准测试档（功能 + 集成） |
 | `npm run bench:parallel` | 多语言墙钟对照（玩具基准，勿当行业标准） |
 | `npm run dev` | ts-node 开发模式 |
 | `npm run bench:game` | 游戏向示例基准脚本 |
@@ -350,42 +368,62 @@ seedlang/
 | `npm run bench:game:trend` | 本地趋势输出 |
 | `npm run bench:game:hotspots` | 热点辅助脚本 |
 | `npm run lint:seed` | SeedLint 代码检查 |
+| `npm run diff:engines` / `diff:engines:clc` | 解释器 / VM / CLC 语义差异对照（改语义后必跑） |
+| `npm run verify:clc-feature` | CLC 新特性探针（重建编译器 vs 解释器） |
+| `npm run verify:clc-win32` | Win32 子系统验收（另有 `-ui` / `-api` / `-controls` / `-widgets`） |
+| `npm run verify:vm-seed-builtins` / `verify:vm-compiler-seed` | VM 内置 / 编译器种子专项 |
+| `npm run probe:interp-builtins` | 解释器内置函数探针 |
+| `npm run lsp` | LSP 服务器 |
+| `npm run test:bootstrap` | 自举烟测 |
 
 ## 内置函数速查（名字盘点，≠工业级库表）
 
-以下为解释器侧 **可能出现的内置名**，覆盖度与边界行为随实验变化，**不要**假设与某标准库 1:1 对齐。
+以下为**解释器侧**实际注册的内置名（约 180+ 个全局名，见 `src/core/interpreter.ts` 的 `setupBuiltins*` 系列），此处按类别盘点**主干**，不是完整清单；覆盖度与边界行为随实验变化，**不要**假设与某标准库 1:1 对齐。CLC（C 后端）另有一套内置（`win32.*`、`gpu.*` 等，见下文「编译后端」），不要与解释器侧混谈。
 
 | 类别 | 函数 |
 |------|------|
-| **数学** | abs, floor, ceil, round, min, max, sqrt, pow, sin, cos, tan, log, random, clamp |
-| **字符串** | len, upper, lower, trim, split, join, replace, substring, charAt, startsWith, endsWith, repeat, indexOf, includes |
-| **数组** | len, push, pop, shift, slice, concat, reverse, sort, indexOf, map, filter, reduce, find, findIndex, every, some, flat, fill, unique |
-| **对象** | keys, values, entries, merge, has |
-| **类型** | type, toInt, toFloat, toString, toBool |
-| **文件** | readFile, writeFile, exists, listDir, mkdir, remove |
-| **时间** | time, timestamp, date, sleep（`sleep(ms)` 为**同步阻塞**；注意解释器侧 `async fn` 的函数体是延后执行的，见下） |
+| **数学** | abs, floor, ceil, round, min, max, sqrt, pow, sin, cos, tan, log, exp, random, randomInt, clamp, sum, avg, inRange, PI, E |
+| **字符串** | len, upper, lower, trim, split, join, replace, replaceAll, substring, charAt, codePointAt, fromCharCode, startsWith, endsWith, repeat, indexOf, lastIndexOf, includes, padStart, padEnd, format, capitalize, camelCase, kebabCase, snakeCase, template, truncate |
+| **数组** | len, push, pop, shift, unshift, slice, concat, reverse, sort, sortBy, indexOf, findIndex, map, filter, reduce, find, every, some, flat, flattenDeep, fill, unique, zip, unzip, chunk, groupBy, first, last, take, drop, count, difference, intersection, union, without |
+| **对象** | keys, values, entries, fromEntries, merge, has, hasPath, getPath, setPath, pick, omit, invert, isEmpty, deepEqual, deepClone, deepMerge |
+| **类型** | type, typeof, instanceof, toInt, toFloat, toString, toBool, parseInt, parseFloat, isNaN, isFinite, isMap, isArray, isObject, isFunction, isString, isNumber, isNil |
+| **文件** | readFile, writeFile, readFileBytes, writeFileBytes, exists, isFile, isDir, listDir, mkdir, remove |
+| **时间** | time, timestamp, date, dateFormat, sleep（`sleep(ms)` 为**同步阻塞**；注意解释器侧 `async fn` 的函数体是延后执行的，见下） |
 | **JSON** | jsonParse, jsonStringify |
-| **并行** | **无全局名**。实际是模块形式：`import parallel as p` → `p.map` / `p.filter` / `p.all` / `p.any` / `p.race` / `p.spawn`。`p.reduce(arr init fn)` 与全局 `reduce(arr init fn)` 顺序一致（注意本语言是**数组、初值、函数**，与 JS 的 `arr.reduce(fn, init)` 不同） |
+| **正则** | regexMatch, regexTest, regexReplace, regexSplit（`src/core/interpreter.ts` `setupBuiltins`） |
+| **网络** | httpGet, httpPost, fetch, jsonRequest（`setupNetworkBuiltins`；CLC 原生侧无 HTTP 宿主） |
+| **AI / LLM** | llmChat, llmChatStream（`setupAiBuiltins`） |
+| **数据库** | dbSet, dbGet, dbDelete, dbKeys, dbHas, dbClear（`setupDatabaseBuiltins`） |
+| **矩阵** | matAdd, matSub, matScale, matTranspose, matmul, matZeros, matIdentity, matDet（`setupBuiltins`） |
+| **能力前门** | `cap(name, ...)` — 宿主注入能力的同步前门，标准名见 [`src/core/capabilities.ts`](src/core/capabilities.ts)（`fs.read` / `fs.write` / `process.exec` / `net.http` / `llm.chat` / `tool.*`）；返回 Promise 的 handler 会报错。 |
+| **命名空间对象** | `coroutine`、`scheduler`、`ast`、`gui`、`color`、`vector`、`Promise`（含 resolve / reject / all / race） |
+| **其它工具** | forEach, str, num, input, range, rangeRev, get, setProp, copy, contains, clone, tap, pipe, compose, memoize, debounce, throttle, retry, timeout, env, getEnv, setEnv, exit, args, once, after, before, negate, constant, times, mapSet/mapGet/mapHas/mapDelete/mapKeys/mapValues/mapEntries/mapSize/mapClear, setAdd/setHas/setDelete/setSize/setToArray/setClear, toBinary, toOctal, toHex, parseBase, formatBase |
+| **并行** | **解释器侧无 `parallel` 模块**；`import parallel as p` → `p.map` / `p.filter` / `p.all` / `p.any` / `p.race` / `p.spawn` 是 **VM 侧**实现（`src/runtime/vm/modules/parallel.js`）。`p.reduce(arr init fn)` 与全局 `reduce(arr init fn)` 顺序一致（本语言是**数组、初值、函数**，与 JS 的 `arr.reduce(fn, init)` 不同） |
 
 > **`sleep(ms)` 是同步阻塞的**（优先 `Atomics.wait`，不可用时忙等），两条执行路径一致。
 > 历史注记：它曾**两条路径都不阻塞**——解释器侧写成 `async`+`setTimeout` 而 AST 路径不 await，
 > VM 侧返回未被 await 的 Promise，`sleep(400)` 实测仅耗 7ms / 27ms，属静默失效；现已修复并有回归测试。
 >
-> ⚠️ 但**解释器侧的 `async fn` 函数体是延后执行的**（实现为 `setTimeout(..., 0)` 回调），
-> 因此若脚本同步部分先结束，函数体可能根本不会运行——这与 `sleep` 无关，属 `async fn` 语义：
+> **`async fn` 体的执行时机（2026-11-18 解释器与 VM 已对齐）**：解释器侧**调用即内联执行**——
+> 身体同步跑到第一个真 `await` 才挂起，之后由语句级驱动器续跑（镜像 VM 的 `OP.AWAIT` 模型）。
+> 旧实现的 `setTimeout(..., 0)` 延迟已移除：「脚本同步部分先结束导致函数体根本不运行」的问题不复存在。
 > ```seedlang
 > async fn w() { sleep(400)  print("inside") }
 > w()
-> print("sync-done")     // 解释器：只会打印这一行，函数体未及执行
+> print("sync-done")     // 两条路径现在都打印两行（inside 在 400ms 后）
 > ```
-> VM 路径的 `async fn` 体是内联执行的，不会出现该现象。跨路径脚本请注意这一差异。
+> `async fn` 内 `r = await <promise 内置>` 绑定的是**解析后的真值**（此前绑裸 Promise、
+> 成员访问全是 null）；顶层裸 `await` 遇到 promise 值会**明确报错**（指引写
+> `async fn main() { ... }` 再 `main()`），顶层同步值（如 `await sleep()`）继续透传。
+> await 暂只支持「值位置」（赋值右侧 / 声明值 / return 值 / 条件 / for-in）；
+> 调用实参等更深位置与 Switch/Match 体内仍是同步语义。详见 [docs/AI_QUICK_START.md](docs/AI_QUICK_START.md)。
 >
-> `--vm` 路径的内置集另有差异（无文件 IO、无 `date`、无 `clamp`/`has`），见 [docs/VM_CHARACTERISTICS.md](docs/VM_CHARACTERISTICS.md)。
+> `--vm` 路径的内置集差异：**无文件 IO**（有意沙箱边界）；`date`/`clamp`/`has`/`isMap`/`replaceAll`
+> 已于 2026-11-23 补齐，见 [docs/VM_CHARACTERISTICS.md](docs/VM_CHARACTERISTICS.md)。
 >
-> ⚠️ **未定义的全局名在两条路径上行为不同**：解释器会报 `Undefined variable: <name>` 并停止；
-> **`--vm` 下不报错，一律得到 `null`**（`len()` 得 0、运算得 0/空数组）。也就是说 **VM 路径上的拼写错误会静默产生错误结果**。
-> 例子：早期文档列过的 `parallelMap(xs, fn)` 并不存在——解释器会报错，VM 则静默返回空数组。
-> 写跨路径脚本时建议先跑一遍解释器。
+> ✅ **未定义的全局名现在两条路径都会报错**（2026-11-23 修复）：VM 从 AST 做编译期检查，
+> 报 `Undefined variable: <name>`，不再静默得到 `null`。例：`parallelMap(xs, fn)` 这个不存在的名字
+> 在两条路径上都会明确报错。需要旧宽松行为可用 `new SeedLangVM({ strictUndefined: false })` 关闭检查。
 
 ## VS Code 扩展
 
@@ -407,15 +445,16 @@ npm run compile
 修改 **编译器核心**（`src/core/`）、**CLC / CLI 编译路径**（`src/cli/`、`src/cli/clc_*.ts`）或 **自举相关** 后建议执行：
 
 ```bash
-node tests/test-suite.js      # 全量测试
+node tests/test-suite.js --standard   # 标准测试（与 npm test 相同）
+node tests/test-suite.js --full       # 完整测试，含性能/压力与 C 后端
 npm run test:bootstrap          # 自举烟测（若触及 selfhost）
 npm run verify:clc-feature      # CLC 新特性探针：重建编译器 vs 解释器语义（若给 CLC 加了语言特性）
 node bench/run.js               # 本地墙钟对照（读法见上文；非标准测评）
 ```
 
 另有 `.github/workflows/ci.yml`：**push 到 `main` 与每个 PR** 自动跑
-`npm ci` → `build` → 测试套件三档 → `SeedLint`。需要本机 C 编译器的测试在缺少可用编译器时
-**自行跳过而非失败**，因此纯净环境也能通过；详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+`npm ci` → `build` → quick / standard 测试 → `SeedLint`；另一个 job 安装 C 编译器后运行
+full 测试并启用 CLC 语料交叉验证，且只检查 Git 跟踪的 `.seed` 文件。纯净环境若缺少编译器，相关测试仍会自行跳过。
 
 其中 **`Published Package Usability`** 按**真实用户方式**验证上面「快速开始」的命令：
 `npm pack` → 安装到临时目录 → 通过 bin 执行 `seedlang <file>` / `--vm` / `--compile`，
