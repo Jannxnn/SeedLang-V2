@@ -1,10 +1,14 @@
 # SeedLang
 
+[![CI](https://github.com/Jannxnn/SeedLang-V2/actions/workflows/ci.yml/badge.svg)](https://github.com/Jannxnn/SeedLang-V2/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](package.json)
+
 > **个人实验与学习向** 的玩具语言实现：语法上贴近「AI 友好 + JS 语义」的练习题目；**读源码、跑示例、改着玩** 即可，勿当作工业编译器或业务交付工具。
 
 **版本**: `2.0.0` | **协议**: MIT | **规范**: [LANGUAGE_SPEC_REFACTOR_DRAFT.md](docs/LANGUAGE_SPEC_REFACTOR_DRAFT.md) | **仓库/主链地图**: [ARCHITECTURE_MAP.md](docs/ARCHITECTURE_MAP.md)
 
-**主仓库（对外请用完整 HTTPS，避免只写 `org/repo` 或被客户端裁成半截）**：[https://github.com/seedlang-team/seedlang](https://github.com/seedlang-team/seedlang)（与 `package.json` 的 `repository` 一致）。若你克隆的是 fork，请在该仓库 GitHub 页的 **Code → HTTPS** 复制地址，替换下文 `git clone` 中的 URL。
+**主仓库（对外请用完整 HTTPS，避免只写 `org/repo` 或被客户端裁成半截）**：[https://github.com/Jannxnn/SeedLang-V2](https://github.com/Jannxnn/SeedLang-V2)（与 `package.json` 的 `repository` 一致）。若你克隆的是 fork，请在该仓库 GitHub 页的 **Code → HTTPS** 复制地址，替换下文 `git clone` 中的 URL。
 
 **开源**：当前仓库内的源码与文档均在 **`LICENSE`（MIT）** 下开放使用、修改与分发。下文「对外承诺」「专项测试未收录」说的是 **维护叙事与目录取舍**，**不是**收回开源许可；若你 fork 后自行删掉子模块，仍以你仓库里的许可证为准。
 
@@ -40,7 +44,7 @@
 
 ```bash
 # 克隆 & 安装（将下列 URL 换成你的 fork 或上游仓库）
-git clone https://github.com/seedlang-team/seedlang.git
+git clone https://github.com/Jannxnn/SeedLang-V2.git
 cd seedlang && npm install && npm run build
 
 # REPL 交互模式

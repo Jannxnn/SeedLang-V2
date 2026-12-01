@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 先读快速上手
+    url: https://github.com/Jannxnn/SeedLang-V2/blob/main/docs/AI_QUICK_START.md
+    about: 安装、运行、常见用法与目录说明
+  - name: 语言规范与边界
+    url: https://github.com/Jannxnn/SeedLang-V2/blob/main/docs/LANGUAGE_SPEC_REFACTOR_DRAFT.md
+    about: 支持什么、有意不做什么

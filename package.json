@@ -83,11 +83,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/seedlang-team/seedlang.git"
+    "url": "https://github.com/Jannxnn/SeedLang-V2.git"
   },
-  "homepage": "https://github.com/seedlang-team/seedlang#readme",
+  "homepage": "https://github.com/Jannxnn/SeedLang-V2#readme",
   "bugs": {
-    "url": "https://github.com/seedlang-team/seedlang/issues"
+    "url": "https://github.com/Jannxnn/SeedLang-V2/issues"
   },
   "files": [
     "dist",

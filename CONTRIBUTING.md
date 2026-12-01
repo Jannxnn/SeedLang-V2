@@ -7,7 +7,7 @@
 ## 开发环境
 
 ```bash
-git clone https://github.com/seedlang-team/seedlang.git
+git clone https://github.com/Jannxnn/SeedLang-V2.git
 cd seedlang
 npm install
 npm run build

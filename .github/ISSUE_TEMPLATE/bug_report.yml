@@ -1,0 +1,79 @@
+name: Bug 报告
+description: 报告一个可复现的缺陷
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请把**复现步骤**写到别人能照着跑的程度。
+
+        如果是 CLC / 自举相关问题，请一并附上门禁输出：
+        `npm run verify:clc-fixedpoint` 或 `npm run verify:clc-seed -- --chain 3`。
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 现象
+      description: 实际发生了什么？你期望的是什么？
+      placeholder: 运行 `node dist/cli.js a.seed` 输出 `...`，但期望 `...`
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 最小可复现的 Seed 源码或命令
+      render: shell
+      placeholder: |
+        # a.seed
+        print("hello")
+
+        # 命令
+        node dist/cli.js a.seed
+    validations:
+      required: true
+
+  - type: dropdown
+    id: engine
+    attributes:
+      label: 执行路径
+      description: 三条执行路径的行为可能不同，请指明是哪一条
+      options:
+        - 解释器（默认）
+        - VM（--vm）
+        - CLC 原生（--compile-c）
+        - 自举 / 编译器自举链
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: package.json 的 version，或提交 sha
+      placeholder: 2.0.0 / cf259e8
+    validations:
+      required: true
+
+  - type: textarea
+    id: env
+    attributes:
+      label: 环境
+      value: |
+        - OS:
+        - Node:
+        - C 编译器（gcc/clang）:
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 报错
+      description: 完整报错请贴全，不要只贴最后一行
+      render: shell
+    validations:
+      required: false
