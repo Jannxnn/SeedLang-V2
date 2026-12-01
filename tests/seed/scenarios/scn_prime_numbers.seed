@@ -35,7 +35,7 @@ fn sieveOfEratosthenes(limit) {
         p = p + 1
     }
     
-    primes = []
+    let primes = []
     i = 2
     while i <= limit {
         if isPrimeArr[i] {

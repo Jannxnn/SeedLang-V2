@@ -18,7 +18,7 @@ fn gcd(a b) {
 }
 
 fn sumArray(arr) {
-    i = 0
+    let i = 0
     s = 0
     while i < len(arr) {
         s = s + arr[i]

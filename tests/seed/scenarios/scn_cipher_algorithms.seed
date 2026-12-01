@@ -29,7 +29,7 @@ fn reverseWords(text) {
     result = []
     for word in words {
         chars = split(word "")
-        reversed = reverse(chars)
+        let reversed = reverse(chars)
         push(result join(reversed ""))
     }
     return join(result " ")

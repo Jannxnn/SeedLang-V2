@@ -1,0 +1,61 @@
+// 协程先绑定到变量再迭代：必须按需 resume。
+// （VM 曾只识别 `for v in gen(n)` 的直接调用形式，变量形式掉进 keys() 预展开：
+//   副作用全部提前、无限协程 Invalid array length）
+// EXPECT: a,body1,b,body2|0,1,2,3|30|6
+events = []
+coro gv() {
+    push(events "a")
+    yield 1
+    push(events "b")
+    yield 2
+}
+cv = gv()
+for v in cv {
+    push(events "body" + toString(v))
+}
+order = join(events ",")
+
+// 无限协程 + break：预展开会直接爆掉
+coro forever() {
+    i = 0
+    while true {
+        yield i
+        i = i + 1
+    }
+}
+seq = []
+inf = forever()
+for v in inf {
+    push(seq v)
+    if v >= 3 {
+        break
+    }
+}
+nums = join(seq ",")
+
+// 普通数组迭代不受分流影响
+arr = [10 20]
+total = 0
+for x in arr {
+    total = total + x
+}
+
+// 函数内局部变量形式
+fn gvSum(n) {
+    cit = gvcount(n)
+    cs = 0
+    for q in cit {
+        cs = cs + q
+    }
+    return cs
+}
+coro gvcount(n) {
+    k = 0
+    while k < n {
+        yield k
+        k = k + 1
+    }
+}
+
+result = order + "|" + nums + "|" + toString(total) + "|" + toString(gvSum(4))
+print(result)

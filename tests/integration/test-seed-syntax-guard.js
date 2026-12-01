@@ -35,7 +35,8 @@ function walk(dir, files = []) {
       if (!entry.name.startsWith('.') && entry.name !== 'node_modules') {
         walk(full, files);
       }
-    } else if (entry.isFile() && entry.name.endsWith(JS_EXT)) {
+    } else if (entry.isFile() && entry.name.endsWith(JS_EXT) && !entry.name.startsWith('_tmp_')) {
+      // `_tmp_*` 是其它用例并行运行时创建的临时产物，读到一半/刚好被删都会抛 ENOENT
       files.push(full);
     }
   }
@@ -115,7 +116,13 @@ function main() {
   const styleWarnings = [];
 
   for (const file of files) {
-    const content = fs.readFileSync(file, 'utf8');
+    let content;
+    try {
+      content = fs.readFileSync(file, 'utf8');
+    } catch (_) {
+      // 与并行用例竞争：文件刚好被删，跳过即可
+      continue;
+    }
     const snippets = extractSnippets(content);
     for (const { snippet } of snippets) {
       const { errors, warnings } = findIssues(file, snippet);

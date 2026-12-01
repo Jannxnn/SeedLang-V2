@@ -14,7 +14,7 @@ fn generatePermutations(arr) {
             j = j + 1
         }
         
-        perms = generatePermutations(remaining)
+        let perms = generatePermutations(remaining)
         for perm in perms {
             push(result concat([current] perm))
         }

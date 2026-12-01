@@ -53,7 +53,7 @@ fn trap(height) {
 
 fn largestRectangleArea(heights) {
     stack = [-1]
-    maxArea = 0
+    let bestArea = 0
     
     i = 0
     while i < len(heights) {
@@ -62,7 +62,7 @@ fn largestRectangleArea(heights) {
             stack = slice(stack 0 len(stack) - 1)
             w = i - stack[len(stack) - 1] - 1
             area = h * w
-            if area > maxArea { maxArea = area }
+            if area > bestArea { bestArea = area }
         }
         push(stack i)
         i = i + 1
@@ -73,10 +73,10 @@ fn largestRectangleArea(heights) {
         stack = slice(stack 0 len(stack) - 1)
         w = len(heights) - stack[len(stack) - 1] - 1
         area = h * w
-        if area > maxArea { maxArea = area }
+        if area > bestArea { bestArea = area }
     }
     
-    return maxArea
+    return bestArea
 }
 
 passed = 0

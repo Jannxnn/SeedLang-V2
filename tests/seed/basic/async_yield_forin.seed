@@ -1,0 +1,25 @@
+// async fn 里出现 yield：yield 优先于 async，函数当协程工厂用。
+// （解释器曾一律返回 promise，`for v in ag(3)` 报 Cannot iterate over type: promise；
+//   VM/CLC 都直接给协程对象）
+// EXPECT: 0,1,2|6
+async fn agv(n) {
+    i = 0
+    while i < n {
+        yield i
+        i = i + 1
+    }
+}
+out = []
+for v in agv(3) {
+    push(out v)
+}
+seq = join(out ",")
+
+// 同一个函数仍是可迭代的协程：再取一次仍然按需 resume
+sum = 0
+for w in agv(4) {
+    sum = sum + w
+}
+
+result = seq + "|" + toString(sum)
+print(result)

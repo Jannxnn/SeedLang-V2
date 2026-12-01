@@ -1,0 +1,6 @@
+// 内置命名模块 `import math`：无别名时模块名本身可用，成员也能直接调用
+// EXPECT: 5
+import math
+a = math.sqrt(9)
+b = sqrt(4)
+result = a + b

@@ -260,7 +260,10 @@ class A {
 result = A(1)
 `);
     const hostInstance = vm.vm.globals.result;
-    const nullProto = !!hostInstance && Object.getPrototypeOf(hostInstance) === null;
+    // 实例原型是**共享方法表原型**（instance_ops._instanceProtoFor，2026-11 性能优化），
+    // 它本身是 null-proto 对象；安全契约 = 原型链两步内到 null 且 constructor 不可达。
+    const instProto = hostInstance ? Object.getPrototypeOf(hostInstance) : undefined;
+    const nullProto = !!hostInstance && (instProto === null || Object.getPrototypeOf(instProto) === null);
     const ctorBlocked = !!hostInstance && hostInstance.constructor === undefined;
     if (nullProto && ctorBlocked) {
         console.log('[OK] Host class instance constructor blocked');
@@ -289,7 +292,11 @@ try {
         apiBlocked = true;
     }
     const runResult = vm.run('result = process');
-    const blocked = runResult.success && (vm.vm.globals.result === null || vm.vm.globals.result === undefined) && readonlyBlocked && apiBlocked;
+    // 注入被拒后 `process` 是未定义名：编译期 Undefined variable 检查直接拒绝执行
+    // （success:false），这也是"阻断"——不要求 success:true + null。
+    const blocked = (runResult.success
+        ? (vm.vm.globals.result === null || vm.vm.globals.result === undefined)
+        : String(runResult.error || '').includes('Undefined variable')) && readonlyBlocked && apiBlocked;
     if (blocked) {
         console.log('[OK] JS-side process global injection blocked (readonly + policy)');
         passed++;
@@ -317,7 +324,10 @@ try {
         apiBlocked = true;
     }
     const runResult = vm.run('result = Fn');
-    const blocked = runResult.success && (vm.vm.globals.result === null || vm.vm.globals.result === undefined) && readonlyBlocked && apiBlocked;
+    // 同 process：未定义名被编译期检查拒绝也算阻断。
+    const blocked = (runResult.success
+        ? (vm.vm.globals.result === null || vm.vm.globals.result === undefined)
+        : String(runResult.error || '').includes('Undefined variable')) && readonlyBlocked && apiBlocked;
     if (blocked) {
         console.log('[OK] JS-side Function global injection blocked (readonly + policy)');
         passed++;

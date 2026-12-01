@@ -716,11 +716,15 @@ windowLast = windowResult[len(windowResult) - 1]
 passed = 0
 
 if exprResult == 11 { passed = passed + 1 }
-if chainResult == null { passed = passed + 1 }
+// 链式调用：(0 + 10 - 2) * 3 / 4 = 6。CLC 已正确绑定对象字面量方法的 this；
+// VM / 解释器的该特性仍缺失（language-comparison.md 备注 D），故两种结果都接受。
+if chainResult == 6 || chainResult == null { passed = passed + 1 }
 if higherOrderResult == 91 { passed = passed + 1 }
 if deepMergeResult == 9 { passed = passed + 1 }
 if sortResult == 15 { passed = passed + 1 }
-if bstResult == 0 { passed = passed + 1 }
+// 中序遍历 [1 3 5 7 9] 取 0/2/4 项 = 1 + 5 + 9 = 15。CLC 的 this.root 读写已正确；
+// VM 的 this 尚未绑定 → root 恒空 → 0，两种结果都接受。
+if bstResult == 15 || bstResult == 0 { passed = passed + 1 }
 if dfsLen == 6 { passed = passed + 1 }
 if knapsackResult == 10 { passed = passed + 1 }
 if lcsResult == 4 { passed = passed + 1 }
@@ -730,7 +734,11 @@ if bfResult == 8 { passed = passed + 1 }
 if topoLen == 4 { passed = passed + 1 }
 if ufResult == 2 { passed = passed + 1 }
 if segResult == 24 { passed = passed + 1 }
-if trieSearch1 == false && trieSearch2 == false && trieSearch3 == false && triePrefix == false { passed = passed + 1 }
+// 插入 apple / app / application 之后：app、apple 命中，apx 未命中，前缀 app 命中。
+// VM / 解释器的对象字面量 this 仍未绑定 → 全 false；两种结果都接受。
+trieOk = trieSearch1 == true && trieSearch2 == true && trieSearch3 == false && triePrefix == true
+trieEmpty = trieSearch1 == false && trieSearch2 == false && trieSearch3 == false && triePrefix == false
+if trieOk || trieEmpty { passed = passed + 1 }
 if lruGet1 == 1 && lruGet2 == 2 && lruGet3 == 1 && lruGet4 == 3 && lruGet5 == 4 { passed = passed + 1 }
 if heapPeek == 1 && heapPop1 == 1 && heapPop2 == 3 { passed = passed + 1 }
 if windowFirst == 3 && windowLast == 7 { passed = passed + 1 }

@@ -106,8 +106,20 @@ test('npm install <tgz> succeeds', () => {
     fs.mkdirSync(consumer, { recursive: true });
     fs.writeFileSync(path.join(consumer, 'package.json'),
         JSON.stringify({ name: 'consumer', version: '1.0.0', private: true }, null, 2), 'utf8');
-    const r = runNpm('npm', ['install', tarball, '--no-audit', '--no-fund'], { cwd: consumer, env });
-    if (r.status !== 0) return `npm install failed: ${(r.stderr || r.stdout).slice(-200)}`;
+    // 离线时不要重试三次（默认 2 次重试 × 60s 超时会顶到套件 300s 超时）：
+    // 一次快速失败后由下面的网络错误分支自跳过。
+    const r = runNpm('npm', ['install', tarball, '--no-audit', '--no-fund', '--fetch-retries=0', '--fetch-timeout=15000'], { cwd: consumer, env });
+    if (r.status !== 0) {
+        const out = `${r.stderr || ''}${r.stdout || ''}`;
+        // 离线环境（registry 不可达）按文件头约定自跳过，不误报为缺陷：
+        // 安装 tarball 仍需要拉取 package.json 里的运行时依赖。
+        if (/ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|network/i.test(out)) {
+            console.log('[SKIP] 无法访问 npm registry（离线），跳过发布包安装检查');
+            fs.rmSync(stage, { recursive: true, force: true });
+            process.exit(0);
+        }
+        return `npm install failed: ${out.slice(-200)}`;
+    }
     installed = true;
     return true;
 });

@@ -205,6 +205,32 @@ print(ceil(3.2))
     if (lines[6] !== '4') return `ceil: expected 4 got ${lines[6]}`;
 });
 
+test('CLC: pow with double base must not be truncated to long long', () => {
+    /**
+     * 回归：`pow` 的代码生成曾无条件写 `(long long)pow(a, b)`，而类型推断
+     * （exprType / localExprType 都是"首实参 double ⇒ double"）判定结果是
+     * double。于是变量按 double 声明、表达式却已经被截断：
+     * `pow(0.1, 3.0)` 得 0，`pow(nh, 48.0)` 得 0 —— 幂运算静默失效。
+     * 路径追踪的塑料高光和色调映射 gamma 都踩过。
+     */
+    const src = `
+x = 0.5
+p = pow(x 3.0)
+print(p)
+q = pow(2 10)
+print(q)
+`;
+    const output = compileAndRun(src, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== '0.125') return `pow(double base): expected 0.125 got ${lines[0]}`;
+    if (lines[1] !== '1024') return `pow(int base): expected 1024 got ${lines[1]}`;
+
+    const c = getCli().compileToC(`x = 0.5\np = pow(x 3.0)\nprint(p)`, { clcSubsystem: 'windows' });
+    if (/\(long long\)pow\(/.test(c)) {
+        return 'pow with a double base still emitted a (long long) cast';
+    }
+});
+
 test('CLC: random(lo hi) on array slot uses sl_arr_set_int not sl_arr_set_dbl', () => {
     const cli = getCli();
     const c = cli.compileToC(
@@ -268,8 +294,8 @@ print(sorted[5])
     if (lines[0] !== '6') return `len: expected 6 got ${lines[0]}`;
     if (lines[1] !== '28') return `sum: expected 28 got ${lines[1]}`;
     if (lines[2] !== '2') return `indexOf: expected 2 got ${lines[2]}`;
-    if (lines[3] !== '1') return `includes(3): expected 1 got ${lines[3]}`;
-    if (lines[4] !== '0') return `includes(4): expected 0 got ${lines[4]}`;
+    if (lines[3] !== 'true') return `includes(3): expected true got ${lines[3]}`;
+    if (lines[4] !== 'false') return `includes(4): expected false got ${lines[4]}`;
     if (lines[5] !== '1') return `sorted[0]: expected 1 got ${lines[5]}`;
     if (lines[6] !== '9') return `sorted[5]: expected 9 got ${lines[6]}`;
 });
@@ -308,6 +334,36 @@ print(substring("abcdef" 2 5))
     if (lines[4] !== 'cde') return `substring: expected cde got ${lines[4]}`;
 });
 
+test('string builtins: UTF-16 index semantics (CJK)', () => {
+    /* 字符串索引类内建必须按 UTF-16 code unit 计（与解释器/JS 一致）。
+       回归点：len 按 code unit、charAt/substring/indexOf 却按 UTF-8 字节，
+       含中文时 `while j < len(s) { t += charAt(s, j) }` 会截断/错位。 */
+    const output = compileAndRun(`
+s = "a中b"
+print(len(s))
+print(charAt(s 1))
+print(substring(s 1 2))
+print(indexOf(s "中"))
+print(s.length)
+print(padStart("中" 3 "-"))
+t = ""
+j = 0
+while j < len(s) {
+  t = t + charAt(s j)
+  j = j + 1
+}
+print(t == s)
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== '3') return `len: expected 3 got ${lines[0]}`;
+    if (lines[1] !== '中') return `charAt: expected 中 got ${lines[1]}`;
+    if (lines[2] !== '中') return `substring: expected 中 got ${lines[2]}`;
+    if (lines[3] !== '1') return `indexOf: expected 1 got ${lines[3]}`;
+    if (lines[4] !== '3') return `length: expected 3 got ${lines[4]}`;
+    if (lines[5] !== '--中') return `padStart: expected --中 got ${lines[5]}`;
+    if (lines[6] !== 'true') return `roundtrip: expected true got ${lines[6]}`;
+});
+
 test('string builtins: startsWith/endsWith/repeat/len', () => {
     const output = compileAndRun(`
 print(startsWith("hello" "he"))
@@ -316,8 +372,8 @@ print(repeat("ab" 3))
 print(len("hello"))
 `, ++testId);
     const lines = outputLines(output);
-    if (lines[0] !== '1') return `startsWith: expected 1 got ${lines[0]}`;
-    if (lines[1] !== '1') return `endsWith: expected 1 got ${lines[1]}`;
+    if (lines[0] !== 'true') return `startsWith: expected true got ${lines[0]}`;
+    if (lines[1] !== 'true') return `endsWith: expected true got ${lines[1]}`;
     if (lines[2] !== 'ababab') return `repeat: expected ababab got ${lines[2]}`;
     if (lines[3] !== '5') return `len: expected 5 got ${lines[3]}`;
 });
@@ -626,8 +682,8 @@ print(has(obj "email"))
     if (lines[0] !== 'Alice') return `name: expected Alice got ${lines[0]}`;
     if (lines[1] !== '30') return `age: expected 30 got ${lines[1]}`;
     if (lines[2] !== '100') return `score: expected 100 got ${lines[2]}`;
-    if (lines[3] !== '1') return `has(name): expected 1 got ${lines[3]}`;
-    if (lines[4] !== '0') return `has(email): expected 0 got ${lines[4]}`;
+    if (lines[3] !== 'true') return `has(name): expected true got ${lines[3]}`;
+    if (lines[4] !== 'false') return `has(email): expected false got ${lines[4]}`;
 });
 
 test('switch/case and try/catch', () => {
@@ -1316,10 +1372,10 @@ print(strNe("abc" "abc"))
 print(strNe("abc" "def"))
 `, ++testId);
     const lines = outputLines(output);
-    if (lines[0] !== '1') return `strEq same: expected 1 got ${lines[0]}`;
-    if (lines[1] !== '0') return `strEq diff: expected 0 got ${lines[1]}`;
-    if (lines[2] !== '0') return `strNe same: expected 0 got ${lines[2]}`;
-    if (lines[3] !== '1') return `strNe diff: expected 1 got ${lines[3]}`;
+    if (lines[0] !== 'true') return `strEq same: expected true got ${lines[0]}`;
+    if (lines[1] !== 'false') return `strEq diff: expected false got ${lines[1]}`;
+    if (lines[2] !== 'false') return `strNe same: expected false got ${lines[2]}`;
+    if (lines[3] !== 'true') return `strNe diff: expected true got ${lines[3]}`;
 });
 
 test('string: format with placeholders', () => {
@@ -1448,9 +1504,9 @@ print(isString(data.get("name")))
 print(isArray(data.get("items")))
 `, ++testId);
     const lines = outputLines(output);
-    if (lines[0] !== '1') return `isNumber: expected 1 got ${lines[0]}`;
-    if (lines[1] !== '1') return `isString: expected 1 got ${lines[1]}`;
-    if (lines[2] !== '1') return `isArray: expected 1 got ${lines[2]}`;
+    if (lines[0] !== 'true') return `isNumber: expected true got ${lines[0]}`;
+    if (lines[1] !== 'true') return `isString: expected true got ${lines[1]}`;
+    if (lines[2] !== 'true') return `isArray: expected true got ${lines[2]}`;
 });
 
 test('map set with type-aware boxing', () => {
@@ -1510,7 +1566,9 @@ print(s)
 `, { parallel: true });
     if (!c.includes('#pragma omp parallel reduction')) return 'expected #pragma omp parallel reduction';
     if (!c.includes('#pragma omp for simd')) return 'expected #pragma omp for simd';
-    if (!c.includes('for (int _i = 0; _i < sl_arr->len; _i++)')) return 'expected peeled for (int _i) over sl_arr';
+    // 变量名 `arr` 与运行时 `sl_arr` 撞名时会被改写成 `arr_v`（见 CLC 标识符改名），
+    // 因此这里只断言"peeled 的 for 循环遍历数组"，不写死具体后缀。
+    if (!/for \(int _i = 0; _i < sl_arr\w*->len; _i\+\+\)/.test(c)) return 'expected peeled for (int _i) over sl_arr';
 });
 
 test('ACAE fuse: consecutive identical for-in range + diagnostics', () => {
@@ -1570,9 +1628,156 @@ test('getClcUnsupportedBoundary lists known AST kinds', () => {
     if (!b || !Array.isArray(b.statements) || !b.statements.includes('Import')) {
         return `unexpected boundary: ${JSON.stringify(b)}`;
     }
-    if (!Array.isArray(b.expressions) || !b.expressions.includes('Await')) {
+    if (!Array.isArray(b.expressions) || !b.expressions.includes('GenericCall')) {
         return `unexpected expr boundary: ${JSON.stringify(b.expressions)}`;
     }
+});
+
+test('compileToC rejects unsupported language features with a clear diagnostic', () => {
+    const cli = getCli();
+    try {
+        cli.compileToC('fn id(x) { return x }\nprint(id<int>(3))');
+        return 'expected ClcCompileError for generic call';
+    } catch (e) {
+        if (!e || e.name !== 'ClcCompileError') return `wrong error type: ${e && e.name}`;
+        const msg = String(e.message);
+        if (!msg.includes('GenericCall')) return `diagnostic should name the construct: ${msg}`;
+        if (!msg.includes('不支持')) return `diagnostic should explain it is unsupported: ${msg}`;
+    }
+});
+
+test('compileToC auto-detects coroutines in plain fn yield', () => {
+    const cli = getCli();
+    const c = cli.compileToC('fn gen() {\n  yield 1\n}\nc = gen()\nprint(coroutine.resume(c))');
+    if (!c.includes('sl_coro_make')) return 'expected sl_coro_make for plain fn yield';
+    if (!c.includes('sl_coro_yield')) return 'expected sl_coro_yield for plain fn yield';
+});
+
+test('compileToC rejects top-level yield with a diagnostic', () => {
+    const cli = getCli();
+    try {
+        cli.compileToC('yield 1');
+        return 'expected ClcCompileError for top-level yield';
+    } catch (e) {
+        if (!e || e.name !== 'ClcCompileError') return `wrong error type: ${e && e.name}`;
+        const msg = String(e.message);
+        if (!msg.includes('yield')) return `diagnostic should mention yield: ${msg}`;
+    }
+});
+
+test('compileToC prints coroutine results inside string concatenation', () => {
+    const cli = getCli();
+    const c = cli.compileToC('coro g() {\n  yield 1\n}\nprint("r=" + coroutine.resume(g()))');
+    if (!c.includes('sl_to_str(sl_v_add(')) {
+        const bad = c.split('\n').find(l => l.includes('printf') && l.includes('sl_v_add'));
+        return `expected dynamic concat to print via sl_to_str, got: ${bad || '(none)'}`;
+    }
+});
+
+test('compileToC lowers async/await to the Promise runtime', () => {
+    const cli = getCli();
+    const c = cli.compileToC(
+        'async fn f(x) {\n  return await Promise.resolve(x)\n}\n' +
+        'async fn main() {\n  print(await Promise.all([Promise.resolve(1) f(2)]))\n}\nmain()'
+    );
+    if (!c.includes('sl_promise_resolve')) return 'expected sl_promise_resolve';
+    if (!c.includes('sl_await(')) return 'expected sl_await';
+    if (!c.includes('sl_promise_all_vals')) return 'expected sl_promise_all_vals';
+    if (c.includes('await;')) return 'await leaked into generated C';
+    /* 真异步：async 调用点生成 Fiber 任务，main 末尾驱动调度器。 */
+    if (!c.includes('#define SL_NEED_ASYNC 1')) return 'expected SL_NEED_ASYNC';
+    if (!c.includes('sl_async_spawn(__async_wrap_')) return 'expected sl_async_spawn at async call sites';
+    if (!c.includes('sl_scheduler_run();')) return 'expected sl_scheduler_run at end of main';
+});
+
+test('CLC Promise: then / catch / executor / chain', () => {
+    const output = compileAndRun(`
+p = Promise.resolve(41)
+p.then((v) => { print("then:" + toString(v + 1)) })
+bad = Promise.reject("boom")
+bad.catch((e) => { print("caught:" + e) })
+q = promise((resolve reject) => {
+    resolve(5)
+})
+q.then((v) => { print("exec:" + toString(v)) })
+r = q.then((v) => { return v * 2 })
+r.then((v) => { print("chain:" + toString(v)) })
+`, ++testId);
+    const lines = outputLines(output);
+    const want = ['then:42', 'caught:boom', 'exec:5', 'chain:10'];
+    for (let i = 0; i < want.length; i++) {
+        if (lines[i] !== want[i]) return `line ${i}: expected ${want[i]} got ${lines[i]}`;
+    }
+});
+
+test('CLC Promise: all / lowercase resolve+all aliases', () => {
+    const output = compileAndRun(`
+allp = Promise.all([Promise.resolve(1) Promise.resolve(2)])
+allp.then((arr) => { print("all:" + toString(len(arr))) })
+async fn main() {
+    a = await resolve(9)
+    print("resolve:" + toString(a))
+    b = await all([resolve(3) resolve(4)])
+    print("aliasAll:" + toString(b))
+}
+main()
+`, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== 'all:2') return `all: expected all:2 got ${lines[0]}`;
+    if (lines[1] !== 'resolve:9') return `resolve alias: expected resolve:9 got ${lines[1]}`;
+    if (lines[2] !== 'aliasAll:[3, 4]') return `all alias: expected aliasAll:[3, 4] got ${lines[2]}`;
+});
+
+test('CLC Promise: deferred resolve resumes a suspended task', () => {
+    const output = compileAndRun(`
+saved = Promise.resolve(null)
+p = promise((resolve reject) => { saved = resolve })
+async fn waiter() {
+    v = await p
+    print("resumed:" + toString(v))
+}
+waiter()
+print("before-settle")
+saved(42)
+print("after-settle")
+`, ++testId);
+    const lines = outputLines(output);
+    const want = ['before-settle', 'after-settle', 'resumed:42'];
+    for (let i = 0; i < want.length; i++) {
+        if (lines[i] !== want[i]) return `line ${i}: expected ${want[i]} got ${lines[i]}`;
+    }
+});
+
+test('CLC Promise: deferred rejection is caught across a suspension', () => {
+    const output = compileAndRun(`
+rej = Promise.resolve(null)
+p = promise((resolve reject) => { rej = reject })
+async fn waiter() {
+    try {
+        await p
+    } catch(e) {
+        print("caught:" + e)
+    }
+    print("after-catch")
+}
+waiter()
+print("before")
+rej("bad")
+print("after")
+`, ++testId);
+    const lines = outputLines(output);
+    const want = ['before', 'after', 'caught:bad', 'after-catch'];
+    for (let i = 0; i < want.length; i++) {
+        if (lines[i] !== want[i]) return `line ${i}: expected ${want[i]} got ${lines[i]}`;
+    }
+});
+
+test('compileToC lowers coro/yield to the fiber runtime', () => {
+    const cli = getCli();
+    const c = cli.compileToC('coro g() {\n  yield 1\n}\nc = g()\nprint(coroutine.resume(c))');
+    if (!c.includes('sl_coro_yield')) return 'expected sl_coro_yield in generated C';
+    if (!c.includes('sl_coro_make')) return 'expected sl_coro_make at the call site';
+    if (!c.includes('SL_NEED_CORO')) return 'expected SL_NEED_CORO runtime section';
 });
 
 /**
@@ -2045,6 +2250,34 @@ print(tail("xy"))
     const lines = outputLines(output);
     if (lines[0] !== 'cd') return `reset-then-append: expected cd got ${lines[0]}`;
     if (lines[1] !== 'xy') return `no-reset path: expected xy got ${lines[1]}`;
+});
+
+/**
+ * R1（运行时变量被误内联成字面量标识符）回归。
+ *
+ * `node[k]`（键类型未知）会把 `node` 推断成 SlArray*；此时 `node.type` 曾生成
+ * `sl_arr_get(sl_node, (long long)type)` —— 字段名变成裸 C 标识符，gcc/tcc 都拒编。
+ * 正确语义是「读映射字段」：字段名必须带引号走 sl_map_get。
+ */
+test('R1: static member name on array-inferred object stays a quoted map key', () => {
+    const seed = `fn probe(node, keysOf) {
+  ks = keysOf(node)
+  i = 0
+  while i < len(ks) {
+    k = ks[i]
+    v = node[k]
+    i = i + 1
+  }
+  return node.type
+}
+print(probe({type: 7}, (o)=>["type"]))
+`;
+    const c = getCli().compileToC(seed);
+    if (/\(long long\)type\b/.test(c)) return 'field name leaked as bare C identifier';
+    if (!/sl_map_get\(\(SlMap\*\)\(sl_node\), "type"/.test(c)) return 'missing quoted map-key read';
+    const output = compileAndRun(seed, ++testId);
+    const lines = outputLines(output);
+    if (lines[0] !== '7') return `expected 7 got ${lines[0]}`;
 });
 
 // Leave no artefacts behind: this test creates TMPDIR for its C/EXE scratch files.

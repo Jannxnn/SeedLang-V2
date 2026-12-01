@@ -68,7 +68,7 @@ runCase({
 result = 1 / 0
 `,
     expectSuccess: false,
-    check: (msg) => /division error/i.test(msg)
+    check: (msg) => /division by zero/i.test(msg)
 });
 
 runCase({

@@ -1,0 +1,15 @@
+// 协程迭代必须是**按需** resume：yield 一次才跑一轮循环体
+// （VM 曾用 keys(coroutine) 预展开，副作用全部提前，顺序变成 a,b,body1,body2）
+// EXPECT: a,body1,b,body2
+events = []
+coro g() {
+    push(events "a")
+    yield 1
+    push(events "b")
+    yield 2
+}
+for v in g() {
+    push(events "body" + toString(v))
+}
+result = join(events ",")
+print(result)

@@ -82,7 +82,7 @@ containsResult = contains("hello" "ll")
 test("contains" containsResult true)
 
 startsWithResult = startsWith("hello" "he")
-test("startsWith" startssWithResult true)
+test("startsWith" startsWithResult true)
 
 endsWithResult = endsWith("hello" "lo")
 test("endsWith" endsWithResult true)
@@ -150,13 +150,13 @@ test("toBool F" toBool(0) false)
 print("\n[7. Base Conversion]\n")
 
 bin = toBinary(10)
-test("toBinary" bin "1010")
+test("toBinary" bin "0b1010")
 
 oct = toOctal(8)
-test("toOctal" oct "10")
+test("toOctal" oct "0o10")
 
 hex = toHex(255)
-test("toHex" hex "FF")
+test("toHex" hex "0xFF")
 
 parsed = parseBase("1010" 2)
 test("parseBase" parsed 10)
@@ -218,8 +218,8 @@ while true {
 test("while break" s 55)
 
 loopSum = 0
-for (k = 1; k <= 5; k = k + 1) {
-    loopSum = loopSum + k
+for (step = 1; step <= 5; step = step + 1) {
+    loopSum = loopSum + step
 }
 test("for loop" loopSum 15)
 

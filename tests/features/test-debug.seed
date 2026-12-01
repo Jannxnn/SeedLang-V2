@@ -11,6 +11,6 @@ fn test(n r e) {
     }
 }
 test("sqrt" sqrt(16) 4)
-test="pow" pow(2 3) 8)
-test="abs" abs(-5) 5)
+test("pow" pow(2 3) 8)
+test("abs" abs(-5) 5)
 print("End")

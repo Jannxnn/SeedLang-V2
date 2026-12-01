@@ -4,10 +4,10 @@ fn nQueens(n) {
     solutions = []
     
     fn isSafe(board row col) {
-        i = 0
+        let i = 0
         while i < row {
             if board[i][col] == "Q" { return false }
-            j = 0
+            let j = 0
             while j < n {
                 if board[i][j] == "Q" && abs(i - row) == abs(j - col) {
                     return false
@@ -43,10 +43,10 @@ fn nQueens(n) {
     }
     
     board = []
-    i = 0
+    let i = 0
     while i < n {
-        row = []
-        j = 0
+        let row = []
+        let j = 0
         while j < n {
             push(row ".")
             j = j + 1
@@ -64,7 +64,7 @@ fn sudokuValid(board) {
     cols = {}
     boxes = {}
     
-    i = 0
+    let i = 0
     while i < 9 {
         rows[i] = {}
         cols[i] = {}
@@ -74,7 +74,7 @@ fn sudokuValid(board) {
     
     i = 0
     while i < 9 {
-        j = 0
+        let j = 0
         while j < 9 {
             val = board[i][j]
             if val != "." {

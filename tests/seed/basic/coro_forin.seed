@@ -1,0 +1,14 @@
+// 协程 for-in 迭代：`for v in gen(n)` 按需 resume，yield 值进入循环变量
+// EXPECT: 6
+coro gen(n) {
+    i = 0
+    while i < n {
+        yield i
+        i = i + 1
+    }
+}
+result = 0
+for v in gen(4) {
+    result = result + v
+}
+print(result)

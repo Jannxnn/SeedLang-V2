@@ -1,0 +1,32 @@
+// while 块里的 for-in：外层 while 的 ACAE 快路径曾把内层循环变量当"被赋值变量"，
+// 在循环入口发 `int _si_x = (int)sl_x` —— 此时 sl_x 还没声明，
+// gcc 报 'sl_x' undeclared（顶层 for-in 不套 while 所以看不出来）。
+// EXPECT: 8|4
+s = 0
+arr = [1 2 3 4]
+i = 0
+while i < 2 {
+    for x in arr {
+        if x % 2 == 0 {
+            continue
+        }
+        s = s + x
+    }
+    i = i + 1
+}
+
+coro gz() {
+    yield 1
+    yield 2
+    yield 3
+}
+tot = 0
+it = gz()
+for v in it {
+    if v == 2 {
+        continue
+    }
+    tot = tot + v
+}
+result = toString(s) + "|" + toString(tot)
+print(result)

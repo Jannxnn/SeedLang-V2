@@ -81,14 +81,16 @@ fn f() {
 result = f()
 `, (a) => a === 3);
 
-test('let in function modifies outer scope', `
+// let 是**函数级遮蔽**（三后端一致，2026-11 实测 interp/VM/CLC 都给 30）：
+// 函数内 `let x` 定义局部，不写穿外层；f()=20 + 外层 x=10 = 30。
+test('let in function shadows outer scope', `
 let x = 10
 fn f() {
     let x = 20
     return x
 }
 result = f() + x
-`, (a) => a === 40);
+`, (a) => a === 30);
 
 test('let is function-scoped not block-scoped', `
 let x = 10
@@ -314,9 +316,11 @@ testMultiRun('var declaration persists across runs', () => {
 });
 
 testMultiRun('jit functionASTs tracks functions', () => {
-    const vm = new SeedLangVM({ optimizationLevel: 3 });
-    vm.run('fn myFunc() { return 42 }');
-    if (!vm.jit.functionASTs.has('myFunc')) return 'functionASTs missing myFunc';
+    // 集成 JIT 2026-11-18 起默认关闭，显式 `jit: true` opt-in（见 vm.js 构造器注释）。
+    const vm = new SeedLangVM({ jit: true, optimizationLevel: 3 });
+    vm.run('fn myFunc() { return 42 }\nresult = myFunc()');
+    if (!vm._vm.jit) return 'jit not instantiated with jit:true';
+    if (!vm._vm.jit.functionASTs.has('myFunc')) return 'functionASTs missing myFunc';
     return true;
 });
 

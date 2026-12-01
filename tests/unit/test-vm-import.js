@@ -128,17 +128,19 @@ test('import ... as 绑命名空间（不注入裸名）', () => expectBothAgree
     'import "./lib.seed" as m\nprint(m.greet("x"))',
     'hi x', 'namespace alias'));
 
-test('import ... as 之后裸名**没有被注入**（两引擎一致）', () => {
+test('import ... as 之后裸名没有被注入（两引擎都报未定义）', () => {
     const src = 'import "./lib.seed" as m\nprint(greet("x"))';
     const vm = runOnVm(src);
     const it = runOnInterpreter(src);
-    // 解释器：抛 "Undefined variable"；VM：对未定义全局是**宽松**的（输出 null），
-    // 这是 VM 的已知特性（known:undefined-leniency），所以不比对文案 ——
-    // 只断言"裸名确实没被注入"，即两边都拿不到 greet。
+    // 2026-11-23：VM 加了编译期未定义标识符检查，不再静默把 greet 当 null。
+    // 两引擎现在行为一致：都报 Undefined variable（用户确认的语义变更）。
     if (!it.error || !/Undefined variable/.test(it.error)) {
         return `解释器应报 Undefined variable，实际 ${JSON.stringify(it.error || it.output)}`;
     }
-    if (vm.error) return `VM 不应报错（对未定义全局宽松），实际 ${vm.error}`;
+    if (!vm.error || !/Undefined variable/.test(vm.error)) {
+        return `VM 应报 Undefined variable，实际 ${JSON.stringify(vm.error || vm.output)}`;
+    }
+    if (!/greet/.test(vm.error)) return `VM 报错应含 greet，实际 ${vm.error}`;
     if (vm.output === 'hi x') return `VM 不应注入裸名，却拿到了 ${JSON.stringify(vm.output)}`;
     return true;
 });

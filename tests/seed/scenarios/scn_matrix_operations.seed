@@ -46,7 +46,7 @@ class Matrix {
         while i < this.rows {
             j = 0
             while j < other.cols {
-                sum = 0
+                let sum = 0
                 k = 0
                 while k < this.cols {
                     sum = sum + this.get(i k) * other.get(k j)

@@ -89,7 +89,9 @@ function findMissingSymbols(cCode, runtimeText) {
     };
 
     const refs = new Set();
-    const re = /\b(sl_[a-z][A-Za-z0-9_]*)\b/g;
+    // `(?!\s*##)`：`#define SL_DEF_CLOSURE_BOX(N) … sl_closure_box##N …` 里的
+    // token 粘贴片段不是符号引用（真正被引用的 `sl_closure_box1` 仍会单独检查）。
+    const re = /\b(sl_[a-z][A-Za-z0-9_]*)\b(?!\s*##)/g;
     let m;
     while ((m = re.exec(code)) !== null) {
         // 生成器偶尔产出 `sl_gpu_` 这类带尾下划线的中间名，归一化到基础名再判定
@@ -170,6 +172,98 @@ test('guard self-check: a real definition passes', () => {
     const c = cli.compileToC('exit(1)\n');
     const missing = findMissingSymbols(c, RUNTIME);
     if (missing.includes('sl_exit')) return 'guard wrongly flags sl_exit as missing when it is defined';
+    return true;
+});
+
+// ---------- 4. 作用域冲突诊断：函数内裸赋值写穿同名顶层变量 ----------
+// 三端语义一致（已存在的顶层变量 = 全局），所以这不是生成错误；但作者常误以为是局部。
+// 诊断只在「该名字同时是顶层循环的计数变量」时触发 —— 这是真正会让循环不收敛的形态
+// （实测：顶层 `while f < N` 的 f 被函数写成 0.4，循环永不结束；自举编译器的 tokenize 的 i 同理）。
+function scopeNotesOf(src) {
+    const notes = [];
+    cli.compileToC(src, { onScopeNote: (m) => notes.push(m) });
+    return notes;
+}
+
+test('scope note: function writes a top-level loop counter', () => {
+    const notes = scopeNotesOf([
+        'f = 0',
+        'fn step() {',
+        '    f = 0.4',
+        '    return 0',
+        '}',
+        'while f < 3 {',
+        '    step()',
+        '    f = f + 1',
+        '}',
+        'print(f)',
+        ''
+    ].join('\n'));
+    if (notes.length !== 1) return `expected exactly 1 scope note, got ${notes.length}: ${notes.join(' | ')}`;
+    if (!/step\(\)/.test(notes[0]) || !/`f`/.test(notes[0])) return `note does not name the function/var: ${notes[0]}`;
+    return true;
+});
+
+test('scope note: `let` shadows the top-level name, no note', () => {
+    const notes = scopeNotesOf([
+        'f = 0',
+        'fn step() {',
+        '    let f = 0.4',
+        '    return f',
+        '}',
+        'while f < 3 {',
+        '    step()',
+        '    f = f + 1',
+        '}',
+        'print(f)',
+        ''
+    ].join('\n'));
+    return notes.length === 0 ? true : `unexpected scope note for let-shadowed local: ${notes[0]}`;
+});
+
+test('scope note: intentional global init from a function stays quiet', () => {
+    // pwGeometry() 这类「函数专门用来初始化全局常量」不能报，否则该诊断就没法用了。
+    const notes = scopeNotesOf([
+        'w = 640',
+        'h = 480',
+        'fn geom() {',
+        '    w = 320',
+        '    h = 240',
+        '    return 0',
+        '}',
+        'geom()',
+        'print(w + h)',
+        ''
+    ].join('\n'));
+    return notes.length === 0 ? true : `unexpected scope note for intentional global init: ${notes[0]}`;
+});
+
+test('strict scope: collision fails, `clc:global-ok` explicitly allows global write', () => {
+    const bare = [
+        'f = 0',
+        'fn step() {',
+        '    f = 0.4',
+        '    return 0',
+        '}',
+        'while f < 3 {',
+        '    step()',
+        '    f = f + 1',
+        '}',
+        'print(f)',
+        ''
+    ].join('\n');
+    try {
+        cli.compileToC(bare, { clcScopeStrict: true });
+        return 'strict mode accepted an unannotated top-level collision';
+    } catch (e) {
+        if (!/作用域冲突/.test(e.message)) return `unexpected strict error: ${e.message}`;
+    }
+    const annotated = bare.replace('    f = 0.4', '    f = 0.4  // clc:global-ok');
+    try {
+        cli.compileToC(annotated, { clcScopeStrict: true });
+    } catch (e) {
+        return `annotated intentional global write still failed: ${e.message}`;
+    }
     return true;
 });
 

@@ -3,7 +3,7 @@ fn maxProfit(prices) {
     if len(prices) == 0 { return 0 }
     
     minPrice = prices[0]
-    maxProfit = 0
+    let bestProfit = 0
     
     i = 1
     while i < len(prices) {
@@ -11,14 +11,14 @@ fn maxProfit(prices) {
             minPrice = prices[i]
         } else {
             profit = prices[i] - minPrice
-            if profit > maxProfit {
-                maxProfit = profit
+            if profit > bestProfit {
+                bestProfit = profit
             }
         }
         i = i + 1
     }
     
-    return maxProfit
+    return bestProfit
 }
 
 fn maxProfitMultiple(prices) {

@@ -62,7 +62,7 @@ test('JITCompiler - constructor default values', () => {
 test('JITCompiler - custom configuration', () => {
     const jit = new JITCompiler({
         hotspotThreshold: 100,
-        optimizationLevel: 3,
+        optimizationLevel: 3, jit: true,
         enabled: false,
         maxInlineSize: 30
     });
@@ -99,7 +99,7 @@ test('JITCompiler - recordCall counting', () => {
 });
 
 test('JITCompiler - hotspot compilation trigger', () => {
-    const jit = new JITCompiler({ hotspotThreshold: 5 });
+    const jit = new JITCompiler({ jit: true, hotspotThreshold: 5 });
     const ast = { type: 'function', name: 'hot', params: [], body: [] };
     jit.registerFunction('hot', ast, []);
     
@@ -445,7 +445,7 @@ console.log('-'.repeat(60));
 const { SeedLangVM } = require('../../src/runtime/vm.js');
 
 test('VM-JIT - function auto registration', () => {
-    const vm = new SeedLangVM({ optimizationLevel: 3 });
+    const vm = new SeedLangVM({ optimizationLevel: 3, jit: true });
     
     vm.run('fn testFunc(a b) { return a + b }');
     
@@ -459,7 +459,7 @@ test('VM-JIT - function auto registration', () => {
 });
 
 test('VM-JIT - preserveGlobals default behavior', () => {
-    const vm = new SeedLangVM({ optimizationLevel: 3 });
+    const vm = new SeedLangVM({ optimizationLevel: 3, jit: true });
     
     vm.run('fn add(a b) { return a + b }');
     
@@ -471,7 +471,7 @@ test('VM-JIT - preserveGlobals default behavior', () => {
 });
 
 test('VM-JIT - call counting through VM', () => {
-    const vm = new SeedLangVM({ optimizationLevel: 3 });
+    const vm = new SeedLangVM({ optimizationLevel: 3, jit: true });
     
     vm.run('fn countTest(x) { return x * 2 }');
     
@@ -486,8 +486,8 @@ test('VM-JIT - call counting through VM', () => {
 
 test('VM-JIT - hotspot compilation trigger', () => {
     const vm = new SeedLangVM({ 
-        optimizationLevel: 3,
-        hotspotThreshold: 5
+        optimizationLevel: 3, jit: true,
+        jit: true, hotspotThreshold: 5
     });
     
     vm.run('fn hotFunc(n) { return n + 1 }');
@@ -503,8 +503,8 @@ test('VM-JIT - hotspot compilation trigger', () => {
 
 test('VM-JIT - constant folding optimization', () => {
     const vm = new SeedLangVM({ 
-        optimizationLevel: 3,
-        hotspotThreshold: 5
+        optimizationLevel: 3, jit: true,
+        jit: true, hotspotThreshold: 5
     });
     
     vm.run('fn constFold() { return 1 + 2 * 3 }');
@@ -518,7 +518,7 @@ test('VM-JIT - constant folding optimization', () => {
 });
 
 test('VM-JIT - multiple functions registration', () => {
-    const vm = new SeedLangVM({ optimizationLevel: 3 });
+    const vm = new SeedLangVM({ optimizationLevel: 3, jit: true });
     
     vm.run('fn func1() { return 1 }');
     vm.run('fn func2() { return 2 }');
@@ -532,7 +532,7 @@ test('VM-JIT - multiple functions registration', () => {
 
 test('VM-JIT - recursive function call counting', () => {
     const vm = new SeedLangVM({ 
-        optimizationLevel: 3,
+        optimizationLevel: 3, jit: true,
         hotspotThreshold: 100
     });
     
@@ -556,8 +556,8 @@ test('VM-JIT - JIT disabled mode', () => {
 });
 
 test('VM-JIT - optimization level affects compilation', () => {
-    const vm1 = new SeedLangVM({ optimizationLevel: 1, hotspotThreshold: 5 });
-    const vm2 = new SeedLangVM({ optimizationLevel: 3, hotspotThreshold: 5 });
+    const vm1 = new SeedLangVM({ optimizationLevel: 1, jit: true, hotspotThreshold: 5 });
+    const vm2 = new SeedLangVM({ optimizationLevel: 3, jit: true, hotspotThreshold: 5 });
     
     vm1.run('fn opt1() { return 1 + 1 }');
     vm2.run('fn opt2() { return 1 + 1 }');
@@ -573,7 +573,7 @@ test('VM-JIT - optimization level affects compilation', () => {
 });
 
 test('VM-JIT - globals preserved across runs', () => {
-    const vm = new SeedLangVM({ optimizationLevel: 3 });
+    const vm = new SeedLangVM({ optimizationLevel: 3, jit: true });
     
     vm.run('var globalVar = 100');
     vm.run('fn getGlobal() { return globalVar }');

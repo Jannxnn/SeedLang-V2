@@ -9,7 +9,7 @@
 // 其中包含若干"必须判为 DIVERGENT"的用例，专门守住"不要过度归类"这条线。
 
 const path = require('path');
-const { classify, CATEGORY, clcUnsupportedReason } = require(path.join(__dirname, '..', '..', 'tools', 'diff-engines.js'));
+const { classify, CATEGORY, clcUnsupportedReason, classifyClc, CLC_CATEGORY } = require(path.join(__dirname, '..', '..', 'tools', 'diff-engines.js'));
 
 console.log('='.repeat(60));
 console.log('  Diff-Engine Classifier Tests');
@@ -151,21 +151,30 @@ test('CLC: 文件 import `import "./x.seed"` 不算缺口', () =>
     clcUnsupportedReason('import "./x.seed"') === null
         ? true : '文件 import 现在被支持，不应判为缺口');
 
-test('CLC: 命名模块 `import math` 仍算缺口（CLC 要求字符串路径）', () =>
-    clcUnsupportedReason('import math') === 'import'
-        ? true : `期望 'import'，实际 ${JSON.stringify(clcUnsupportedReason('import math'))}`);
+test('CLC: 内置命名模块 `import math` 不再算缺口（2026-11-30 起支持）', () =>
+    clcUnsupportedReason('import math\nprint(math.sqrt(4))') === null
+        ? true : `期望 null，实际 ${JSON.stringify(clcUnsupportedReason('import math\nprint(math.sqrt(4))'))}`);
 
-test('CLC: macro / coro / async fn / await / yield 仍算缺口', () => {
+test('CLC: 无实现的内置模块 `import http` 仍算缺口', () =>
+    clcUnsupportedReason('import http\nprint(1)') === 'import'
+        ? true : `期望 'import'，实际 ${JSON.stringify(clcUnsupportedReason('import http\nprint(1)'))}`);
+
+test('CLC: `macro` 不再算缺口（三端实测：square!(7)→49、m!(41)→42）', () =>
+    clcUnsupportedReason('macro m(x) { return x + 1 }') === null
+        ? true : `仍被判为缺口: ${clcUnsupportedReason('macro m(x) { return x + 1 }')}`);
+
+// 2026-11-21：coro / async fn / await / yield 已在 CLC 实现并跑通（见 notes/clc-gap-audit.md §44/§45），
+// 不再列为缺口；否则这些语料会被永久 skip，掩盖真实分歧。
+test('CLC: coro / async fn / await / yield 不再算缺口', () => {
     const cases = [
-        ['macro m() { }', 'macro'],
-        ['coro c() { }', 'coro'],
-        ['async fn f() { }', 'async fn'],
-        ['await x', 'await'],
-        ['yield x', 'yield'],
+        'coro c() { }',
+        'async fn f() { }',
+        'await x',
+        'yield x',
     ];
-    for (const [src, want] of cases) {
+    for (const src of cases) {
         const got = clcUnsupportedReason(src);
-        if (got !== want) return `"${src}": 期望 ${want}，实际 ${JSON.stringify(got)}`;
+        if (got !== null) return `"${src}": 期望 null，实际 ${JSON.stringify(got)}`;
     }
     return true;
 });
@@ -173,6 +182,42 @@ test('CLC: macro / coro / async fn / await / yield 仍算缺口', () => {
 test('CLC: 普通程序不被判为缺口', () =>
     clcUnsupportedReason('fn f() { return 1 }\nprint(f())') === null
         ? true : '普通程序不应命中缺口清单');
+
+// 2026-11-30：旧判据只看源码里有没有 pop/sum 等名字就把解释器失败洗白成
+// clc:interp-builtin-gap。这些内置现已全部补齐，若因**别的原因**失败必须
+// 判为 divergent，否则真回归被漏报。
+test('CLC: 源码含已知内置名但解释器报其它错 -> divergent（不洗白）', () => {
+    const ip = { ok: false, stdout: '', stderr: 'Runtime Error: Wrong number of arguments to sum', timedOut: false };
+    const clc = { ok: true, stdout: '6', stderr: '', timedOut: false };
+    const got = classifyClc('print(sum([1 2 3]))', ip, clc);
+    return got === CLC_CATEGORY.DIVERGENT ? true : `期望 divergent，实际 ${got}`;
+});
+
+test('CLC: 真缺某内置（Undefined variable: pop）仍识别为 interp-builtin-gap', () => {
+    const ip = { ok: false, stdout: '', stderr: 'Runtime Error: Undefined variable: pop', timedOut: false };
+    const clc = { ok: true, stdout: '3', stderr: '', timedOut: false };
+    const got = classifyClc('print(pop(arr))', ip, clc);
+    return got === CLC_CATEGORY.INTERP_BUILTIN_GAP ? true : `期望 interp-builtin-gap，实际 ${got}`;
+});
+
+// 2026-11-30：`gpu.*` 与 `win32.*` 一样只能在 `--subsystem windows` 目标里成程序
+// （sl_gpu_* 运行时只在 GUI 链接里提供）。漏判会把 seedthree.seed 这类纯 GPU 库
+// 当成普通程序编译，报 implicit declaration 的假 build-fail。
+test('CLC: 代码里用 gpu.* -> gui-skip', () => {
+    const ip = { ok: false, stdout: '', stderr: 'Runtime Error: Undefined variable: gpu', timedOut: false };
+    const clc = { ok: false, stdout: '', stderr: "'sl_gpu_begin' undeclared", timedOut: false, stage: 'gcc' };
+    const got = classifyClc('gpu.begin(0 0 0)\nprint(1)', ip, clc);
+    return got === CLC_CATEGORY.GUI_SKIP ? true : `期望 gui-skip，实际 ${got}`;
+});
+
+// 注释里的 `gpu.` 不是用法：cuda_tex_probe.seed 只在说明文字里提到 `gpu.tex()`，
+// 曾被误判成 GUI 程序，白套 --subsystem windows 并超时。
+test('CLC: 只有注释提到 gpu.* -> 不算 GUI（不误判）', () => {
+    const ip = { ok: true, stdout: 'ok', stderr: '', timedOut: false };
+    const clc = { ok: true, stdout: 'ok', stderr: '', timedOut: false };
+    const got = classifyClc('// 对照 gpu.tex() 的采样结果\nprint("ok")', ip, clc);
+    return got === CLC_CATEGORY.MATCH ? true : `期望 match，实际 ${got}`;
+});
 
 console.log('-'.repeat(60));
 console.log(`  Results: ${passed} passed, ${failed} failed`);

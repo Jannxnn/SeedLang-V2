@@ -1,0 +1,20 @@
+// 协程 yield 的静态类型：for-in 循环变量不能一律按整数解箱
+// （CLC 曾静默把 "x" 打成 0、把 1.5 截成 1）
+// EXPECT: x,y,1.5,2.5,
+coro strs() {
+    yield "x"
+    yield "y"
+}
+coro flts() {
+    yield 1.5
+    yield 2.5
+}
+out = ""
+for s in strs() {
+    out = out + s + ","
+}
+for f in flts() {
+    out = out + toString(f) + ","
+}
+result = out
+print(result)

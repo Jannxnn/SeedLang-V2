@@ -14,7 +14,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawnSync, execFileSync } = require('child_process');
 const cli = require(path.join(__dirname, '..', '..', 'dist', 'cli.js'));
 
 console.log('='.repeat(60));
@@ -42,6 +42,21 @@ function test(name, fn) {
 
 const ROOT = path.join(__dirname, '..', '..');
 const RUNTIME = fs.readFileSync(path.join(ROOT, 'tools', 'clc', 'sl_runtime.h'), 'utf8');
+
+/**
+ * 链接期运行时模块（与生成物分开编译、最后一起链进去）。
+ * 这些文件里的函数**确实存在**，只是不在 sl_runtime.h 里：
+ *   - sl_win32_rt.c  : Win32 GUI 后端（win32.* 的实现体）
+ *   - sl_gpu_rt.c    : D3D12 渲染后端（gpu.* 的实现体）
+ * 判「符号是否存在」时必须把它们算进 runtime，否则会把「在另一个编译单元里」误判成「缺失」。
+ * 注意：`RUNTIME` 本身仍只用于 splitUserCode 定位内嵌头，不能混入别的文件。
+ */
+const RUNTIME_EXTRA = ['sl_win32_rt.c', 'sl_gpu_rt.c']
+    .map((name) => {
+        const p = path.join(ROOT, 'tools', 'clc', name);
+        return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+    })
+    .join('\n');
 
 // runtime 内部全局对象：由匿名 struct（`} sl_gpu;`）或非常规类型（`static jmp_buf sl_catch_buf[64];`）
 // 定义，形态检查无法通用识别；已逐个核实存在，列入白名单。
@@ -145,7 +160,8 @@ function findMissingSymbols(cCode, runtimeText) {
     let m;
     while ((m = re.exec(userCode)) !== null) refs.add(m[1].replace(/_+$/, ''));
 
-    return [...refs].filter((s) => !defined.has(s) && !runtimeProvides(runtimeText, s));
+    return [...refs].filter((s) => !defined.has(s) && !runtimeProvides(runtimeText, s) &&
+        !runtimeProvides(RUNTIME_EXTRA, s));
 }
 
 function collectSeeds(dir, acc = []) {
@@ -154,6 +170,10 @@ function collectSeeds(dir, acc = []) {
         const p = path.join(dir, e.name);
         if (e.isDirectory()) {
             if (e.name === 'node_modules' || e.name === 'target') continue;
+            // examples/browser 是解释器/VM 专用的 Agent 种子（cap(...) 能力调用
+            // 需要 AST 解释器的运行时注册，CLC 静态分发按设计直接报错拒绝），
+            // 不属于"应能编译到 C"的语料，跳过。
+            if (e.name === 'browser' && dir.includes('examples')) continue;
             collectSeeds(p, acc);
         } else if (e.name.endsWith('.seed')) {
             acc.push(p);
@@ -162,10 +182,26 @@ function collectSeeds(dir, acc = []) {
     return acc;
 }
 
-const SEEDS = [
+const allSeeds = [
     ...collectSeeds(path.join(ROOT, 'examples')),
     ...collectSeeds(path.join(ROOT, 'selfhost')),
 ];
+
+// CI 只验证提交后的语料，避免本机未跟踪的实验种子改变门禁结果。
+// 本地仍默认扫描全部 .seed；可用 --tracked-only 或环境变量复现 CI 口径。
+const trackedOnly = process.argv.includes('--tracked-only') || process.env.SEED_CORPUS_TRACKED_ONLY === '1';
+let SEEDS = allSeeds;
+if (trackedOnly) {
+    const output = execFileSync('git', ['-C', ROOT, 'ls-files', '-z', '--', 'examples', 'selfhost'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const tracked = new Set(output.split('\0')
+        .filter(f => f.endsWith('.seed'))
+        .map(f => path.resolve(ROOT, f)));
+    SEEDS = allSeeds.filter(f => tracked.has(path.resolve(f)));
+    console.log(`       [tracked-only: ${SEEDS.length}/${allSeeds.length} seed files]`);
+}
 
 test('corpus is discoverable', () => {
     if (SEEDS.length === 0) return 'no .seed files found under examples/ or selfhost/';
@@ -251,10 +287,22 @@ if (process.env.SEED_CORPUS_CC === '1') {
         const ccPath = String(cc).replace(/^"|"$/g, '');
         const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'clc-corpus-'));
         const failures = [];
+        // 自举入口 seed 调用 compileToC 等「编译器自身」的内置，--compile-c 的
+        // 能力集刻意不含它们（见 KNOWN_UNRESOLVED 的逐条说明）：这些文件只能由
+        // clc.seed 自举链编译，gcc 语法检查对它们不适用，跳过而不是硬造声明。
+        const CC_SKIP = new Set(['selfhost/clc/clc_cli.seed', 'selfhost/clc/clc_cli_full.seed']);
         try {
             for (const f of SEEDS) {
+                const rel = path.relative(ROOT, f).replace(/\\/g, '/');
+                if (CC_SKIP.has(rel)) continue;
                 const cFile = path.join(tmp, path.basename(f) + '.c');
-                fs.writeFileSync(cFile, cli.compileToC(fs.readFileSync(f, 'utf8'), { sourcePath: f }), 'utf8');
+                // win32.*/gpu.* 的 extern 声明只在 clcSubsystem==='windows' 时发射
+                // （cli.ts 的 clcWinGui 分支）。不传 subsystem 时生成的是控制台 C，
+                // GUI 符号全部隐式声明 → gcc 14+ 当错误。语料里 GUI 示例必须按
+                // GUI 子系统编译才符合真实使用方式（--compile-c --subsystem windows）。
+                const src = fs.readFileSync(f, 'utf8');
+                const isGui = /\b(win32|gpu)\s*\./.test(src);
+                fs.writeFileSync(cFile, cli.compileToC(src, { sourcePath: f, ...(isGui ? { clcSubsystem: 'windows' } : {}) }), 'utf8');
                 // 显式 stdio（stdin ignore）+ 编译器目录入 PATH：否则沙箱里 EBUSY、
                 // MSYS2 上 cc1 静默失败，会把环境限制当成语料缺陷。
                 const r = spawnSync(ccPath, ['-fsyntax-only', '-I', ROOT, '-I', path.join(ROOT, 'tools', 'clc'), cFile], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'], env: envWithCompilerOnPath(ccPath) });
