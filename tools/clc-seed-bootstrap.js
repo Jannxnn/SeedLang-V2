@@ -9,7 +9,7 @@
  *
  * 路径 B 的实际形态（此前文档里"用 clc.seed 生成 C → 编译 → 得到编译器"的准确展开）：
  *
- *   clc.seed ──(签入编译器 clc_cli.exe)──> seedRunner.c ──gcc──> seedRunner.exe
+ *   clc.seed ──(stage0：签入 exe 或 TS CLC 重建)──> seedRunner.c ──gcc──> seedRunner.exe
  *   seedRunner.exe ──(它内部固定读 clc_cli_full.seed)──> 完整编译器的 C
  *   完整编译器的 C ──gcc──> stageB.exe        ← "从 clc.seed 重建出来的编译器"
  *
@@ -20,10 +20,24 @@
  * 判据与另外两个工具一致：**行为一致**（同一批 SeedLang 程序分别由 stage0 / stageB
  * 编译、各自 gcc 构建、各自运行，比较程序 stdout）。
  *
+ * ⚠️ **stage0 不必是签入的二进制**（2026-12-02 修）。原来这里写死 `clc_cli.exe`，
+ * 而它被 `.gitignore` 的 `*.exe` 忽略 —— CI 干净检出永远没有它，于是路径 B 只能在
+ * 本地手动跑。现在支持三种来源：
+ *   --stage0=auto    有签入 exe 就用（快），没有就从源码重建（默认）
+ *   --stage0=signed  强制用签入 exe，缺失直接报错
+ *   --stage0=source  强制从源码重建（CI 用这条）
+ * 「从源码重建」= `dist/cli.js clc_cli_full.seed --compile-c` 出 stage0.c → gcc → stage0.exe，
+ * 也就是路径 C 已经验证过的那一步，约 10s。
+ *
+ * 两种 stage0 证明的东西**不同**，结论行会写明参照是谁：
+ *   用签入 exe  → 「clc.seed 重建的编译器与签入编译器一致」（同一血脉的两代对比）
+ *   用源码 stage0 → 「clc.seed 重建的编译器与 TS CLC 一致」（自举 codegen vs TS codegen）
+ *
  * 用法：
- *   node tools/clc-seed-bootstrap.js            # 行为验收
- *   node tools/clc-seed-bootstrap.js --chain 4  # 继续迭代 stageB 编种子，报告不动点
- *   node tools/clc-seed-bootstrap.js --keep     # 保留工作目录
+ *   node tools/clc-seed-bootstrap.js                  # 行为验收（auto）
+ *   node tools/clc-seed-bootstrap.js --stage0=source  # 零签入二进制
+ *   node tools/clc-seed-bootstrap.js --chain 4        # 继续迭代 stageB 编种子，报告不动点
+ *   node tools/clc-seed-bootstrap.js --keep           # 保留工作目录
  */
 'use strict';
 
@@ -31,15 +45,18 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { findDefaultMingwGcc, envWithCompilerOnPath } = require('./resolve-gcc');
+const { resolveGcc, compilerBuilds, envWithCompilerOnPath } = require('./resolve-gcc');
 
 const ROOT = path.resolve(__dirname, '..');
-const STAGE0 = path.join(ROOT, 'selfhost', 'clc', 'clc_cli.exe');
+const SIGNED_EXE = path.join(ROOT, 'selfhost', 'clc', 'clc_cli.exe');
 const SEED_B = path.join(ROOT, 'selfhost', 'clc', 'clc.seed');
 const SEED_FULL = path.join(ROOT, 'selfhost', 'clc', 'clc_cli_full.seed');
+const TS_CLI = path.join(ROOT, 'dist', 'cli.js');
 
-const GCC = findDefaultMingwGcc() || 'gcc';
-const ENV = envWithCompilerOnPath(GCC);
+// 用 resolveGcc()：findDefaultMingwGcc() 在非 Windows 上恒为 null，
+// 写死它会让路径 B 在 CI（ubuntu）上直接 FATAL —— 等于换个地方继续跑不到。
+const GCC = resolveGcc();
+const ENV = envWithCompilerOnPath(GCC || 'gcc');
 const INC = ['-I', path.join(ROOT, 'tools', 'clc'), '-I', ROOT];
 const RELAX = ['-Wno-int-conversion', '-Wno-incompatible-pointer-types',
   '-Wno-int-to-pointer-cast', '-Wno-pointer-to-int-cast'];
@@ -47,7 +64,21 @@ const RELAX = ['-Wno-int-conversion', '-Wno-incompatible-pointer-types',
 const argv = process.argv.slice(2);
 const KEEP = argv.includes('--keep');
 const chainIdx = argv.indexOf('--chain');
-const CHAIN = chainIdx >= 0 ? Number(argv[chainIdx + 1] || 3) : 0;
+/**
+ * `--chain` 必须严格解析。`Number('abc')` 是 NaN，而 `for (gen = 2; gen <= NaN + 1; gen++)`
+ * 一次都不执行 —— 链**静默不跑**，`chainOk` 仍是 true，于是打印
+ * `[PASS] 自举链不动点`。这正是本轮在清理的那类"结构上不可能失败"。
+ */
+const CHAIN = (() => {
+  if (chainIdx < 0) return 0;
+  const raw = argv[chainIdx + 1];
+  if (raw === undefined) return 3;                       // `--chain` 后没值 → 默认 3
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) fail(`--chain 需要正整数，收到 "${raw}"`);
+  return n;
+})();
+const stageArg = argv.find((a) => a.startsWith('--stage0='));
+const STAGE0_MODE = stageArg ? stageArg.split('=')[1] : 'auto';
 
 function run(exe, args, opts = {}) {
   return execFileSync(exe, args, {
@@ -93,24 +124,67 @@ function buildAndRun(compiler, srcFile, work, tag) {
 
 function fail(msg) { console.error(`[FATAL] ${msg}`); process.exit(2); }
 
+/**
+ * 解析 stage0 —— 把 `clc.seed` 编成 `seedRunner` 的那个编译器。
+ *
+ * 为什么允许从源码重建：签入的 `clc_cli.exe` 被 `.gitignore` 的 `*.exe` 忽略，
+ * CI 干净检出**永远没有它**。写死它等于把路径 B 变成"只能在本机手动跑"。
+ *
+ * 重建用的是 `dist/cli.js clc_cli_full.seed --compile-c`（路径 C 已验证的那一步）：
+ * 得到的是一个**完整 CLI 编译器**，接口与签入 exe 完全相同（`<in> <out>`），
+ * 所以能直接顶替 stage0，后面一行代码都不用改。
+ *
+ * 注意：不走「TS CLC 直编 clc.seed」那条更短的路。那条也能成，但 `--compile-c`
+ * 会顺带**运行**产物，而 clc.seed 的产物要跑满 180s 编完整种子（被 30s 超时打断），
+ * 且它按写死的相对路径往 cwd 里写文件——副作用比省下的那一步更贵。
+ */
+function resolveStage0(work) {
+  if (STAGE0_MODE !== 'auto' && STAGE0_MODE !== 'signed' && STAGE0_MODE !== 'source') {
+    fail(`--stage0 只接受 auto / signed / source，收到 "${STAGE0_MODE}"`);
+  }
+  const hasSigned = fs.existsSync(SIGNED_EXE);
+  if (STAGE0_MODE === 'signed' || (STAGE0_MODE === 'auto' && hasSigned)) {
+    if (!hasSigned) {
+      fail(`--stage0=signed 但找不到 ${path.relative(ROOT, SIGNED_EXE)}。\n` +
+        `        它是本地构建产物（被 .gitignore 的 *.exe 忽略），干净检出里没有；` +
+        `改用 --stage0=source`);
+    }
+    return { exe: SIGNED_EXE, label: '签入 clc_cli.exe', ref: '签入编译器' };
+  }
+
+  if (!fs.existsSync(TS_CLI)) fail(`找不到 ${path.relative(ROOT, TS_CLI)}，先跑 npm run build`);
+  const c = path.join(work, 'stage0.c');
+  const exe = path.join(work, 'stage0.exe');
+  const r = attempt(() => run(process.execPath, [TS_CLI, SEED_FULL, '--compile-c', '-o', c], { timeout: 600000 }));
+  if (!r.ok) fail(`TS CLC 编 clc_cli_full.seed 失败: ${r.e}`);
+  if (!fs.existsSync(c)) fail('TS CLC 没有产出 stage0.c');
+  const b = gccBuild(c, exe);
+  if (!b.ok) fail(`从源码构建 stage0 失败: ${b.err}`);
+  return { exe, label: 'TS CLC 从源码重建（零签入二进制）', ref: 'TS CLC 重建的 stage0' };
+}
+
 function main() {
-  for (const f of [STAGE0, SEED_B, SEED_FULL]) if (!fs.existsSync(f)) fail(`缺少 ${f}`);
-  if (!attempt(() => run(GCC, ['--version'], { timeout: 15000 })).ok) fail(`不可用的 C 编译器: ${GCC}`);
+  if (!GCC) fail('找不到 C 编译器（设 SEED_GCC 或安装 gcc/clang）');
+  // "能报 --version" 不等于 "能编译"：MSYS2 的 cc1 缺 DLL 时会静默退出。
+  if (!compilerBuilds(GCC)) fail(`编译器 "${GCC}" 无法编译并运行 hello-world`);
+  for (const f of [SEED_B, SEED_FULL]) if (!fs.existsSync(f)) fail(`缺少 ${f}`);
 
   const work = KEEP ? fs.mkdtempSync(path.join(os.tmpdir(), 'clc-seed-')) : path.join(os.tmpdir(), 'clc-seed-boot');
   if (!KEEP) { try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* 首次运行 */ } }
   fs.mkdirSync(work, { recursive: true });
 
+  const stage0 = resolveStage0(work);
+
   console.log('=== 路径 B：用 clc.seed 重建编译器 ===\n');
   console.log(`clc.seed : ${path.relative(ROOT, SEED_B)} (${fs.statSync(SEED_B).size} bytes)`);
-  console.log(`stage0   : ${path.relative(ROOT, STAGE0)}`);
+  console.log(`stage0   : ${stage0.label}${stage0.exe === SIGNED_EXE ? ` (${path.relative(ROOT, SIGNED_EXE)})` : ''}`);
   console.log(`gcc      : ${GCC}`);
   console.log(`work     : ${work}\n`);
 
   // ---- 1) stage0 把 clc.seed 编成 C，构建出 seedRunner
   const runnerC = path.join(work, 'seedrunner.c');
   const runnerExe = path.join(work, 'seedrunner.exe');
-  const cr = attempt(() => run(STAGE0, [SEED_B, runnerC]));
+  const cr = attempt(() => run(stage0.exe, [SEED_B, runnerC]));
   if (!cr.ok) fail(`stage0 无法编译 clc.seed: ${cr.e}`);
   const rb = gccBuild(runnerC, runnerExe);
   if (!rb.ok) fail(`seedRunner 构建失败: ${rb.err}`);
@@ -130,7 +204,7 @@ function main() {
   console.log(`stageB     : ${fs.statSync(fullC).size} bytes C -> ${fs.statSync(stageB).size} bytes exe\n`);
 
   // ---- 3) 行为验收：stage0 vs stageB
-  console.log('=== 行为验收：stage0（签入）vs stageB（由 clc.seed 重建） ===\n');
+  console.log(`=== 行为验收：stage0（${stage0.ref}）vs stageB（由 clc.seed 重建） ===\n`);
   const pad = (s, n) => String(s).padEnd(n);
   console.log(pad('program', 18) + pad('stage0', 12) + pad('stageB', 12) + 'stdout-eq');
   let pairs = 0, same = 0, s0Bad = 0, bBad = 0;
@@ -140,7 +214,7 @@ function main() {
     const tag = `p${n++}`;
     const sf = path.join(work, `${tag}.seed`);
     fs.writeFileSync(sf, src + '\n', 'utf8');
-    const a = buildAndRun(STAGE0, sf, work, `${tag}_s0`);
+    const a = buildAndRun(stage0.exe, sf, work, `${tag}_s0`);
     const b = buildAndRun(stageB, sf, work, `${tag}_b`);
     const aOk = !a.fail, bOk = !b.fail;
     if (!aOk) s0Bad++;
@@ -156,7 +230,7 @@ function main() {
     console.log(pad(name, 18) + pad(aOk ? 'ok' : `FAIL(${a.fail})`, 12) + pad(bOk ? 'ok' : `FAIL(${b.fail})`, 12) + verdict);
   }
   console.log(`\n可用于对比的用例: ${pairs}   程序 stdout 相同: ${same}/${pairs}`
-    + `   签入编译器不支持: ${s0Bad}   stageB 单独失败: ${bBad}`);
+    + `   ${stage0.ref} 不支持: ${s0Bad}   stageB 单独失败: ${bBad}`);
   for (const d of diffs) {
     console.log(`  [DIFF] ${d.name}\n      stage0 : ${JSON.stringify(String(d.a).slice(0, 160))}`
       + `\n      stageB : ${JSON.stringify(String(d.b).slice(0, 260))}`);
@@ -172,7 +246,10 @@ function main() {
     for (let gen = 2; gen <= CHAIN + 1; gen++) {
       const c = path.join(work, `g${gen}.c`);
       const exe = path.join(work, `g${gen}.exe`);
-      const r = attempt(() => run(compiler, [SEED_FULL, c]));
+      // ⚠️ 编译器本身是 `-O0` 构建的（gccBuild 有意不开优化，避免优化掩盖生成 C 里的 UB），
+      // 编 233KB 的完整种子实测 ~180s；机器有并发负载时会超过默认的 300s，
+      // 于是链在第 2 代被误判成 ETIMEDOUT。这里给足 15 分钟。
+      const r = attempt(() => run(compiler, [SEED_FULL, c], { timeout: 900000 }));
       if (!r.ok || !fs.existsSync(c)) { console.log(`  gen ${gen}: 编译种子失败 -> ${r.ok ? 'no .c' : r.e}`); chainOk = false; break; }
       const built = gccBuild(c, exe);
       const fixed = fs.readFileSync(prevC, 'utf8') === fs.readFileSync(c, 'utf8');
@@ -186,10 +263,10 @@ function main() {
 
     /**
      * **不动点还要过行为验收**：C 逐字节相同只说明"自己印自己"，
-     * 还要确认这个不动点编译器**编出来的程序**与签入编译器一致。
+     * 还要确认这个不动点编译器**编出来的程序**与参照编译器一致。
      */
     if (fixedPointExe) {
-      console.log('\n--- 不动点编译器的行为验收（对签入编译器）---');
+      console.log(`\n--- 不动点编译器的行为验收（对${stage0.ref}）---`);
       const fpPad = (s, n) => String(s).padEnd(n);
       let fpPairs = 0, fpSame = 0;
       const fpDiffs = [];
@@ -198,7 +275,7 @@ function main() {
         const tag = `fp${k++}`;
         const sf = path.join(work, `${tag}.seed`);
         fs.writeFileSync(sf, src + '\n', 'utf8');
-        const a = buildAndRun(STAGE0, sf, work, `${tag}_s0`);
+        const a = buildAndRun(stage0.exe, sf, work, `${tag}_s0`);
         const b = buildAndRun(fixedPointExe, sf, work, `${tag}_fp`);
         if (!a.fail && !b.fail) { fpPairs++; if (a.out === b.out) fpSame++; else fpDiffs.push(name); }
         else if (!b.fail === false) fpDiffs.push(`${name}(stage0=${a.fail || 'ok'},fp=${b.fail || 'ok'})`);
@@ -218,8 +295,8 @@ function main() {
    * 混在一起报会让"行为一致但链未收敛"看起来像整体失败。
    */
   const behaviourOk = pairs > 0 && diffs.length === 0;
-  console.log(`\n[${behaviourOk ? 'PASS' : 'FAIL'}] 行为一致：由 clc.seed 重建出的编译器与签入编译器`
-    + `（${same}/${pairs}，stageB 单独失败 ${bBad}）`);
+  console.log(`\n[${behaviourOk ? 'PASS' : 'FAIL'}] 行为一致：由 clc.seed 重建出的编译器与参照编译器`
+    + `（${stage0.ref}）（${same}/${pairs}，stageB 单独失败 ${bBad}）`);
   let ok = behaviourOk;
   if (CHAIN > 0) {
     console.log(`[${chainOk ? 'PASS' : 'FAIL'}] 自举链不动点（含不动点编译器的行为验收）`

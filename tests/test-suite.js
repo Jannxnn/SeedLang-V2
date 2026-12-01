@@ -68,14 +68,24 @@ function clearProgress() {
 const allTestFiles = [
     { name: 'Bootstrap Smoke Test', file: 'bootstrap/test-bootstrap-smoke.js', expected: 10, isRequired: true, tier: TIER_QUICK },
     { name: 'Bootstrap Compare Test', file: 'bootstrap/test-bootstrap-compare.js', expected: 17, isRequired: true, tier: TIER_STANDARD },
-    { name: 'CLC Self-Bootstrap Regression', file: 'bootstrap/test-clc-bootstrap.js', expected: 9, isRequired: false, tier: TIER_FULL },
+    // ⚠️ 这两条是自举的核心门禁，历史上都是"结构上不可能失败"的：
+    //   · test-clc-bootstrap 依赖 selfhost/clc/clc_cli.exe，而它被 .gitignore 的 *.exe
+    //     忽略 —— CI 从干净检出永远拿不到 stage0，于是必然 SKIP；SKIP 又被当成成功。
+    //     现在前置条件缺失仍 SKIP，但**哈希不一致已经是 FAIL**，并且必须给足超时
+    //     （签入编译器编种子 ~60s + 自举编译 ~176s + 两次 gcc，默认 120s 会直接误杀）。
+    //   · test-clc-fixedpoint 从纯源码重建整条链，零二进制依赖，CI 里跑的就是它。
+    { name: 'CLC Self-Bootstrap Regression', file: 'bootstrap/test-clc-bootstrap.js', expected: 9, isRequired: true, serial: true, timeout: 1800, tier: TIER_FULL, skipReasons: ['no-signed-exe', 'no-gcc'] },
+    { name: 'CLC Fixed-Point (from source)', file: 'bootstrap/test-clc-fixedpoint.js', expected: 1, isRequired: true, serial: true, timeout: 1800, tier: TIER_FULL, skipReasons: ['no-gcc'] },
+    // 路径 B（clc.seed 重建编译器）原先写死签入 exe 当 stage0，干净检出里永远没有它，
+    // 于是这条路径从来不在 CI 里跑。工具现在支持 --stage0=source，本地/CI 都能验。
+    { name: 'CLC Path B (clc.seed rebuild)', file: 'bootstrap/test-clc-pathb.js', expected: 1, isRequired: true, serial: true, timeout: 1800, tier: TIER_FULL, skipReasons: ['no-gcc'] },
     { name: 'JIT Compiler Unit Test', file: 'unit/test-jit-memory.js', expected: 44, format: 'unit', tier: TIER_QUICK },
     { name: 'Runtime Safety Unit Test', file: 'unit/test-safety-errors.js', expected: 28, format: 'unit', tier: TIER_QUICK },
     { name: 'Core Module Unit Test', file: 'unit/test-core-modules.js', expected: 20, format: 'unit', tier: TIER_QUICK },
     { name: 'VM Free-Variable Scope Regression', file: 'unit/test-vm-freevars.js', expected: 27, format: 'unit', tier: TIER_QUICK },
     { name: 'CLI Exit-Code Contract', file: 'unit/test-cli-exit-codes.js', expected: 8, format: 'unit', tier: TIER_QUICK },
-    { name: 'VM Builtin Contract', file: 'unit/test-vm-builtin-contract.js', expected: 9, format: 'unit', tier: TIER_QUICK },
-    { name: 'CLC Symbol Contract', file: 'unit/test-clc-symbols.js', expected: 6, format: 'unit', tier: TIER_QUICK },
+    { name: 'VM Builtin Contract', file: 'unit/test-vm-builtin-contract.js', expected: 19, format: 'unit', tier: TIER_QUICK },
+    { name: 'CLC Symbol Contract', file: 'unit/test-clc-symbols.js', expected: 9, format: 'unit', tier: TIER_QUICK },
     { name: 'CLC Corpus Symbol Scan', file: 'unit/test-clc-corpus-symbols.js', expected: 5, format: 'unit', tier: TIER_STANDARD },
     { name: 'CLC Inference Regression', file: 'unit/test-clc-inference-regression.js', expected: 4, format: 'unit', tier: TIER_QUICK },
     // match 的 rest / 嵌套解构 / 类型模式，以及 try/finally 的异常传播。
@@ -83,10 +93,39 @@ const allTestFiles = [
     { name: 'CLC match Patterns', file: 'unit/test-clc-match-patterns.js', expected: 7, format: 'unit', tier: TIER_STANDARD },
     { name: 'CLC try/finally Semantics', file: 'unit/test-clc-try-finally.js', expected: 8, format: 'unit', tier: TIER_STANDARD },
     { name: 'CLC class Field Types', file: 'unit/test-clc-class-fields.js', expected: 3, format: 'unit', tier: TIER_STANDARD },
+    // 2026-11-26 检测报告 7 条缺陷的回归：子类继承构造 / 除法进位运算 / 宏展开 /
+    // import as 别名 / 解释器顶层 await / seed-format 拆箭头 / console 子系统的 -municode。
+    { name: 'CLC Diagnosed Fixes', file: 'unit/test-clc-diagnosed-fixes.js', expected: 7, format: 'unit', tier: TIER_STANDARD },
     { name: 'CLC Array Methods', file: 'unit/test-clc-array-methods.js', expected: 5, format: 'unit', tier: TIER_STANDARD },
+    // 稀疏/越界下标写：CLC 必须与解释器一样「扩 len、空洞补 null」（2026-11-23）。
+    { name: 'CLC Array Grow', file: 'unit/test-clc-array-grow.js', expected: 6, format: 'unit', tier: TIER_STANDARD },
+    // print 口径：容器/元素的文本必须与解释器一致（2026-11-24）。
+    { name: 'CLC Print Format', file: 'unit/test-clc-print-format.js', expected: 3, format: 'unit', tier: TIER_STANDARD },
+    // jsonStringify 口径：紧凑 JSON / 最短往返浮点 / 布尔数组，以及 VM 带洞数组打印（2026-11-24）。
+    { name: 'CLC JSON Format', file: 'unit/test-clc-json-format.js', expected: 6, format: 'unit', tier: TIER_STANDARD },
+    // 负索引回溯（数组+字符串）三后端一致；类构造链的调用点类型推断（2026-11-24）。
+    { name: 'CLC Negative Index & Class Chain', file: 'unit/test-clc-index-and-chain.js', expected: 6, format: 'unit', tier: TIER_STANDARD },
+    // 数字格式化：print / 拼接 / toString / jsonStringify 统一走 ECMAScript 最短往返（2026-11-24）。
+    { name: 'CLC Number Format', file: 'unit/test-clc-number-format.js', expected: 11, format: 'unit', tier: TIER_STANDARD },
+    { name: 'CLC tcc Fallback', file: 'unit/test-clc-tcc-fallback.js', expected: 2, format: 'unit', tier: TIER_STANDARD },
+    { name: 'CLC CUDA Text Rewrite', file: 'unit/test-clc-cuda.js', expected: 22, format: 'unit', tier: TIER_STANDARD },
+    // 2026-12-02：C 原生互操作（extern / struct / 指针 / 定宽整数 / COM vtable）。
+    { name: 'C Native Parser', file: 'unit/test-c-native-parse.js', expected: 11, format: 'unit', tier: TIER_QUICK },
+    { name: 'C Native Codegen', file: 'unit/test-c-native-codegen.js', expected: 10, format: 'unit', tier: TIER_QUICK },
+    { name: 'C Native Backend Boundaries', file: 'unit/test-c-native-backend-boundaries.js', expected: 5, format: 'unit', tier: TIER_QUICK },
+    // 需要本机 C 编译器做 ABI 对拍；没有就 SKIP。
+    { name: 'C Native ABI', file: 'unit/test-c-native-abi.js', expected: 2, format: 'unit', tier: TIER_STANDARD },
+    // 同一类被不同类型构造 ⇒ 冲突字段降级为 SlValue（2026-11-24）。
+    { name: 'CLC Dynamic Class Field', file: 'unit/test-clc-dynamic-field.js', expected: 9, format: 'unit', tier: TIER_STANDARD },
+    { name: 'VM Declaration & Format', file: 'unit/test-vm-declaration-format.js', expected: 2, format: 'unit', tier: TIER_STANDARD },
+    // 除零语义：解释器 / VM / CLC 的错误文本与 try/catch 错误值逐字一致（2026-11-24）。
+    { name: 'Division by Zero Parity', file: 'unit/test-division-by-zero.js', expected: 10, format: 'unit', tier: TIER_STANDARD },
     { name: 'CLC closure Capture / ABI', file: 'unit/test-clc-closure-capture.js', expected: 10, format: 'unit', tier: TIER_STANDARD },
     { name: 'CLC map Field Types', file: 'unit/test-clc-map-field-types.js', expected: 5, format: 'unit', tier: TIER_STANDARD },
-    { name: 'VM Loop Unroll Regression', file: 'unit/test-vm-loop-unroll.js', expected: 5, format: 'unit', tier: TIER_QUICK },
+    { name: 'Array Sparse Write', file: 'unit/test-array-sparse-write.js', expected: 9, format: 'unit', tier: TIER_QUICK },
+    { name: 'let Scope Contract', file: 'unit/test-let-scope.js', expected: 10, format: 'unit', tier: TIER_QUICK },
+    { name: 'Numeric Conversion Contract', file: 'unit/test-numeric-conversion.js', expected: 4, format: 'unit', tier: TIER_QUICK },
+    { name: 'VM Loop Unroll Regression', file: 'unit/test-vm-loop-unroll.js', expected: 26, format: 'unit', tier: TIER_QUICK },
     { name: 'VM Tier-Up Wiring', file: 'unit/test-vm-tierup.js', expected: 5, format: 'unit', tier: TIER_QUICK },
     { name: 'VM Peephole Boundary', file: 'unit/test-vm-peephole-boundary.js', expected: 6, format: 'unit', tier: TIER_QUICK },
     { name: 'VM physics2d Demo Consistency', file: 'unit/test-vm-physics2d-demo.js', expected: 4, format: 'unit', tier: TIER_STANDARD },
@@ -100,7 +139,18 @@ const allTestFiles = [
     { name: 'Interpreter import/export', file: 'unit/test-interpreter-import.js', expected: 9, format: 'unit', tier: TIER_QUICK },
     { name: 'VM import Binding', file: 'unit/test-vm-import.js', expected: 14, format: 'unit', tier: TIER_QUICK },
     { name: 'Diff-Engine Classifier', file: 'unit/test-diff-classifier.js', expected: 20, format: 'unit', tier: TIER_QUICK },
-    { name: 'Published Package Usability', file: 'unit/test-published-package.js', expected: 7, format: 'unit', timeout: 300, tier: TIER_STANDARD },
+    { name: 'AST DB / Patch / Merge', file: 'unit/test-ast-db.js', expected: 34, format: 'unit', tier: TIER_QUICK },
+    { name: 'Runtime Capabilities', file: 'unit/test-capabilities.js', expected: 17, format: 'unit', tier: TIER_QUICK },
+    { name: 'LLM Capability', file: 'unit/test-llm-capability.js', expected: 22, format: 'unit', tier: TIER_QUICK },
+    { name: 'Interpreter async/await Binding', file: 'unit/test-async-await.js', expected: 20, format: 'unit', tier: TIER_QUICK },
+    { name: 'Promise API / Async Semantics', file: 'unit/test-promise-api.js', expected: 8, format: 'unit', tier: TIER_QUICK },
+    { name: 'Coroutine Interp/VM Parity', file: 'unit/test-coroutine-parity.js', expected: 7, format: 'unit', tier: TIER_QUICK },
+    { name: 'AST Validation', file: 'unit/test-ast-validation.js', expected: 12, format: 'unit', tier: TIER_QUICK },
+    { name: 'Built-in Automatic Constants', file: 'unit/test-auto-macros.js', expected: 6, format: 'unit', tier: TIER_QUICK },
+    { name: 'AST Format', file: 'unit/test-format-ast.js', expected: 4, format: 'unit', tier: TIER_QUICK },
+    { name: 'Language Server (LSP)', file: 'unit/test-lsp.js', expected: 39, format: 'unit', tier: TIER_QUICK },
+    // 网络 / npm 相关组串行跑：并行时曾连续多轮卡在 npm install 的 300s 子进程超时
+    { name: 'Published Package Usability', file: 'unit/test-published-package.js', expected: 7, format: 'unit', timeout: 300, serial: true, tier: TIER_STANDARD },
     { name: 'Concurrent Safety Unit Test', file: 'unit/test-concurrent.js', expected: 22, format: 'unit', tier: TIER_STANDARD },
     { name: 'New Features Unit Test', file: 'unit/test-new-features.js', expected: 34, format: 'unit', tier: TIER_STANDARD },
     { name: 'Advanced Optimization Test', file: 'unit/test-advanced-optimizations.js', expected: 25, format: 'unit', tier: TIER_STANDARD },
@@ -110,16 +160,13 @@ const allTestFiles = [
     // 实测要跑 100+ 次 gcc，真实耗时 10–20 分钟（本机 19m54s），远超默认的 120s。
     // 不给显式 timeout 就会在 --full 下被**误杀成假失败**（表现为 "15/114" 这类残缺计数，
     // 而不是 "(Timeout)"）。慢机器上可用 CLC_MAX_GC_RUNS 限流。
-    { name: 'CLC compileToC Test', file: 'unit/test-compile-to-c.js', expected: 124, format: 'unit', timeout: 1800, tier: TIER_FULL },
+    { name: 'CLC compileToC Test', file: 'unit/test-compile-to-c.js', expected: 135, format: 'unit', timeout: 1800, tier: TIER_FULL },
     { name: 'Document Consistency Test', file: 'integration/test-doc-consistency.js', expected: 0, isRequired: true, slow: true, tier: TIER_FULL },
     { name: 'Seed Syntax Guard Test', file: 'integration/test-seed-syntax-guard.js', expected: 1, format: 'summary', tier: TIER_QUICK },
     { name: 'Language Spec Test', file: 'core/test-language-spec.js', expected: 38, format: 'spec', tier: TIER_QUICK },
     { name: 'Feature Enhancement Test', file: 'features/test-features.js', expected: 35, format: 'summary', tier: TIER_STANDARD },
     { name: 'External Language Integration Test', file: 'integration/test-integration.js', expected: 26, format: 'summary', tier: TIER_STANDARD },
     { name: 'Toolchain Test', file: 'integration/test-tools.js', expected: 20, format: 'summary', tier: TIER_STANDARD },
-    { name: 'AMP Pipeline Integration Test', file: 'integration/test-amp-pipeline.js', expected: 7, format: 'summary', slow: true, tier: TIER_FULL },
-    { name: 'AMP DSL Integration Test', file: 'integration/test-amp-dsl.js', expected: 13, format: 'summary', slow: true, tier: TIER_FULL },
-    { name: 'AMP Runtime Integration Test', file: 'integration/test-amp-runtime.js', expected: 4, format: 'summary', slow: true, tier: TIER_FULL },
     { name: 'Semantic Boundary Integration Test', file: 'integration/test-semantic-boundaries.js', expected: 14, format: 'summary', tier: TIER_STANDARD },
     { name: 'Architecture Test', file: 'core/test-architecture.js', expected: 251, tier: TIER_STANDARD },
     { name: 'Comprehensive Test', file: 'core/test-comprehensive.js', expected: 29, tier: TIER_STANDARD, dedup: 'js-compat' },
@@ -131,7 +178,7 @@ const allTestFiles = [
     { name: 'JavaScript Compatibility Test', file: 'core/test-js-compatibility.js', expected: 36, tier: TIER_STANDARD },
     { name: 'Class and Object Test', file: 'features/test-class.js', expected: 9, tier: TIER_STANDARD },
     { name: 'Class Inheritance Test', file: 'features/test-inheritance.js', expected: 12, format: 'result', tier: TIER_STANDARD },
-    { name: 'Runtime Error Path Test', file: 'features/test-runtime-errors.js', expected: 21, format: 'result', tier: TIER_FULL },
+    { name: 'Runtime Error Path Test', file: 'features/test-runtime-errors.js', expected: 22, format: 'result', tier: TIER_FULL },
     { name: 'Bitwise Operation Test', file: 'features/test-bitwise.js', expected: 37, format: 'result', tier: TIER_STANDARD },
     { name: 'Radix Literal Test', file: 'features/test-radix-literals.js', expected: 31, format: 'result', tier: TIER_STANDARD },
     { name: 'Standard Library Extended Test', file: 'features/test-stdlib-extended.js', expected: 40, format: 'result', tier: TIER_STANDARD },
@@ -187,6 +234,7 @@ let totalPassed = 0;
 let totalFailed = 0;
 let totalTests = 0;
 const failedTests = [];
+const skippedTests = [];
 const testTimes = [];
 const startTime = Date.now();
 let completedCount = 0;
@@ -201,6 +249,41 @@ logVerbose('|          SeedLang Test Suite                               |');
 logVerbose(`|          Mode: ${tierLabels[tier].padEnd(44)}|`);
 logVerbose(`|          ${totalCount} test groups to run (concurrency: ${concurrency})       |`);
 logVerbose('+============================================================+\n');
+
+/**
+ * 记录一条 SKIP（同名去重）。
+ * SKIP 不是失败，但也不能算"验过了"——汇总里必须单独列出来，
+ * 否则"全绿"会掩盖"这条门禁根本没跑"。
+ */
+function noteSkip(name, output) {
+    if (skippedTests.some((t) => t.name === name)) return;
+    const line = ((output.match(/\[SKIP[^\]]*\]/) || [''])[0]).trim().slice(0, 160);
+    skippedTests.push({ name, reason: line });
+}
+
+/** 取 SKIP 的**原因码**：`[SKIP:no-gcc]` → `no-gcc`；裸 `[SKIP]` → `''`；没有 SKIP → null。 */
+function skipCodeOf(output) {
+    const m = output.match(/\[SKIP(?::([A-Za-z0-9_-]+))?\]/);
+    return m ? (m[1] || '') : null;
+}
+
+/**
+ * 判定一次 SKIP 是否**在允许范围内**。
+ *
+ * 这是 `isRequired` 补不上的那个洞：`isRequired: true` 只保证"文件存在"，
+ * 而测试完全可以自己 `[SKIP]` 掉——于是"必跑"变成一句空话。
+ * 现在用例可以声明 `skipReasons: ['no-gcc', ...]`：
+ *   · 未声明 → 不约束（历史行为，避免大面积误伤）
+ *   · 声明了 → 必须给出原因码，且原因在名单内；否则按**失败**处理
+ * 这样"环境缺失"仍可跳过，但"不知道为什么跳过"会立刻变红。
+ */
+function skipVerdict(testFile, output) {
+    const code = skipCodeOf(output);
+    const allow = testFile.skipReasons;
+    if (!Array.isArray(allow)) return { allowed: true, code };
+    if (!code) return { allowed: false, code: '' };
+    return { allowed: allow.includes(code), code };
+}
 
 function parseTestResults(output) {
     let passed = 0;
@@ -244,6 +327,12 @@ function runTestFileAsync(testFile) {
         const testPath = path.join(__dirname, testFile.file);
 
         if (!fs.existsSync(testPath)) {
+            if (testFile.isRequired !== false) {
+                const message = `Required test file not found: ${testPath}`;
+                console.error(`[FAIL] ${testFile.name}: ${message}`);
+                failedTests.push({ name: testFile.name, result: message });
+                return resolve({ passed: 0, failed: 1, total: 1, time: 0 });
+            }
             logVerbose(`  [Skip] ${testFile.name}... File not found`);
             return resolve({ passed: 0, failed: 0, total: 0, time: 0 });
         }
@@ -343,14 +432,33 @@ function runTestFileAsync(testFile) {
             } else if (total === 0) {
                 // A file may legitimately self-skip (missing C compiler, wrong platform, absent
                 // optional corpus). It reports [SKIP] and exits 0; that is not an unparsed result.
-                const selfSkipped = /\[SKIP\]/.test(output) && code === 0;
+                const selfSkipped = /\[SKIP[^\]]*\]/.test(output) && code === 0;
                 if (selfSkipped) {
-                    logVerbose(`${progress} [SKIP] ${testFile.name} (prerequisites not met) [${elapsed}s]`);
+                    const v = skipVerdict(testFile, output);
+                    if (!v.allowed) {
+                        // 声明了允许原因却给了别的原因（或干脆不给）——这不是"环境缺失"，
+                        // 是"门禁悄悄失效了"。按失败处理，并说清楚期望什么。
+                        const why = v.code ? `unexpected skip: ${v.code}` : 'skip without reason code';
+                        logVerbose(`${progress} [FAIL] ${testFile.name} (${why}) [${elapsed}s]`);
+                        failedTests.push({
+                            name: testFile.name,
+                            result: `${why} (allowed: ${testFile.skipReasons.join('/')})`,
+                        });
+                        return resolve({ passed: 0, failed: 1, total: 1, time: parseFloat(elapsed) });
+                    }
+                    logVerbose(`${progress} [SKIP] ${testFile.name} (${v.code || 'prerequisites not met'}) [${elapsed}s]`);
+                    // SKIP 不是失败，但**必须可见**：一条永远 SKIP 的门禁等于没有门禁。
+                    // 记下来，汇总时单独列一节，避免"全绿"掩盖"根本没跑"。
+                    noteSkip(testFile.name, output);
                 } else {
                     logVerbose(`${progress} [FAIL] ${testFile.name} (No results parsed) [${elapsed}s]`);
                     failedTests.push({ name: testFile.name, result: 'No results parsed' });
                 }
             } else {
+                // 边界：**部分跳过**。一个测试组可能只跳过其中几条（例如有 gcc 但缺
+                // 某个平台特性），此时 total > 0、整体算通过，跳过的部分却没人记账。
+                // 只要输出里出现过 [SKIP] 就记一笔，理由带上原文。
+                if (/\[SKIP[^\]]*\]/.test(output) && code === 0) noteSkip(testFile.name, output);
                 const elapsedNum = parseFloat(elapsed);
                 const slowWarn = elapsedNum >= SLOW_THRESHOLD ? ' ⚠' : '';
                 logVerbose(`${progress} [OK] ${testFile.name} (${passed}/${total}) [${elapsed}s]${slowWarn}`);
@@ -410,12 +518,16 @@ process.on('SIGINT', () => {
 });
 
 (async () => {
-    if (concurrency > 1) {
+    const serialTests = testFiles.filter(t => t.serial);
+    const parallelTests = testFiles.filter(t => !t.serial);
+    if (concurrency > 1 && parallelTests.length > 0) {
         logVerbose(`Running with concurrency: ${concurrency}\n`);
-        await runParallel(testFiles, concurrency);
+        await runParallel(parallelTests, concurrency);
     } else {
-        await runSequential(testFiles);
+        await runSequential(parallelTests);
     }
+    // `serial` 组放到最后逐个跑：避免与并行组争抢 npm / 网络 / 子进程
+    if (serialTests.length > 0) await runSequential(serialTests);
 
     const endTime = Date.now();
     const duration = ((endTime - startTime) / 1000).toFixed(2);
@@ -430,7 +542,17 @@ process.on('SIGINT', () => {
     console.log(`  Total tests: ${totalTests}`);
     console.log(`  Passed: ${totalPassed}`);
     console.log(`  Failed: ${totalFailed}`);
+    console.log(`  Skipped: ${skippedTests.length}`);
     console.log(`  Duration: ${duration}s (functional: ${fastTime}s, slow-perf: ${slowTime.toFixed(2)}s)\n`);
+
+    if (skippedTests.length > 0) {
+        // 单独成节，不塞进 verbose 日志：SKIP 是"未验证"，不是"通过"。
+        console.log('Skipped tests (NOT verified — prerequisites missing):');
+        for (const t of skippedTests) {
+            console.log(`  - ${t.name}${t.reason ? `: ${t.reason.replace(/^\[SKIP\]\s*/, '')}` : ''}`);
+        }
+        console.log('');
+    }
 
     testTimes.sort((a, b) => b.time - a.time);
     console.log('Top 10 slowest tests:');

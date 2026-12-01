@@ -42,10 +42,60 @@
 | **B. 用 `clc.seed` 生成 C → 编译 → 得到编译器** | ✅ **可用 + 达到自举不动点**：重建出的编译器 **13/13 程序与签入编译器 stdout 逐字节一致**，且自举链在第 4 代**逐字节收敛** |
 | **C. 用 TS CLC（`--compile-c`）直接编 `clc_cli_full.seed` → 编译** | ✅ **可用**：**18/18 可比较程序与签入编译器 stdout 逐字节一致** |
 
-> ⚠️ **`selfhost/clc/clc_cli.exe` 不被 git 跟踪**（本地构建产物）。改动 CLC 的代码生成后
-> 必须重建它，否则路径 A 的 `C-eq` 与冒烟测试的定点项会退化（后者是**静默 SKIP**，默认模式看不出来）。
-> 重建步骤与两个"静默掩盖问题"的实例见 [CLC_CODEGEN_FIXES.md](./CLC_CODEGEN_FIXES.md) §11。
-> 判断自举是否真的健康请用 `SEED_CLC_BOOTSTRAP_STRICT=1`。
+> ⚠️ **`selfhost/clc/clc_cli.exe` 不被 git 跟踪**（本地构建产物，`.gitignore` 的 `*.exe`）。
+> 改动 CLC 的代码生成后必须重建它，否则路径 A 的 `C-eq` 会退化。
+> 重建步骤见 [CLC_CODEGEN_FIXES.md](./CLC_CODEGEN_FIXES.md) §11。
+> 2026-12-02 起 **哈希不一致默认就是 FAIL**（不再静默 SKIP），报错信息会直接给出重建命令。
+> 2026-12-02 实测：`SEED_CLC_BOOTSTRAP_STRICT=1 node tests/bootstrap/test-clc-bootstrap.js`
+> → **9 passed, 0 failed, 0 skipped**（此前是 8 passed / 1 skipped——不动点用例一直被 SKIP）。
+
+### 1.1 🚨 这条门禁曾经「结构上不可能失败」（2026-12-02 修正）
+
+上一轮修完超时后有个更根本的问题被翻出来：**为什么自举链从来不会自动报红？**
+排查结果是四层叠加，每一层单独就足以让它永远绿：
+
+| 层 | 位置 | 后果 |
+|---|---|---|
+| L1 | `.gitignore:21: *.exe` | `selfhost/clc/clc_cli.exe` 从不入库 → CI 干净检出**永远拿不到 stage0** → 必然 `CLC prerequisites -> SKIP` |
+| L2 | `test-clc-bootstrap.js` 的 `if (h1 !== h2) return 'SKIP'` | 除非手动设 `SEED_CLC_BOOTSTRAP_STRICT=1`，否则哈希不一致**静默降级** |
+| L3 | `test-suite.js` 把 `[SKIP]` + exit 0 视为「非失败」 | SKIP 既不进 passed 也不进 failed，汇总里连数字都没有 |
+| L4 | 该用例 `tier: TIER_FULL` 且**没有 `timeout` 字段** | 默认 `npm test` 不跑它；`--full` 里又会撞上 120s 默认超时被**误杀成 Timeout**（真实耗时 ~270s） |
+
+也就是说：**它在 CI 里跑不到，跑到了也会超时，不超时也会静默 SKIP，SKIP 还被当成通过。**
+静默降级比没有门禁更糟——它会让人以为已经验过了。
+
+修正（四条一起改，缺一条仍然会漏）：
+
+1. **零二进制依赖的新门禁** `tools/verify-clc-fixedpoint.js`：不读任何签入二进制，
+   从 `dist/cli.js --compile-c` 重建 stage0 再迭代到逐字节收敛。套件入口
+   `tests/bootstrap/test-clc-fixedpoint.js`（`tier: TIER_FULL`，`serial`，`timeout: 1800`）。
+   CI 的 `native-full` job 因此**真的会跑**这条链。
+2. `test-clc-bootstrap.js` 的哈希不一致改为 `throw`（含重建命令的报错）。
+3. `test-clc-bootstrap.js` 在套件里补 `timeout: 1800`（原 120s 必然超时）、`serial: true`。
+4. `test-suite.js` 汇总新增 `Skipped:` 计数与**单独的 Skipped 清单**——SKIP 仍然不算失败
+   （没有 C 编译器的机器要能跑测试），但**必须可见**。
+
+实测（零依赖，`--from-source`，9m40s）：
+
+```
+TS CLC 编种子 -> s0.c                 ok   5.8s
+gcc 构建 s0.exe                       ok   4.5s
+gen 1: 编译种子 -> g1.c                ok   179.3s
+gen 2: 编译种子 -> g2.c                ok   178.0s
+gen 3: 编译种子 -> g3.c                ok   199.3s
+★ 不动点：g2.c == g3.c（484909 字节，逐字节相同）
+各代 C 大小: 484480 -> 484909 -> 484909
+[PASS] 自举不动点（从源码重建，不依赖任何签入二进制）
+```
+
+> 为什么从源码要 3 代、而用签入 exe 只要 2 代：s0 是 **TS CLC** 的产物（全装箱 `SlValue`），
+> 它的代码生成与种子编译器不同，所以 `g1 != g2`；收敛判据是「**存在相邻两代逐字节相同**」，
+> 与从哪一代起步无关。
+>
+> ⚠️ **尚未在 Linux 上实跑过**：以上数据来自 Windows + MSYS2 gcc。工具已改用
+> `resolveGcc()`（原写法 `findDefaultMingwGcc()` 在非 Windows 上恒为 null，会让工具在
+> ubuntu CI 上直接 FATAL），`sl_runtime.h` 的 Windows 依赖都在 `#ifdef _WIN32` 里，
+> 但 CI 首次运行仍需盯一次——**如果它红了，先分清是「平台假设」还是「真的不收敛」**。
 
 > 完整记录见 [CLC_TYPE_ANNOTATIONS.md](./CLC_TYPE_ANNOTATIONS.md) §43–§47。复现：
 > `npm run verify:clc-seed -- --chain 8`（路径 B：**13/13 PASS + 不动点 PASS**）、
@@ -53,7 +103,48 @@
 > `node tools/clc-bootstrap-acceptance.js`（路径 A，**20/20 PASS**）。
 >
 > 关于路径 B 的准确形态：`clc.seed` **不是** CLI 编译器（输入/输出路径写死），
-> 真实链路是 `clc.seed →(签入编译器) seedRunner →(固定读 full seed) 完整编译器的 C → gcc → stageB`。
+> 真实链路是 `clc.seed →(stage0) seedRunner →(固定读 full seed) 完整编译器的 C → gcc → stageB`。
+
+### 1.2 路径 B 也不再依赖签入二进制（2026-12-02）
+
+同一次排查发现路径 B 是**同一种病**：`tools/clc-seed-bootstrap.js` 把 stage0 写死成
+`selfhost/clc/clc_cli.exe`，而它被 `*.exe` 忽略 —— CI 干净检出永远没有，于是路径 B
+**从来不在 CI 里跑**（不是跳过，是根本没注册）。
+
+现在 stage0 有三种来源：
+
+```
+--stage0=auto    有签入 exe 就用，没有就从源码重建（默认）
+--stage0=signed  强制签入 exe，缺失直接报错（给出改用 source 的提示）
+--stage0=source  强制从源码重建
+```
+
+「从源码重建」= `dist/cli.js clc_cli_full.seed --compile-c -o stage0.c` → gcc → stage0.exe，
+就是路径 C 已经验证过的那一步（约 10s）。产物是**完整 CLI 编译器**，接口与签入 exe
+相同（`<in> <out>`），所以后面整条链路一行没改。
+
+> 为什么不用更短的「TS CLC 直编 `clc.seed`」：那条也能成（实测产出 587KB C、退出码 0），
+> 但 `--compile-c` 会顺带**运行**产物，而 `clc.seed` 的产物要跑满 180s 编完整种子
+> （被 30s 超时打断），且它按写死的相对路径往 cwd 写文件。副作用比省下的那一步更贵。
+
+**两种 stage0 证明的东西不同，结论文会写明参照是谁**（这条别再混读）：
+
+| stage0 | 结论含义 |
+|---|---|
+| 签入 exe | `clc.seed` 重建的编译器与**签入编译器**一致（同一血脉两代对比） |
+| 源码 stage0 | `clc.seed` 重建的编译器与 **TS CLC** 一致（自举 codegen vs TS codegen） |
+
+实测（两种都 13/13）：
+
+```
+--stage0=source  → stage0 = TS CLC 从源码重建（零签入二进制）
+                   13 用例 stdout 全同，4m57s
+默认（签入 exe）  → 13 用例 stdout 全同，4m59s
+```
+
+已注册进套件：`CLC Path B (clc.seed rebuild)`（`TIER_FULL` / `serial` / `timeout: 1800`），
+CI 的 `native-full` 因此覆盖了这条路径。
+
 > 工具会在临时 cwd 里运行 `seedRunner`，不会污染仓库。
 
 **结论：路径 A / B / C 三条都能产出行为正确的编译器，且与签入编译器一致；
@@ -61,24 +152,76 @@
 
 ```
 === 自举链（stageB 再编 clc_cli_full.seed） ===
-  gen 2: C=227308  gcc=ok  fixed-point=no
-  gen 3: C=226951  gcc=ok  fixed-point=no
-  gen 4: C=226951  gcc=ok  fixed-point=YES
-  -> 达到不动点（本代生成的 C 与上一代逐字节相同）
+  gen 2: C=484909  gcc=ok  fixed-point=no
+  gen 3: C=484909  gcc=ok  fixed-point=YES
+  -> 达到不动点（本代生成的 C 与上一代**逐字节相同**）
 --- 不动点编译器的行为验收（对签入编译器）---
   可对比 13 例，stdout 相同 13/13
 ```
 
 > `C=` 的数值随生成 C 的写法变化（例如把 `sl_v_and(a, b)` 展开成短路形式就会变大；
 > 逻辑运算符改用 GNU 语句表达式后又从 `C=210046` 涨到 `C=222554`，
-> match 模式补齐后到 `C=226951`），
+> match 模式补齐后到 `C=226951`，当前 **`C=484909`**），
 > **它不是基准**；判断只看 `fixed-point=YES`。
+
+> ⚠️ **超时要跟着种子大小走**。`-O0` 构建的编译器编完整种子（当前 **233KB**）实测
+> **179 / 178 / 199s**，签入编译器编同一份实测 **60s**。这两个数都曾超过工具里的默认超时
+> （链 300s、测试首步 30s），把健康代码树误报成 `ETIMEDOUT` / `FAIL`。
+> 已按实测值放宽：链 900s、测试首步 300s、自举编译 600s、gcc 300s、
+> 套件里三条自举用例各 1800s。**种子每长一次都要重核这几个数。**
+> **门禁报 FAIL 时先看是 `ETIMEDOUT` 还是真的语义差异。**
 
 > 达成这一点的关键是 `tools/clc/sl_runtime.h` 的 `sl_to_str` 缺陷：
 > 它对 **SL_INT / SL_DBL 返回 NULL**，而 `sl_v_add` 把 NULL 当字符串 `"null"` ——
 > 于是装箱路径下 `print("n=" + 5)` 输出 `n=null`，而 `clc.seed` 自己就是靠
 > "字符串 + 整数"拼生成代码的，第 4 代因此生成 `sl_v_arr_new_i64(null)` 并编译失败。
 > 详见 §47.1。
+
+### 1.3 第五层：`isRequired` 管不住"自己跳过"（2026-12-02）
+
+把前四层修完之后，还剩一个洞：`isRequired: true` **只保证文件存在**，
+而测试完全可以自己打印 `[SKIP]` 然后 `exit 0` —— 于是"必跑"变成一句空话。
+`isRequired` 在 SKIP 面前没有任何约束力。
+
+现在 SKIP 必须带**原因码**，用例可以声明允许哪些原因：
+
+```js
+// tests/test-suite.js
+{ name: 'CLC Fixed-Point (from source)', ..., skipReasons: ['no-gcc'] }
+```
+
+```
+[SKIP:no-gcc] 没有可用的 C 编译器     → 在名单内 → 记为 SKIP（汇总单独列出）
+[SKIP:weird]                          → 不在名单 → 记为 FAIL
+[SKIP]（没有原因码）                   → 声明了名单 → 记为 FAIL
+[SKIP:whatever]（用例未声明名单）      → 不约束，保持历史行为
+```
+
+为什么必须这样：CI 的 `native-full` 装了 gcc，所以"没有 gcc"这种跳过在 CI 里
+**不应该发生**；一旦发生，说明是别的东西坏了（`dist/` 没构建、脚本路径错了），
+那就该红。只留"环境确实缺失"这一种合法跳过。
+
+判定逻辑用四个假用例自证过（允许 / 原因不符 / 无原因 / 未声明）：
+
+```
+Passed: 0  Failed: 2  Skipped: 2
+Failed tests:
+  - B unexpected skip: unexpected skip: weird (allowed: no-gcc)
+  - C no reason code: skip without reason code (allowed: no-gcc)
+Skipped tests:
+  - A allowed skip: [SKIP:no-gcc]
+  - D undeclared: [SKIP:anything]
+```
+
+顺带修掉两个**参数边界**（都是"静默不跑"那一类）：
+
+- `--chain abc`：`Number('abc')` 是 NaN，`for (gen = 2; gen <= NaN + 1; ...)` 一次都不执行，
+  链没跑却照样打印 `[PASS] 自举链不动点`。现在直接 `[FATAL] --chain 需要正整数`。
+- `--max-gens=abc`：同样 NaN，报的是"NaN 代内未收敛"，把人往"代码生成不幂等"上带。
+
+超时边界也收紧了一处：两个套件 wrapper 的内部超时从 30min 改成 **25min**，
+比套件的 `timeout: 1800` 早 5 分钟——这样超时是**脚本自己**打印诊断，
+而不是被套件 kill 后日志里只剩一句 `Timeout`。
 
 ## 2. 什么是能工作的（路径 A）
 
@@ -244,7 +387,8 @@ for x in xs { print(x) }
 
 - **需要 CLC 功能时，三条路径都可用**（§1 附复现命令）：
   - 路径 A：直接使用签入的 `selfhost/clc/clc_cli.exe`；
-  - 路径 B：`npm run verify:clc-seed`（加 `--chain 8` 继续迭代到逐字节不动点并做行为验收）；
+  - 路径 B：`npm run verify:clc-seed`（加 `--chain 8` 继续迭代到逐字节不动点并做行为验收；
+    干净检出/CI 加 `--stage0=source`，见 §1.2）；
   - 路径 C：`npm run verify:clc-ts`（TS CLC 直编完整 seed 并构建验收）。
 - 若要修改 `selfhost/clc/*.seed`：改完用 `npm run verify:clc-seed` 做行为验收
   （工具在临时目录运行，不污染仓库）。注意 `npm run test:bootstrap` 的 10 个 smoke

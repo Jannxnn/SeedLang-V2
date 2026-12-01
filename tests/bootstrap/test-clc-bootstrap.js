@@ -10,7 +10,16 @@
  * 前提条件：需要 clc_cli.exe + gcc 可用。缺失则全部跳过不报错。
  *
  * 定点一致依赖「当前 exe」与 Full Seed 匹配；更新 compileToC 后请重新编译 selfhost/clc/clc_cli.exe。
- * SHA256 不一致时本项记为 SKIP（不算失败）；若要 CI 强制报错可设置 SEED_CLC_BOOTSTRAP_STRICT=1。
+ *
+ * ⚠️ 2026-12-02 修正：哈希不一致**默认就是 FAIL**，不再静默 SKIP。
+ * 旧行为（`return 'SKIP'` 除非 SEED_CLC_BOOTSTRAP_STRICT=1）意味着这条门禁只有在
+ * 有人手动打开环境变量时才可能变红——而它同时又被 `*.exe` 的 gitignore 挡在 CI 之外，
+ * 于是「结构上不可能失败」。静默降级比没有门禁更糟：它会让人以为已经验过了。
+ * 想只验证「种子编译器自身收敛」而不依赖签入二进制，用
+ *   npm run verify:clc-fixedpoint -- --from-source
+ * 那条链从 TS CLC 重建 stage0，零二进制依赖，CI 跑的就是它。
+ *
+ * `SEED_CLC_BOOTSTRAP_STRICT=1` 仍保留，作用变成「把前置条件缺失的 SKIP 也当失败」。
  */
 const fs = require('fs');
 const path = require('path');
@@ -117,10 +126,19 @@ function gccBuildsHelloWorld(gccExe) {
 function runCmd(exe, args, opts) {
     try {
         // 显式 stdio（stdin  ignore）：默认三通道全管道在部分环境（ConPTY 沙箱）会 EBUSY
-        return execFileSync(exe, args, { env: GCC_ENV, stdio: ['ignore', 'pipe', 'pipe'], ...opts, encoding: 'utf8', timeout: 30000 });
+        return execFileSync(exe, args, { env: GCC_ENV, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30000, ...opts });
     } catch (e) {
-        return { error: e.stderr || e.message || String(e), ok: false };
+        return { error: e.stderr || e.stdout || e.message || String(e), ok: false, status: e.status };
     }
+}
+
+/** 把子进程失败原因带入断言，避免只剩「文件没生成」这种无诊断失败。 */
+function runOrThrow(exe, args, label, opts) {
+    const r = runCmd(exe, args, opts);
+    if (r && r.error) {
+        throw new Error(`${label} failed (exit ${r.status}): ${String(r.error).trim().slice(0, 1200)}`);
+    }
+    return r;
 }
 
 function test(name, fn) {
@@ -142,10 +160,18 @@ function test(name, fn) {
 function runAll() {
     const results = [];
 
-    const prerequisitesOK = fs.existsSync(CLC_CLI) && fs.existsSync(SEED_SOURCE) && !!findGcc();
-    if (!prerequisitesOK) {
+    /**
+     * 前置条件缺失时带**原因码**跳过。套件里这条用例声明了
+     * skipReasons: ['no-signed-exe', 'no-gcc'] —— 只有这两种原因允许跳过。
+     * 别的原因（例如种子文件丢了）会直接算失败：那不是环境差异，是检出坏了。
+     */
+    const missing = [];
+    if (!fs.existsSync(CLC_CLI)) missing.push('no-signed-exe');
+    if (!fs.existsSync(SEED_SOURCE)) missing.push('no-seed');
+    if (!findGcc()) missing.push('no-gcc');
+    if (missing.length > 0) {
         return {
-            results: [{ name: 'CLC prerequisites', ok: 'SKIP', ms: '0.0' }],
+            results: [{ name: 'CLC prerequisites', ok: 'SKIP', reason: missing[0], ms: '0.0' }],
             total: 0, passed: 0, failed: 0, skipped: 1,
         };
     }
@@ -154,7 +180,7 @@ function runAll() {
     GCC_ENV = envWithCompilerOnPath(gccExe);
     if (!gccBuildsHelloWorld(gccExe)) {
         return {
-            results: [{ name: `C compiler "${gccExe}" cannot build a hello-world`, ok: 'SKIP', ms: '0.0' }],
+            results: [{ name: `C compiler "${gccExe}" cannot build a hello-world`, ok: 'SKIP', reason: 'no-gcc', ms: '0.0' }],
             total: 0, passed: 0, failed: 0, skipped: 1,
         };
     }
@@ -177,7 +203,8 @@ function runAll() {
             const gccDir = path.dirname(gccExe);
             const env = { ...process.env, PATH: gccDir + (process.platform === 'win32' ? ';' : ':') + (process.env.PATH || '') };
             const args = ['-O0', '-g', ...incDirs.flatMap(d => ['-I', d]), cFile, '-o', exeFile, '-lm'];
-            return runCmd(gccExe, args, { env, cwd: tmpdir });
+            // 484KB 的 C 在 -O0 -g 下编译也会逼近 30s 默认超时，单独放宽。
+            return runCmd(gccExe, args, { env, cwd: tmpdir, timeout: 300000 });
         }
 
         // Test 1: Self-bootstrap fixed point
@@ -187,7 +214,9 @@ function runAll() {
             const seedSrc = seedSourceForExe(tmpdir);
 
             const boot1C = path.join(tmpdir, 'boot1.c');
-            runCmd(clcCli, [seedSrc, boot1C], { cwd: tmpdir });
+            // ⚠️ 签入编译器编 233KB 的完整种子实测 ~60s，超过 runCmd 的 30s 默认超时，
+            // 会被误判成回归。种子每长一次就要重新核这个数——这里给足 5 分钟。
+            runOrThrow(clcCli, [seedSrc, boot1C], 'clc_cli.exe -> boot1.c', { cwd: tmpdir, timeout: 300000 });
             if (!fs.existsSync(boot1C)) throw new Error('boot1.c not generated');
 
             const boot1Exe = path.join(tmpdir, 'boot1.exe');
@@ -196,16 +225,26 @@ function runAll() {
             if (!fs.existsSync(boot1Exe)) throw new Error('boot1.exe not generated');
 
             const boot2C = path.join(tmpdir, 'boot2.c');
-            runCmd(boot1Exe, [seedSrc, boot2C], { cwd: tmpdir });
+            // 自举编译是一轮完整 Seed 编译器跑整份 clc_cli_full.seed；30s 在慢机器上
+            // 会超时并被误判成语义回归。这里单独放宽，不能用通用命令超时。
+            // ⚠️ -O0 构建的编译器实测 ~176s，180s 太紧（并发负载下必然超），给 10 分钟。
+            runOrThrow(boot1Exe, [seedSrc, boot2C], 'boot1.exe -> boot2.c', { cwd: tmpdir, timeout: 600000 });
             if (!fs.existsSync(boot2C)) throw new Error('boot2.c not generated');
 
             const h1 = sha256(boot1C);
             const h2 = sha256(boot2C);
             if (h1 !== h2) {
-                if (process.env.SEED_CLC_BOOTSTRAP_STRICT === '1') {
-                    throw new Error(`SHA256 mismatch: ${h1.slice(0, 16)}... vs ${h2.slice(0, 16)}...`);
-                }
-                return 'SKIP';
+                // 两种成因必须区分开，否则用户只会看到一句无信息量的 hash 不等：
+                //   ① 签入的 clc_cli.exe 过期 —— 它编出的 boot1.c 与种子编译器自己的输出不同；
+                //   ② 种子编译器的代码生成不幂等（整数推断翻转 / 常量池顺序变化）。
+                // ① 占绝大多数，且重编 exe 就能修。
+                throw new Error(
+                    `SHA256 mismatch: ${h1.slice(0, 16)}... vs ${h2.slice(0, 16)}...\n` +
+                    `        ① 先重编签入编译器：node dist/cli.js selfhost/clc/clc_cli_full.seed --compile-c ` +
+                    `-o /tmp/clc.c && gcc -O0 /tmp/clc.c -o selfhost/clc/clc_cli.exe -I tools/clc -lm\n` +
+                    `        ② 仍不一致就是代码生成不幂等，用零依赖链定位：` +
+                    `npm run verify:clc-fixedpoint -- --from-source --keep`
+                );
             }
             return true;
         }));
@@ -241,8 +280,10 @@ function runAll() {
             if (!content.includes('return result;')) {
                 throw new Error('Missing proper return — regression to sl_null()');
             }
-            // Must NOT contain assignment to sl_null() on the expression line
-            if (/result = sl_null\(\)/.test(content)) {
+            // Must NOT contain assignment to sl_null() on the expression line.
+            // 注意断言要锚定**语句行首**：局部量声明 `SlValue result = sl_null();`
+            // 是必需的空值初始化（闭包捕获可能读到尚未赋值的局部量），不是回归。
+            if (/^\s*result = sl_null\(\)/m.test(content)) {
                 throw new Error('Found sl_null() assignment — integer inference regression');
             }
             return true;
@@ -368,14 +409,20 @@ function runAll() {
 
 function main() {
     const { results, total, passed, failed, skipped } = runAll();
+    const strict = process.env.SEED_CLC_BOOTSTRAP_STRICT === '1';
     console.log('\n=== CLC Self-Bootstrap Regression ===\n');
     for (const r of results) {
-        const status = r.ok === true ? 'OK' : r.ok === 'SKIP' ? 'SKIP' : 'FAIL';
+        // SKIP 必须带原因码（[SKIP:no-gcc]），套件据此判断这次跳过是否在允许范围内。
+        const status = r.ok === true ? 'OK' : r.ok === 'SKIP' ? `SKIP:${r.reason || 'unknown'}` : 'FAIL';
         console.log(`  [${status}] ${r.name} (${r.ms}ms)`);
     }
-    const status = failed > 0 ? 'FAIL' : 'OK';
-    console.log(`\n  Summary: ${passed} passed, ${failed} failed, ${skipped} skipped${failed > 0 ? ' — REGRESSION DETECTED' : ''}`);
-    if (failed > 0) process.exit(1);
+    const strictSkipFailed = strict && skipped > 0;
+    const status = failed > 0 || strictSkipFailed ? 'FAIL' : 'OK';
+    const reasons = [];
+    if (failed > 0) reasons.push('REGRESSION DETECTED');
+    if (strictSkipFailed) reasons.push('STRICT MODE: SKIP treated as FAIL');
+    console.log(`\n  Summary: ${passed} passed, ${failed} failed, ${skipped} skipped${reasons.length ? ' — ' + reasons.join(' / ') : ''}`);
+    if (failed > 0 || strictSkipFailed) process.exit(1);
     process.exit(0);
 }
 
