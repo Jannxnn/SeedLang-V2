@@ -185,5 +185,10 @@ tools/_native_abi_tmp-*/
 /build_out.txt
 # 测试生成的 C（与上面的 tests/*.c 同源，这里补递归版本）
 tests/**/*.c
+# 🚨 例外：fixtures/ 里是**手写**的 C 辅助文件，不是生成物。
+# 不加这条例外时 `tests/fixtures/c_native_abi_helper.c` 会被一并忽略，
+# 于是 C Native ABI 门禁在 CI 上必然报 "cc1: fatal error: ... No such file"——
+# 又一条"文件根本不存在却没人发现"的门禁。
+!tests/fixtures/**/*.c
 # seed_pptx 示例的生成产物（assets/ 里的素材入库，deck 本身不入库）
 examples/seed_pptx/*.pptx
