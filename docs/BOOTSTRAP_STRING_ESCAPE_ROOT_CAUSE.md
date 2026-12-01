@@ -131,14 +131,28 @@ node tools/clc-bootstrap-acceptance.js
 
 **未改动 `clc.seed`**：它是原文直通、自洽且正确的，也是签入 `clc_cli.exe` 的来源，动它会破坏该二进制的可追溯性。
 
-## 4. 仍未完成（不是本文的修复范围）
+## 4. 原先的阻塞点（2026-12-02 复查：B、C 均已解决）
 
-| # | 阻塞点 | 现状 |
+> **本节已过期。** 下面 B / C 两条当时记为"仍未完成"，复查时实测都已消失；
+> 真正让 `npm run verify:clc-seed -- --chain N` 报 FAIL 的是**工具超时**，不是自举缺陷。
+> 现状见 [BOOTSTRAP_STATUS.md](./BOOTSTRAP_STATUS.md) §1 与 §46 of
+> [CLC_TYPE_ANNOTATIONS.md](./CLC_TYPE_ANNOTATIONS.md)。
+
+| # | 当时记的阻塞点 | 复查结论（2026-12-02） |
 |---|---|---|
-| B | **整数推断不幂等** | `b3.c` vs `b4.c` 有 43 处 hunks 纯属 `SlValue x` ↔ `long long x` 漂移；`inferIntTypes/gIntVars/gIntArrays` 是整程序启发式，编译自己时每代会翻转判断，因此**没有不动点**（`b2.c != b3.c != b4.c`） |
-| B' | 上一条的**症状** | 第 4 代出现 `pTokens = sl_v_arr_new_i64(null);` → `error: 'null' undeclared`。推断翻转导致容量参数没被赋成数字 |
-| C | seed **解析器不认标注** | `clc_cli_full.seed` 里已有 22 处 `: any` / `[any]`，但由它构建的编译器报 `expected IDENT got COLON`。所以「喂 exe」仍需 `tools/strip-type-annotations.js` 桥接，严格意义上还不是自举 |
-| D | TS CLC 路径 | 570 个 gcc 报错，其中**只有 12 个是硬错误**；其余 558 个是 `-Wint-conversion`（GCC 14+ 把它从警告提升为错误）。路径 A 的**全装箱 `SlValue` 产物是 gcc 零错误**的，说明「干净产物」这个标准要靠保守装箱达到 |
+| B | **整数推断不幂等**：`b3.c` vs `b4.c` 有 43 处 `SlValue x` ↔ `long long x` 漂移，`b2.c != b3.c != b4.c` | ✅ **已收敛**。实测 `gen1.c == gen2.c == gen3.c == gen4.c`（全部 484909 字节，`cmp` 逐字节相同）；官方工具 `--chain 5` 报 **gen 3 fixed-point=YES**，不动点编译器的行为验收 **13/13** |
+| B' | 上一条的症状：第 4 代出现 `pTokens = sl_v_arr_new_i64(null);` → `'null' undeclared` | ✅ 不再出现 |
+| C | seed **解析器不认标注**：`clc_cli_full.seed` 里有 `: any`，由它构建的编译器报 `expected IDENT got COLON` | ✅ **已修复**。`clc_cli_full.seed` 的解析器里有 `skipTypeAnnotation()`（第 662 行起），当前种子含 **71 处**标注仍能被 stageB 直接编译；`tools/strip-type-annotations.js` 已不是必需桥接（测试里还留着，属冗余） |
+| D | TS CLC 路径 570 个 gcc 报错，只有 12 个是硬错误 | 未复查（不在本次范围） |
+
+**真正的失败原因（已修）**：`tools/clc-seed-bootstrap.js` 的链式迭代用默认 300s 超时，
+而 `-O0` 构建的编译器编 210KB 完整种子实测 **176s**，机器有并发负载时就超时，
+第 2 代被误判成 `ETIMEDOUT`。同理 `tests/bootstrap/test-clc-bootstrap.js` 里
+第一步（签入编译器编种子，实测 **60s**）用的是 30s 默认超时，必然失败。
+两处都已按实测值放宽（链 900s / 首步 300s / 自举编译 600s / gcc 300s）。
+
+**教训**：种子每长一次，这些"按当时的秒数"设的超时就会变成假失败。
+门禁报 FAIL 时先看错误是 `ETIMEDOUT` 还是真的语义差异——前者是工具问题。
 
 ## 5. 已知差异 / 未覆盖
 

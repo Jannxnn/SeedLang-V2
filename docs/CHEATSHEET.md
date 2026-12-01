@@ -103,6 +103,10 @@ Normative detail and terminology: [LANGUAGE_SPEC_REFACTOR_DRAFT.md §7.4](LANGUA
 | `replace(s old new)` | Replace | `replace("hi" "i" "ello")` |
 | `substring(s start end)` | Substring | `substring("hello" 0 3)` |
 
+> 字符串的 `len` / `charAt` / `substring` / `indexOf` / `.length` / `padStart` 都按
+> **UTF-16 code unit** 计数（与解释器/JS 一致），不是 UTF-8 字节。`substring` 省略
+> `end` 表示到末尾，显式负值按 0 处理（JS 语义）。
+
 ## Object Operations
 
 | Method | Description | Example |
@@ -215,6 +219,8 @@ flags = flags ^ 0b0001
 |----------|-------------|
 | `readFile(path)` | Read file |
 | `writeFile(path content)` | Write file |
+| `readFileBytes(path)` | Read any file as an array of 0..255 numbers（二进制读取） |
+| `writeFileBytes(path arr)` | Write an array of 0..255 numbers as raw bytes（二进制写出） |
 | `exists(path)` | Check exists |
 | `isFile(path)` | Is file |
 | `isDir(path)` | Is directory |
@@ -354,3 +360,6 @@ import "./lib.seed" { a, b }   // 只引入列出的名字
 4. **Logical operators use words**: `and or not` instead of `&& || !`
 5. **Length uses function**: `len(arr)` instead of `arr.length`
 6. **Commas cause errors in interpreter mode**: `,` triggers a LexerError; VM mode accepts commas as deprecated style. Always use spaces.
+7. **实参里「空格 + 括号」是下一个实参**：`f(a (b))` 表示调用 `f`、两个实参 `a` 与 `(b)`；只有 `(` **紧贴**前一个 token 才算调用（`f(a)`）。
+   例：`push(out (v >>> 8) & 255)` 往 `out` 推入 `(v >>> 8) & 255` 的结果，而不是把 `out` 当函数调用。
+8. **函数内赋值会写穿外层同名绑定**：`fn f() { y = 99 }` 改的是外层 `y`（JS 非严格模式语义）。要局部就写 `let y = 99`。

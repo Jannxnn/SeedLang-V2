@@ -8,6 +8,10 @@
 
 ## 1. 内置函数集比默认解释器窄（沙箱边界）
 
+### UUID
+
+01a20e4a-be58-761f-862e-9423dfb14e63
+
 VM 路径定位为受约束的执行环境（配合 `global_sanitizer`、`import_policy`、`execution_budget`），
 因此**不提供**一部分解释器侧内置。实测差异：
 
@@ -16,10 +20,13 @@ VM 路径定位为受约束的执行环境（配合 `global_sanitizer`、`import
 | `print`、数学、字符串、数组、对象、JSON 等 | ✅ | ✅ |
 | `time()`（毫秒时间戳） | ✅ | ✅ |
 | `timestamp()`（Unix 秒） | ✅ | ✅ |
-| `date()` | ✅ | ❌ 返回 `null` |
-| `readFile` / `writeFile` / `exists` / `listDir` | ✅ | ❌ 返回 `null` |
+| `date()` | ✅ | ✅ 2026-11-23 补齐（`builtins/extras.js`） |
+| `clamp()` / `has()` / `isMap()` / `replaceAll()` | ✅ | ✅ 2026-11-23 补齐 |
+| `readFile` / `writeFile` / `exists` / `listDir` | ✅ | ❌ 编译期报 `Undefined variable` |
 
-**实务影响**：`--vm` 下**脚本无法读写文件**。需要文件 IO 的脚本请走默认解释器路径。
+**实务影响**：`--vm` 下**脚本无法读写文件**（这是有意沙箱边界，不是遗漏）。
+需要文件 IO 的脚本请走默认解释器路径。2026-11-23 起，缺失内置不再静默返回 `null`，
+而是在**编译期**明确报 `Undefined variable`，拼错名字不会再伪装成"看起来正常的错误结果"。
 
 > `sleep(ms)` 现为**同步阻塞**（优先 `Atomics.wait`，不可用时忙等），两条路径一致。
 > 历史注记：它曾两条路径都不阻塞——解释器侧 `async`+`setTimeout` 而 AST 路径不 await，
@@ -44,7 +51,47 @@ VM 路径定位为受约束的执行环境（配合 `global_sanitizer`、`import
 **结论**：VM 在**紧算术循环**上有优势；在**数组下标密集**的负载上反而比 AST 解释器慢。
 因此**不要默认"用 VM 就更快"**。真正需要性能时应走 `--compile-c`。
 
+### VM vs 手写 JS 口径（2026-11-18 新增，`npm run bench:vm-vs-js`）
+
+#### UUID
+
+01a20e4a-be58-7291-8137-842270063c47
+
+此前所有 VM 数字都是 **VM 对解释器** 的比值；对手写 JS（原生 V8）的差距从未被测量。
+`bench/vm_vs_js.js` 用四个负载 × 四后端（手写 JS / `--compile` 产物 / `--vm` / 解释器）做同源对比，
+并断言四端输出一致（parity 门）。修复前后的 VM/手写JS 比值：
+
+| 负载 | 修复前 | 修复后 | 说明 |
+|---|---|---|---|
+| 标量循环 5M（全局累加） | 89.9× | **4.7×** | loop-JIT 复活后接近原生 |
+| MLP 数组密集 ~2M MAC | 210.9× | 185.7× | 循环上限是**全局变量**时编译器无法融合 LOOP_LT_GLOBAL，无 op 96 → 不命中 loop-JIT（待办） |
+| 对象属性密集 20 万次调用 | 386.3×（原为栈溢出崩溃） | 262.4× | 带副作用调用的循环被正确放弃（见下），走通用分派；待 propCache 等通用分派优化 |
+| fib(23) 递归 | 187.3× | 144.0× | 通用 CALL 路径；`jit.recordCall` 死簿记待清 |
+
+VM/解释器 同步变化：标量 0.19× → **0.01×**（快 100 倍）；其余 0.19-0.40× → 0.18-0.27×。
+
+**本轮修复的三个 bug**（详见 notes/vm-assessment.md）：
+1. **P0**：编译器 `_lastExprWasAssign` 跨语句残留——赋值语句后紧跟的 call 语句丢弃 POP 被吞，
+   循环里每次迭代泄漏 1 个操作数栈槽，约 3 万次调用后 `operand stack overflow` 崩溃。
+2. **P0**：`safeNewFunction` 两参签名丢弃第三个实参（真正的生成源码）——loop-JIT / 整程序 JIT /
+   super-FastPath 自诞生起生成的是 `function(g){ __b }` 垃圾函数，调用必抛，缓存打成 null，
+   **整个 JIT 层从未生效过**。改变参转发后该层首次真正运行。
+3. **loop-JIT 复活后暴露的两个正确性洞**（修后才敢开）：多语句/void leaf 函数体不能当表达式内联
+   （副作用被语句级 POP 静默吞掉）；push 增长的数组禁止预分配（三处 prealloc 站点统一门控）。
+
+**整程序 JIT（`_buildJitFastPath`）暂停启用**：救活后实测 `x = 1 / 0` 被静默算成 Infinity
+（算术发射未保留 runFast 的除零检查），语义保真度未经测试。恢复前需补三后端语义对照测试。
+
+**剩余差距的三个来源**（按杠杆排序）：
+- 循环上限是全局变量/表达式时无 op 96，不命中 loop-JIT（MLP 类主因）
+- 对象/方法访问在通用分派里每次分配包装闭包 + 10 路类型级联（`_propCache` 已存在未接线）
+- 通用 CALL 路径每次调用的 `jit.recordCall` 死簿记（产物从未被执行）
+
 ### 三条路径同负载对照（含 CLC）
+
+#### UUID
+
+01a20e4a-be58-7fdc-84f6-497faaf07a32
 
 `npm run bench:model-paths` 用**同一份源码、同一个负载**横向比较三条路径。
 下表为 16 次迭代（共 1.39 亿次 MAC）、扣除各自固定启动开销后的结果：
@@ -91,7 +138,7 @@ npm run diff:engines -- path/to/file.seed
 | `divergent` | 不属于任何已知差异，**应逐个确认是缺陷还是新差异** |
 | `known:builtin-gap` | VM 缺内置导致（如 `readFile` → 静默 `null`） |
 | `known:interp-builtin-gap` | 解释器缺内置（如 `sum`），VM 有 |
-| `known:undefined-leniency` | VM 对未定义名的宽松语义（**仅限 VM 明确不提供的名字**） |
+| `known:undefined-leniency` | 历史分类：VM 对未定义名宽松。2026-11-23 起 VM 也编译期报错，此类仅剩 VM 有意不提供的文件 IO 内置 |
 | `known:interp-depth-limit` | 解释器递归过深崩，VM 正常 |
 | `known:module-gap` | 脚本依赖 `win32.*`，解释器无此命名空间 |
 | `known:import-binding` | **文件 import 的绑定口径不同**（见下） |
@@ -100,6 +147,10 @@ npm run diff:engines -- path/to/file.seed
 | `timeout` | 某一侧超时 |
 
 #### `known:import-binding`：普通 `import "x"` 的绑定口径 —— **已统一（2026-10-15）**
+
+##### UUID
+
+01a20e4a-be58-7d3a-bf2b-4a69724dabe1
 
 三方口径现在一致（`import "./lib.seed"`，lib 里定义 `fn greet`，随后直接 `greet("x")`）：
 
@@ -145,42 +196,42 @@ npm run diff:engines -- path/to/file.seed
 > 该缺陷对**任何多层模型结构**都是致命的，现已修复并有回归测试守住 —— 它正是这类
 > 跨路径对照能抓到的缺陷类型。
 
-### ⚠️ 最大的语义差异：未定义全局名不会报错
+### 未定义全局名：2026-11-23 起编译期报错（原为静默 null）
 
-这是最容易踩的一条，且**它是静默的**：
+#### UUID
 
-| 写法 | 默认解释器 | `--vm` |
+01a20e4a-be58-7f5c-99d9-cbb8d0d4f642
+
+**已修复**。此前 VM 对未定义名静默返回 `null`，拼错名字会伪装成"看起来正常的错误结果"。
+现在编译期从 AST 找"读取了但从未写入、也不是内置/模块/host 注入"的名字，直接报错：
+
+| 写法 | 默认解释器 | `--vm`（现在） |
 |---|---|---|
-| 读取未定义变量 | 报 `Undefined variable: <name>` 并停止 | 得到 `null`，继续执行 |
-| 调用未定义函数 | 报 `Undefined variable: <name>` 并停止 | 得到 `null`，继续执行 |
+| 读取未定义变量 | 报 `Undefined variable: <name>` 并停止 | 编译期报同样的错 |
+| 调用未定义函数 | 报 `Undefined variable: <name>` 并停止 | 编译期报同样的错 |
 
-实测对照：
+实测对照（`r = parallelMap(xs, ...)` 中 `parallelMap` 并不存在）：
+两引擎现在都报 `Undefined variable: parallelMap`，不再有"VM 静默出 0"的分歧。
 
-```seedlang
-r = parallelMap(xs, (x) => x * 2)   // 该名字并不存在
-print(len(r))
-```
+**实现边界（供维护者参考）**：
 
-- 解释器：`Undefined variable: parallelMap`
-- `--vm`：输出 `len=0`（静默给出空数组）
+- 检查在 `src/runtime/vm/undefined_globals.js`，由 `run_bytecode_resolution.js`
+  与 `run_async_resolution.js` 在**编译之后**调用。必须在编译后：
+  `import "<文件>"` 会在编译期内联，被导入模块的顶层定义此时才进入 `compiler.globalVars`。
+- 合法集合 = AST 中写入/声明的名字 ∪ `compiler.globalVars` ∪ VM 的
+  `builtins`/`modules`/`globals`。**必须同时取三者**：`vm.reset()` 会清空 `globals`，
+  只取它会把 `len`/`push` 误报成未定义（实测 regression 套件）。
+- 这是**宽松**检查（不做作用域精确分析）：名字只要在任意作用域被赋值过就算已定义。
+  目的是抓拼写错误，不实现 TDZ / 块级作用域规则。
+- 关闭开关：`new SeedLangVM({ strictUndefined: false })`。关闭后恢复旧的静默 `null` 语义。
+- 历史根因（仍存在于执行层，被编译期检查挡在前面）：`run_entry.js` / `run_full.js`
+  在每次执行前把全局槽位预填 `null`，执行期无法区分"显式写了 null"与"名字不存在"：
 
-**实务影响**：在 `--vm` 下**拼错名字不会报错，只会得到 `null`**，进而 `len()` 得 0、
-算术得 0、条件判断恒假。对 AI 生成或跨路径复用的脚本，这会把"错误"变成"看起来正常的错误结果"。
-**建议：先用默认解释器跑一遍，确认无 `Undefined variable` 后再切 `--vm`。**
+  ```js
+  for (let i = 0; i < varsLen; i++) globalVals[i] = null;
+  ```
 
-**机制（供想动手改的人参考）**：这不是"某处忘了检查"，而是 VM 的**初始化策略**决定的——
-`run_entry.js` 与 `run_full.js` 在每次执行前会把**所有全局槽位预填为 `null`**：
-
-```js
-for (let i = 0; i < varsLen; i++) globalVals[i] = null;
-```
-
-于是 `globals[name]` 对"从未赋值的名字"返回的是 `null` 而非 `undefined`，
-**VM 内部无法区分"用户写了 null"与"这个名字根本不存在"**（实测 `globals.noSuchVar` 存在且值为 `null`）。
-
-因此想加"严格模式"并不是补一个 `if (v === undefined)` 判断就能完成的：
-需要额外记录哪些全局**在本次执行中被真正赋值过**（例如为全局声明增加一个 opcode 来登记），
-属于会触及 `run_entry` / `run_full` / `run_fast` / `compiler` 的语义改动，而非开关级改动。
+  所以严格检查放在编译期，而不是执行期加 `if (v === undefined)`（那判断永远不成立）。
 
 上述 `parallel*` 名字是**早期文档遗留的全局形式，实际不存在**；真正的并行 API 是模块形式
 （`import parallel as p` → `p.map` / `p.filter` / `p.reduce` / `p.all` / `p.any` / `p.race` / `p.spawn`）。
@@ -192,12 +243,20 @@ for (let i = 0; i < varsLen; i++) globalVals[i] = null;
 
 ## 4. 什么时候该用 `--vm`
 
+### UUID
+
+01a20e4a-be58-7bf4-884b-b31ce8b36370
+
 - **适合**：想对照"同一语义、两套实现"来读代码/做教学；跑以算术为主、不碰文件的小程序。
 - **不适合**：需要文件 IO 的脚本；数组/下标密集的计算；需要绝对性能的场景（用 `--compile-c`）。
 - **别混淆**：`--vm` ≠ 「本语言的 JIT」；`src/jit/` 是解释执行路径上的分层优化，
   `src/runtime/vm/jit_*.js` 是 VM 路径上的热点内联，两者都不生成机器码。
 
 ## 5. 已知仍未覆盖
+
+### UUID
+
+01a20e4a-be58-7ead-b906-9d9088725df4
 
 - 公开树内**没有** VM 专项回归语料（`tests/seed/vm/`、字节码快照等已移除，见 `.gitignore`）；
   因此本文的结论基于**跨路径对照测试**，不是 VM 自身的完整回归套件。

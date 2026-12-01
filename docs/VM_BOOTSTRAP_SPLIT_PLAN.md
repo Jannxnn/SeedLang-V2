@@ -133,9 +133,31 @@
 - **公开仓库**：字节码快照目录与 VM 专项单元测试 / `tests/seed/vm` 语料已移除（闭源维护）；开源侧不再跑对应 `test-suite` 条目。
 - 当前进度：`compiler` 已在 `vm/compiler.js` 中独立存在，vm.js 仅保留导入传递
 
-4. Phase 4
+4. Phase 4（已启动）
 - 逐步将模块替换为 SeedLang 版本（先 builtins，再 compiler，最后 core）
 - 每次替换都跑 `tests/test-suite.js` + `bench/run.js`
+- 当前进度：首个 builtin `clamp` 已用 SeedLang 实现并接入 VM：
+  - 源码 `selfhost/vm/clamp.seed`（`clampSeed`），非 JS 实现；
+  - 桥接 `src/runtime/vm/builtins/seed_builtins.js`：SeedLang → `compileToJS` → JS 函数 → VM builtin ABI(args[])；
+  - 装配 `src/runtime/vm/builtins/bootstrap_wiring.js`：开关 `SEED_VM_SEED_BUILTINS=clamp|all` 时用 SeedLang 版覆盖同名 JS 版；
+  - 门禁 `npm run verify:vm-seed-builtins`：7 组边界值 JS 版 / SeedLang 版 / 期望三方一致，并校验 seed 文件确实被加载；
+  - 坐实实验：改 seed 源码注入 +1000，VM 输出随之改变；改回恢复 —— 证明调用真由 SeedLang 源码驱动。
+- 当前进度：从单函数扩展到**多函数共存**，REGISTRY 驱动、按名加载：
+  - `selfhost/vm/clamp.seed`（替换已有 JS builtin，arity 3）
+  - `selfhost/vm/sign.seed`（全新 builtin，arity 1，符号函数）
+  - `selfhost/vm/hypot.seed`（全新 builtin，arity 2，`sqrt(a²+b²)`）
+  - `seed_builtins.js` 的 `REGISTRY` 表登记 `{file, fn, arity}`，`createSeedBuiltins()` 按 `SEED_VM_SEED_BUILTINS` 逗号列表逐个编译并缓存，arity 不符的实参补 0 后按位传参；
+  - 门禁升级到 **30 项**：直接经桥接层比对原始返回值（避开 print 显示归一），覆盖 `clamp/sign/hypot` 的常规值、`NaN`、`±Infinity`、`-0`，并含 VM 端到端脚本与"默认关闭则 sign 未定义"的 opt-in 反证。
+- 语义口径教训（重要）：JS 版数值 builtin 大量使用 `Number(x) || 0`，会把 `NaN` 归一成 `0`；SeedLang 里 `x + 0.0` **保留 NaN**，直接照抄会分叉。凡是替换这类 builtin，seed 源码必须先 `isNaN(x)` 显式归一，再参与比较。`clamp(NaN,0,10)` 就是被这条咬到的第一个反例。
+- 当前进度：**批量化到 15 个 builtin / 6 个 seed 文件**。桥接层从「一个文件一个函数」升级为 REGISTRY 描述 ABI：
+  - 新增 `math_basic.seed`（abs/pow/sqrt/atan2/sin/cos）、`math_log.seed`（log/log2/log10/exp）、`sum_avg.seed`（sum/avg）；
+  - `REGISTRY` 项增加 `params`（`'raw' | 'num' | 'array'`）与 `defaults`（如 log 家族缺省 **1** 而非 0），编译结果按文件缓存，一份 seed 导出多个函数只编译一次；
+  - `sum_avg.seed` 首次在种子里用 `for i in range(0, len(arr))` + 下标访问，不再只是公式包装；`Number()/isNaN()` 仅作 VM 值到 SeedLang number 的 ABI 归一；
+  - 门禁升级到 **118 项**：每条 JS 参考逐字抄自被替换的 JS builtin（而非"标准数学定义"），覆盖 15 个函数、缺省参数、非数组入参、`NaN/±Infinity/-0`；含端到端脚本、6 个文件的编译日志、默认关闭的 opt-in 反证。
+  - 开销实测：默认关闭加载 0.72 ms；`all` 一次性编译 6 个文件 68.8 ms，之后缓存命中 0.004 ms。开关默认关闭，常规启动不受影响。
+- 刻意不替换 `floor`：`compileToJS` 把单参数 `floor(x)` 编译成 `(x | 0)`，负数时是截断而非 `Math.floor`（`floor(-1.5)` 会得 -1，JS 版是 -2）。在修好这条代码生成语义之前不能自举替换，否则必分叉。
+- 说明：这是自举能力验证，不是性能优化（SeedLang→JS 与 JS 版同速）。遵循强约束「先保持行为一致，再追求性能」。
+- 下一步（Phase 4 续）：继续把集合/字符串类 builtins SeedLang 化 → 再动 compiler（AST→bytecode 的 SeedLang 实现）→ 最后 core。每步都必须先有"JS 参考实现"作 oracle，再谈开关替换。
 
 ## 强约束
 

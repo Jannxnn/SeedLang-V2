@@ -8,6 +8,10 @@
 
 ## 1. 执行模型说明
 
+### UUID
+
+01a20e4a-be58-7079-b98c-e708190a11ac
+
 | 主张 | 现状 | 如何核对 |
 |------|------|-----------|
 | **原生 CLC**：Seed → C → 系统编译器 → 机器码 | `--compile-c`（可选 `--subsystem windows`） | `node dist/cli.js <file.seed> --compile-c [--subsystem windows] -o out.c` |
@@ -20,6 +24,10 @@
 
 ## 2. 与 GCC 分工（避免「全是语言」或「全是 GCC」）
 
+### UUID
+
+01a20e4a-be58-71bf-bb3e-7fa8f36cf80f
+
 | 主张 | 现状 | 如何核对 |
 |------|------|-----------|
 | 同一份生成 `.c`，**`-O0` vs `-O2`** 可量化后端贡献 | 脚本对比 median 帧时间 | `node bench/win32/ablate_gcc_o0_o2.js [examples/clc下的.seed]` |
@@ -28,6 +36,10 @@
 ---
 
 ## 3. Win32 / GDI 管线稳定性与 FPS
+
+### UUID
+
+01a20e4a-be58-7de7-a2d2-19cad229c4d8
 
 | 主张 | 现状 | 如何核对 |
 |------|------|-----------|
@@ -41,6 +53,10 @@
 
 ## 4. 算法与样本 workload（避免把 physics 全算在语言头上）
 
+### UUID
+
+01a20e4a-be58-78ea-b9a2-c2ae9e5710b8
+
 | 主张 | 现状 | 如何核对 |
 |------|------|-----------|
 | 演示里 **O(n²) 碰撞** 是刻意加压，非「粒子引擎上限」 | `NUM`、`collideResolve` 双重循环 | `examples/clc/win32_stress_sustained.seed`、`bench/win32/test*.seed` |
@@ -49,6 +65,10 @@
 ---
 
 ## 5. 与 C / Rust / Go「同算法对标」（可控变量）
+
+### UUID
+
+01a20e4a-be58-726d-bef9-9c2d7eecd6a9
 
 | 主张 | 现状 | 如何核对 |
 |------|------|-----------|
@@ -59,6 +79,10 @@
 
 ## 6. Profiling（perf / VTune 等）
 
+### UUID
+
+01a20e4a-be58-7b10-8f66-c304142d0f3a
+
 | 主张 | 现状 | 如何核对 |
 |------|------|-----------|
 | 原生 exe 可用采样剖析器 | Windows：`win32_stress_sustained.exe` 等 | VS Profiler / Intel VTune / 同类工具 attach |
@@ -67,6 +91,10 @@
 ---
 
 ## 7. 控制变量检查表（贴实验报告时可复制）
+
+### UUID
+
+01a20e4a-be58-79a3-bddd-2534e8aeca1f
 
 - [ ] **后端**：CLC 原生 / VM / JS（选一）  
 - [ ] **编译器**：gcc/clang 路径与版本（`gcc --version`）  
@@ -78,6 +106,10 @@
 ---
 
 ## 8. 维护约定
+
+### UUID
+
+01a20e4a-be58-77c7-a0f0-b1c2fba834d9
 
 - 新增基准：**在本文件追加一行**（主张 | 脚本路径 | 一句话结论）。  
 - README / 视频简介：**链接本文件**，避免口头口径漂移。

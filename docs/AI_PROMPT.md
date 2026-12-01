@@ -197,6 +197,10 @@ print("Value: " + toString(42))
 - `toFloat(value)` - To float
 - `toBool(value)` - To boolean
 
+### LLM (interpreter host only; NOT in VM / CLC)
+- `llmChat(url payload options)` - Chat with an LLM over HTTP (OpenAI-compatible shapes incl. local Ollama). Returns a Promise resolving to `{status ok body json}`. If the host pushed an `llm.chat` capability handler, the mock wins; otherwise falls back to built-in HTTP POST. Interpreter-only: from a plain CLI run a top-level call is fire-and-forget (bind the response in host JS, or use the sync door below).
+- `cap("llm.chat" url payload)` - Sync door: host-provided handler must return synchronously. Use this in pure-seed demos (`scratch/llm_chat_demo.seed` + `scratch/llm_demo_mock.js`).
+
 ---
 
 ## 🤖 AI Agent Runtime Functions
