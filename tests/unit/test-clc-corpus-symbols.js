@@ -302,10 +302,35 @@ if (process.env.SEED_CORPUS_CC === '1') {
                 // GUI 子系统编译才符合真实使用方式（--compile-c --subsystem windows）。
                 const src = fs.readFileSync(f, 'utf8');
                 const isGui = /\b(win32|gpu)\s*\./.test(src);
+                /**
+                 * GUI（Win32 / GPU）示例在非 Windows 上**没有可检查的意义**：
+                 * `sl_win32_*` / `sl_gpu_*` 的实现体是 `sl_win32_rt.c` / `sl_gpu_rt.c`，
+                 * 而它们的全局量（`sl_win32_fb_w` 等）只在 Windows 后端里定义。
+                 * 在 Linux 上 `-fsyntax-only` 会一路报 "undeclared / implicit declaration"，
+                 * 但这既不说明生成代码有问题，也不代表这些示例能在 Linux 上跑。
+                 * 跳过它们，别把平台差异记成语料缺陷。
+                 */
+                if (isGui && process.platform !== 'win32') continue;
                 fs.writeFileSync(cFile, cli.compileToC(src, { sourcePath: f, ...(isGui ? { clcSubsystem: 'windows' } : {}) }), 'utf8');
+                /**
+                 * 与真实构建路径同一组宽容参数（见 tools/verify-clc-fixedpoint.js 的 RELAX）。
+                 *
+                 * 注意 `-w` **压不住**这里的问题：GCC 14 起
+                 * `-Wincompatible-pointer-types` 与 `-Wimplicit-function-declaration`
+                 * 都是**错误**而非警告，必须用 `-Wno-error=` 降级。实测：
+                 *   无参数 → 5 条错误；只加 `-w` → 仍是 5 条；`-Wno-error=*` → 2 条。
+                 * 剩下 2 条是真正的代码生成缺陷（`sl_isNaN` 收到 `SlValue` 而形参是
+                 * `double`，与不动点门禁里 `sl_set_toArray` 那类"装箱值当标量/指针用"同源），
+                 * **不是参数问题，别再用参数去盖**。
+                 */
+                const RELAX = ['-w', '-Wno-int-conversion', '-Wno-incompatible-pointer-types',
+                    '-Wno-int-to-pointer-cast', '-Wno-pointer-to-int-cast',
+                    '-Wno-error=implicit-function-declaration',
+                    '-Wno-error=incompatible-pointer-types',
+                    '-Wno-error=int-conversion'];
                 // 显式 stdio（stdin ignore）+ 编译器目录入 PATH：否则沙箱里 EBUSY、
                 // MSYS2 上 cc1 静默失败，会把环境限制当成语料缺陷。
-                const r = spawnSync(ccPath, ['-fsyntax-only', '-I', ROOT, '-I', path.join(ROOT, 'tools', 'clc'), cFile], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'], env: envWithCompilerOnPath(ccPath) });
+                const r = spawnSync(ccPath, ['-fsyntax-only', ...RELAX, '-I', ROOT, '-I', path.join(ROOT, 'tools', 'clc'), cFile], { encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'], env: envWithCompilerOnPath(ccPath) });
                 if (r.status !== 0) {
                     const msg = ((r.stderr || '') + (r.stdout || '')).split('\n').filter((l) => /error/.test(l))[0] || 'unknown';
                     failures.push(`${path.relative(ROOT, f)}: ${msg.slice(0, 100)}`);

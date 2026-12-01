@@ -172,7 +172,7 @@ function buildAndRun(seedSource, tag) {
    * 生成代码本身就是按"POSIX 环境"写的（`<unistd.h>`、`strdup`），CLI 自己
    * 调 gcc 时也不加 `-std`。用例跟着这个假设走即可，不必假装能编成纯 ISO C。
    */
-  const compile = spawnSync(GCC, ['-std=gnu99', '-O0', '-o', exePath, cPath, fixture], {
+  const compile = spawnSync(GCC, ['-std=gnu99', '-O0', '-o', exePath, cPath, fixture, '-lm'], {
     encoding: 'utf8',
     timeout: 120000,
     env: GCC_ENV,
