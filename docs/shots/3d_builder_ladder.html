@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASHEN GRID 软件光栅：五步修复阶梯</title>
+<style>
+  :root {
+    --bg: #0e0f12;
+    --panel: #16181d;
+    --line: #262a31;
+    --txt: #dfe2e6;
+    --dim: #8b9199;
+    --warm: #d8a76a;
+    --red: #c4564a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 40px 24px 64px;
+    background: var(--bg); color: var(--txt);
+    font: 15px/1.7 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 1060px; margin: 0 auto; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0 0 6px; letter-spacing: .3px; }
+  .sub { color: var(--dim); font-size: 13px; margin: 0 0 28px; }
+  .sub code { color: var(--warm); font-size: 12.5px; }
+  .overview { margin: 0 0 36px; }
+  .overview img { width: 100%; display: block; border: 1px solid var(--line); }
+  .overview figcaption { color: var(--dim); font-size: 12.5px; margin-top: 8px; }
+
+  .step {
+    display: grid; grid-template-columns: 400px 1fr; gap: 24px;
+    align-items: start;
+    padding: 22px 0; border-top: 1px solid var(--line);
+  }
+  .step img { width: 100%; display: block; border: 1px solid var(--line); }
+  .num {
+    display: inline-block; min-width: 22px; height: 22px; line-height: 22px;
+    text-align: center; font-size: 12px; font-weight: 700;
+    background: var(--warm); color: #14100a; border-radius: 3px;
+    margin-right: 10px; vertical-align: 2px;
+  }
+  .step h2 { font-size: 16px; font-weight: 600; margin: 0 0 10px; }
+  .kv { margin: 0 0 8px; font-size: 14px; }
+  .kv b { color: var(--dim); font-weight: 500; display: inline-block; width: 40px; }
+  .cause { color: var(--warm); }
+  .fix { color: #7fae8a; }
+  code {
+    font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px;
+    background: #1c1f26; padding: 1px 5px; border-radius: 3px; color: #cfd4da;
+  }
+  .note {
+    margin-top: 34px; padding: 16px 18px; border-left: 2px solid var(--red);
+    background: #17130f; color: #c9bda9; font-size: 13.5px;
+  }
+  @media (max-width: 820px) {
+    .step { grid-template-columns: 1fr; gap: 14px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1>ASHEN GRID 软件光栅：五步修复阶梯</h1>
+  <p class="sub">
+    <code>examples/clc/win32_3d_builder.seed</code>　640×480　
+    全部是真实帧，同一套环境变量（<code>SEED_WIN32_AUTOCLOSE=1</code> +
+    <code>SEED_WIN32_DUMP_BMP</code>，不带 <code>SEED_AUTO</code>），由 backbuffer 回读得到。
+  </p>
+
+  <figure class="overview">
+    <img src="3d_builder_ladder.png" alt="五步阶梯总览">
+    <figcaption>总览：从「什么都看不出来」到「结构、颜色、数量全对」。每一格只比前一格多修一处。</figcaption>
+  </figure>
+
+  <section class="step">
+    <img src="3d_builder_stage1.png" alt="第 1 步">
+    <div>
+      <h2><span class="num">1</span>五个缺陷同时在场</h2>
+      <p class="kv"><b>看到</b>满屏尖锐碎三角，黑色空洞成棋盘状，没有一座建筑，整幅偏褐。那道大米色斜面是<b>盆地的内壁</b>——相机在 12 米高，碗形边缘却抬到 21.7 米。</p>
+      <p class="kv"><b>根因</b><span class="cause">地形坡度参数</span> + <span class="cause">16.16 定点叉积溢出 int64</span> + <span class="cause">第二个三角形绕序相反</span> + <span class="cause">建筑坐标基错位</span> + <span class="cause">颜色通道互换</span>。</p>
+      <p class="kv"><b>状态</b>TRIS 1076　FPS 56　blocks 53</p>
+    </div>
+  </section>
+
+  <section class="step">
+    <img src="3d_builder_stage2.png" alt="第 2 步">
+    <div>
+      <h2><span class="num">2</span>地形连续了，建筑却是「平躺的薄片」</h2>
+      <p class="kv"><b>看到</b>地形完整、起伏可读，透视网格正常。但中间那道之字形棕带、几块蓝黄斑，就是全部建筑——只有顶面，趴在地上。</p>
+      <p class="kv"><b>根因</b><span class="cause"><code>sl_r3d_tri</code> 只接受正面积</span>（<code>area &gt; 0</code>）。凸体侧面的屏幕叉积实测为 −2.4e12，全部被丢弃；只剩顶面叠成一条带。</p>
+      <p class="kv"><b>改动</b><span class="fix">双向光栅</span>：<code>fabsf(area) &gt; 1e-9f</code>。背面剔除交给调用方的世界空间法线——屏幕绕序只说明顶点排列，不代表朝向。</p>
+      <p class="kv"><b>状态</b>TRIS 2614　FPS 59</p>
+    </div>
+  </section>
+
+  <section class="step">
+    <img src="3d_builder_stage3.png" alt="第 3 步">
+    <div>
+      <h2><span class="num">3</span>塔立起来了，但颜色全错</h2>
+      <p class="kv"><b>看到</b>建筑有体积了，侧面、顶面都在。可是塔身近黑、塔顶发蓝，整幅画只剩冷暖两极。</p>
+      <p class="kv"><b>根因</b><span class="cause"><code>ci()</code> 打包成 <code>0xAABBGGRR</code></span>，而帧缓冲是 BGRA 小端，要求 <code>0xAARRGGBB</code> —— 红蓝互换。颜色仍然自洽地有层次，肉眼很难判断，靠采样像素才确认（塔顶 <code>(159,132,112)</code>、地形 <code>(144,118,98)</code>，全是 R&gt;G&gt;B）。</p>
+      <p class="kv"><b>改动</b><span class="fix">统一到 <code>0xAARRGGBB</code></span>，<code>fogOf</code> 的拆包同步改。</p>
+      <p class="kv"><b>状态</b>TRIS 2614　FPS 58</p>
+    </div>
+  </section>
+
+  <section class="step">
+    <img src="3d_builder_stage4.png" alt="第 4 步">
+    <div>
+      <h2><span class="num">4</span>一座对的塔，但只有一座</h2>
+      <p class="kv"><b>看到</b>灰塔身、红顶、棕色副楼，颜色全对。然而场景里只有一栋，说好的中央台阶塔和 6 根环柱都没有。</p>
+      <p class="kv"><b>根因</b><span class="cause">局部名污染</span>。<code>blockAt</code> 内部用 <code>k</code> 做循环变量，而 CLC 会把函数内未声明的名字提升为<b>文件级</b>变量 —— 返回时改写了 <code>buildScene</code> 的计数器，<code>while k &lt; 6</code> 只跑了一次。</p>
+      <p class="kv"><b>改动</b><span class="fix">内部索引换成专属名</span> <code>bak</code> / <code>dlk</code> / <code>pck</code>；外圈柱从 2 层加高到 4 层，免得被地形起伏埋掉。</p>
+      <p class="kv"><b>状态</b>TRIS 2614　FPS 59</p>
+    </div>
+  </section>
+
+  <section class="step">
+    <img src="3d_builder_stage5.png" alt="第 5 步">
+    <div>
+      <h2><span class="num">5</span>完整</h2>
+      <p class="kv"><b>看到</b>中央台阶塔、棕色副楼、六根环绕的红色柱子，地形起伏与雾效正常，HUD 显示悬停格与操作提示。</p>
+      <p class="kv"><b>状态</b>TRIS 2746　FPS 58　blocks 75（手工计数一致）</p>
+    </div>
+  </section>
+
+  <p class="note">
+    第 1 格单独拿去看，确实「根本看不出是什么」——因为五个缺陷叠在一起，任何单点判断都会被其它四个掩盖。
+    阶梯图的意义就在这里：<b>每加一格只动一处</b>，症状与根因才能一一对上。
+    这也是当时定位问题的实际路径——不是靠读代码猜，而是一格一格用回读像素做对照。
+  </p>
+
+</div>
+</body>
+</html>
