@@ -160,7 +160,19 @@ function buildAndRun(seedSource, tag) {
   const exePath = path.join(TMPDIR, `${tag}.exe`);
   const fixture = path.join(__dirname, '..', 'fixtures', 'c_native_abi_helper.c');
   fs.writeFileSync(cPath, compileToC(seedSource, {}));
-  const compile = spawnSync(GCC, ['-std=c99', '-O0', '-o', exePath, cPath, fixture], {
+  /**
+   * `-std=c99` 而不是 `-std=gnu99`（2026-12-02 改）。
+   *
+   * 严格 ISO 模式会定义 `__STRICT_ANSI__`，glibc 因此**不再声明** `strdup` /
+   * `usleep` 这类 POSIX 函数——而 `sl_runtime.h` 大量使用它们。GCC 13 只报
+   * 隐式声明警告（被 `-w` 吞掉），GCC 14 起升级成硬错误，于是这条用例在
+   * Linux CI 上直接编不出来：
+   *   error: implicit declaration of function 'strdup'; did you mean 'strcmp'?
+   *
+   * 生成代码本身就是按"POSIX 环境"写的（`<unistd.h>`、`strdup`），CLI 自己
+   * 调 gcc 时也不加 `-std`。用例跟着这个假设走即可，不必假装能编成纯 ISO C。
+   */
+  const compile = spawnSync(GCC, ['-std=gnu99', '-O0', '-o', exePath, cPath, fixture], {
     encoding: 'utf8',
     timeout: 120000,
     env: GCC_ENV,

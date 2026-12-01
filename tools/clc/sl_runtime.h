@@ -15,6 +15,27 @@
 #include <sys/stat.h>
 
 /**
+ * **POSIX 头必须在文件作用域引入**（2026-12-02）。
+ *
+ * 原先 `#include <unistd.h>` 写在 `sl_sleep()` 的**函数体里**。MinGW 的
+ * unistd.h 是个薄壳，这么写没出事；glibc 的 unistd.h 会声明 `read` /
+ * `pread` / `readlink` / `readlinkat` / `getcwd` / `getwd` / `confstr` /
+ * `getgroups` / `ttyname_r` / `getlogin_r` 等一大批函数——在函数体内 include，
+ * GCC 会把这些声明当成 **嵌套函数**（GNU 扩展），于是报
+ *
+ *   error: nested function 'read' declared 'extern'
+ *   error: static declaration of 'readlinkat' follows non-static declaration
+ *
+ * 并且一路级联到十几条。实测这一处把 Linux 上的 CLC 用例整片打红
+ * （CLC Array Grow / Print Format / JSON Format / Number Format /
+ * Negative Index / Dynamic Class Field / VM Declaration & Format ...），
+ * 而 Windows 全绿——看起来像"Linux 上语义不同"，其实只是头文件放错了位置。
+ */
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+/**
  * **`strtoll` 的可移植包装**（2026-11-24）。
  *
  * 仓库自带的 tcc（`tools/tcc/tcc/tcc.exe`）在 Windows 上**不提供** `strtoll`
@@ -1942,7 +1963,7 @@ static void sl_sleep(long long ms) {
     __declspec(dllimport) void __stdcall Sleep(unsigned long);
     Sleep((unsigned long)ms);
 #else
-    #include <unistd.h>
+    // <unistd.h> 已在文件顶部引入；此处**不能**再 include（见顶部说明）。
     usleep((useconds_t)ms * 1000);
 #endif
 }
