@@ -234,6 +234,7 @@ let totalPassed = 0;
 let totalFailed = 0;
 let totalTests = 0;
 const failedTests = [];
+const failureDetails = [];
 const skippedTests = [];
 const testTimes = [];
 const startTime = Date.now();
@@ -261,8 +262,39 @@ function noteSkip(name, output) {
     skippedTests.push({ name, reason: line });
 }
 
-/** 取 SKIP 的**原因码**：`[SKIP:no-gcc]` → `no-gcc`；裸 `[SKIP]` → `''`；没有 SKIP → null。 */
-function skipCodeOf(output) {
+/**
+ * 记录一条失败，并**保留子进程输出**。
+ *
+ * 之前这里只存 `result: '37/39'`，于是 CI 上一条红掉的用例在日志里只留下一串数字：
+ * 想定位得自己复现一遍——而"只在 Linux 上红"的用例，在 Windows 开发机上根本复现不了。
+ * 现在把输出里最像"哪里错了"的几行一起存下来，汇总时打印。
+ */
+function fail(testFile, result, output) {
+    failedTests.push({ name: testFile.name, result });
+    if (typeof output === 'string' && output.length > 0) {
+        failureDetails.push({ name: testFile.name, excerpt: excerptFailure(output) });
+    }
+}
+
+/**
+ * 从子进程输出里挑出诊断行。
+ * 优先挑明确报错/断言不符的行；一条都没有就退回**尾部若干行**
+ * （很多测试是先把预期/实际打出来、最后才失败，尾部信息量最大）。
+ */
+function excerptFailure(output) {
+    const MAX_LINES = 25;
+    const MAX_CHARS = 4000;
+    const lines = output.split(/\r?\n/);
+    const interesting = lines.filter((l) =>
+        /\[FAIL\]|\[ERROR\]|✗|✘|Error|error:|Assertion|expected|Expected|Exception|at Object|at Module|期望|不符|失败/.test(l)
+    );
+    const picked = (interesting.length > 0 ? interesting : lines).slice(-MAX_LINES);
+    let text = picked.join('\n').trim();
+    if (text.length > MAX_CHARS) text = '...' + text.slice(-MAX_CHARS);
+    return text;
+}
+
+/** 取 SKIP 的**原因码**：`[SKIP:no-gcc]` → `no-gcc`；裸 `[SKIP]` → `''`；没有 SKIP → null。 */function skipCodeOf(output) {
     const m = output.match(/\[SKIP(?::([A-Za-z0-9_-]+))?\]/);
     return m ? (m[1] || '') : null;
 }
@@ -330,7 +362,7 @@ function runTestFileAsync(testFile) {
             if (testFile.isRequired !== false) {
                 const message = `Required test file not found: ${testPath}`;
                 console.error(`[FAIL] ${testFile.name}: ${message}`);
-                failedTests.push({ name: testFile.name, result: message });
+                fail(testFile, message, '');
                 return resolve({ passed: 0, failed: 1, total: 1, time: 0 });
             }
             logVerbose(`  [Skip] ${testFile.name}... File not found`);
@@ -379,7 +411,7 @@ function runTestFileAsync(testFile) {
                         logVerbose(`${progress} [OK] ${testFile.name} (Coverage: ${coverage}%) [${elapsed}s]`);
                     } else {
                         logVerbose(`${progress} [FAIL] ${testFile.name} (Coverage: ${coverage}%, Expected: ${testFile.expected}%) [${elapsed}s]`);
-                        failedTests.push({ name: testFile.name, result: `Coverage: ${coverage}%` });
+                        fail(testFile, `Coverage: ${coverage}%`, output);
                     }
                     return resolve({ passed, failed, total: 1, time: parseFloat(elapsed) });
                 }
@@ -396,7 +428,7 @@ function runTestFileAsync(testFile) {
                 }
                 if (benchFailed > 0) {
                     logVerbose(`${progress} [FAIL] ${testFile.name} (${benchFailed} benchmarks failed) [${elapsed}s]`);
-                    failedTests.push({ name: testFile.name, result: `${benchFailed} benchmarks failed` });
+                    fail(testFile, `${benchFailed} benchmarks failed`, output);
                     return resolve({ passed: benchPassed, failed: benchFailed, total: benchPassed + benchFailed, time: parseFloat(elapsed) });
                 }
                 logVerbose(`${progress} [OK] ${testFile.name} (${benchPassed} benchmarks) [${elapsed}s]`);
@@ -407,7 +439,7 @@ function runTestFileAsync(testFile) {
                     return resolve({ passed: 1, failed: 0, total: 1, time: parseFloat(elapsed) });
                 } else {
                     logVerbose(`${progress} [FAIL] ${testFile.name} (execution error) [${elapsed}s]`);
-                    failedTests.push({ name: testFile.name, result: 'Execution error' });
+                    fail(testFile, 'Execution error', output);
                     return resolve({ passed: 0, failed: 1, total: 1, time: parseFloat(elapsed) });
                 }
             }
@@ -416,19 +448,19 @@ function runTestFileAsync(testFile) {
 
             if (timedOut) {
                 logVerbose(`${progress} [FAIL] ${testFile.name} (Timeout) [${elapsed}s]`);
-                failedTests.push({ name: testFile.name, result: 'Timeout' });
+                fail(testFile, 'Timeout', output);
                 return resolve({ passed, failed: failed || testFile.expected, total: total || testFile.expected, time: parseFloat(elapsed) });
             }
 
             if (crashed && total === 0) {
                 logVerbose(`${progress} [FAIL] ${testFile.name} (Crashed, exit: ${code}) [${elapsed}s]`);
-                failedTests.push({ name: testFile.name, result: `Crashed (exit: ${code})` });
+                fail(testFile, `Crashed (exit: ${code})`, output);
                 return resolve({ passed: 0, failed: testFile.expected, total: testFile.expected, time: parseFloat(elapsed) });
             }
 
             if (failed > 0) {
                 logVerbose(`${progress} [FAIL] ${testFile.name} (${passed}/${total}) [${elapsed}s]`);
-                failedTests.push({ name: testFile.name, result: `${passed}/${total}` });
+                fail(testFile, `${passed}/${total}`, output);
             } else if (total === 0) {
                 // A file may legitimately self-skip (missing C compiler, wrong platform, absent
                 // optional corpus). It reports [SKIP] and exits 0; that is not an unparsed result.
@@ -440,10 +472,7 @@ function runTestFileAsync(testFile) {
                         // 是"门禁悄悄失效了"。按失败处理，并说清楚期望什么。
                         const why = v.code ? `unexpected skip: ${v.code}` : 'skip without reason code';
                         logVerbose(`${progress} [FAIL] ${testFile.name} (${why}) [${elapsed}s]`);
-                        failedTests.push({
-                            name: testFile.name,
-                            result: `${why} (allowed: ${testFile.skipReasons.join('/')})`,
-                        });
+                        fail(testFile, `${why} (allowed: ${testFile.skipReasons.join('/')})`, output);
                         return resolve({ passed: 0, failed: 1, total: 1, time: parseFloat(elapsed) });
                     }
                     logVerbose(`${progress} [SKIP] ${testFile.name} (${v.code || 'prerequisites not met'}) [${elapsed}s]`);
@@ -452,7 +481,7 @@ function runTestFileAsync(testFile) {
                     noteSkip(testFile.name, output);
                 } else {
                     logVerbose(`${progress} [FAIL] ${testFile.name} (No results parsed) [${elapsed}s]`);
-                    failedTests.push({ name: testFile.name, result: 'No results parsed' });
+                    fail(testFile, 'No results parsed', output);
                 }
             } else {
                 // 边界：**部分跳过**。一个测试组可能只跳过其中几条（例如有 gcc 但缺
@@ -567,6 +596,18 @@ process.on('SIGINT', () => {
         console.log('Failed tests:');
         for (const test of failedTests) {
             console.log(`  - ${test.name}: ${test.result}`);
+        }
+        console.log('');
+    }
+
+    if (failureDetails.length > 0) {
+        // 没有这一节时，CI 上一条红掉的用例只留下一句 `37/39`，
+        // 定位得自己重跑一遍；而"只在 Linux 上红"的用例本地根本复现不了。
+        console.log('Failure details (child process output):');
+        for (const d of failureDetails) {
+            if (!d.excerpt) continue;
+            console.log(`\n  ── ${d.name} ${'─'.repeat(Math.max(0, 56 - d.name.length))}`);
+            for (const line of d.excerpt.split('\n')) console.log(`  | ${line}`);
         }
         console.log('');
     }

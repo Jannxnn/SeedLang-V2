@@ -1,5 +1,11 @@
 version: 2
 
+# 规范化的判据不是"开着 dependabot"，而是"它开出来的 PR 有人能合"。
+# 首次启用时它一口气开了 7 个 PR，其中 6 个是**大版本跃迁**
+# （typescript 5→7、@types/node 20→26、actions/checkout 4→7 ...）：
+# 这些不是"改个版本号"就能过的，需要单独迁移；混在每周例行更新里只会把 PR 队列变成噪音。
+# 所以：minor/patch 自动开 PR，major 一律忽略，需要时人工起迁移。
+
 updates:
   # 依赖很少（主要是 typescript 与 @types），每周一次即可
   - package-ecosystem: npm
@@ -12,6 +18,9 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       dev-dependencies:
         dependency-type: development
@@ -25,3 +34,7 @@ updates:
     commit-message:
       prefix: "chore(ci)"
     labels: ["ci"]
+    ignore:
+      # actions/* 的大版本常伴随 runner 要求变化，必须跟着迁移说明手动升
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
