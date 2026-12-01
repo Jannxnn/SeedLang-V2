@@ -3,6 +3,7 @@
 [![CI](https://github.com/Jannxnn/SeedLang-V2/actions/workflows/ci.yml/badge.svg)](https://github.com/Jannxnn/SeedLang-V2/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](package.json)
+[![Node (AST DB)](https://img.shields.io/badge/node-%E2%89%A522.5%20(AST%20DB)-blue.svg)](package.json)
 
 > **个人实验与学习向** 的玩具语言实现：语法上贴近「AI 友好 + JS 语义」的练习题目；**读源码、跑示例、改着玩** 即可，勿当作工业编译器或业务交付工具。
 

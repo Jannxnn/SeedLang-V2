@@ -17,6 +17,30 @@ console.log('='.repeat(60));
 
 let passed = 0;
 let failed = 0;
+let skipped = 0;
+
+/**
+ * 有两条用例要走 AST DB 索引，而 AST DB 依赖 Node 22.5+ 的内置 `node:sqlite`。
+ * 在更老的 Node 上它们**不是失败，是跑不了** —— 但也不能静默消失：
+ * 打印带原因码的 `[SKIP:no-sqlite]`，套件会把它记进 Skipped 清单。
+ */
+const sqliteAvailable = (() => {
+    try {
+        require('node:sqlite');
+        return true;
+    } catch {
+        return false;
+    }
+})();
+
+async function testOrSkip(name, fn) {
+    if (!sqliteAvailable) {
+        console.log(`[SKIP:no-sqlite] ${name}`);
+        skipped++;
+        return;
+    }
+    await test(name, fn);
+}
 
 async function test(name, fn) {
     try {
@@ -553,7 +577,7 @@ async function main() {
         assert(fromLib.kind === 12, '应为函数');
     });
 
-    await test('workspace/symbol 走 AST DB 并增量同步磁盘变更', async () => {
+    await testOrSkip('workspace/symbol 走 AST DB 并增量同步磁盘变更', async () => {
         const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seedlang-lsp-db-'));
         const alphaPath = path.join(dbDir, 'alpha.seed');
         const betaPath = path.join(dbDir, 'beta.seed');
@@ -631,7 +655,7 @@ async function main() {
         return tokens;
     }
 
-    await test('definition/references 复用 AST DB 索引', async () => {
+    await testOrSkip('definition/references 复用 AST DB 索引', async () => {
         const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seedlang-lsp-refs-'));
         const libPath = path.join(dbDir, 'lib.seed');
         const mainPath = path.join(dbDir, 'main.seed');
@@ -950,6 +974,7 @@ async function main() {
     console.log('');
     console.log(`Passed: ${passed}`);
     console.log(`Failed: ${failed}`);
+    if (skipped > 0) console.log(`Skipped: ${skipped} (no-sqlite)`);
     process.exit(failed > 0 ? 1 : 0);
 }
 

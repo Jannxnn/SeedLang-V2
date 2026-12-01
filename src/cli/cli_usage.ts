@@ -103,7 +103,7 @@ Examples:
   fn add(a b) { return a + b }
   add(1 2)
 
-More docs: https://github.com/seedlang-team/seedlang
+More docs: https://github.com/Jannxnn/SeedLang-V2
 Spec (in clone): docs/LANGUAGE_SPEC_REFACTOR_DRAFT.md
 `);
 }
@@ -133,5 +133,5 @@ export function printVersion(): void {
   console.log('  - Debugger (--debugger)');
   console.log('  - File Watcher (--watch/-w)');
   console.log('');
-  console.log('Repository: https://github.com/seedlang-team/seedlang');
+  console.log('Repository: https://github.com/Jannxnn/SeedLang-V2');
 }

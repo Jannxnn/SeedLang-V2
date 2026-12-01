@@ -139,7 +139,9 @@ const allTestFiles = [
     { name: 'Interpreter import/export', file: 'unit/test-interpreter-import.js', expected: 9, format: 'unit', tier: TIER_QUICK },
     { name: 'VM import Binding', file: 'unit/test-vm-import.js', expected: 14, format: 'unit', tier: TIER_QUICK },
     { name: 'Diff-Engine Classifier', file: 'unit/test-diff-classifier.js', expected: 20, format: 'unit', tier: TIER_QUICK },
-    { name: 'AST DB / Patch / Merge', file: 'unit/test-ast-db.js', expected: 34, format: 'unit', tier: TIER_QUICK },
+    // AST DB 依赖 Node 22.5+ 的内置 node:sqlite。在更老的 Node 上它跑不了，
+    // 只能跳过——但必须说清是"没有 sqlite"，不能说"跳过"就算完（见 §1.3 第五层）。
+    { name: 'AST DB / Patch / Merge', file: 'unit/test-ast-db.js', expected: 34, format: 'unit', tier: TIER_QUICK, skipReasons: ['no-sqlite'] },
     { name: 'Runtime Capabilities', file: 'unit/test-capabilities.js', expected: 17, format: 'unit', tier: TIER_QUICK },
     { name: 'LLM Capability', file: 'unit/test-llm-capability.js', expected: 22, format: 'unit', tier: TIER_QUICK },
     { name: 'Interpreter async/await Binding', file: 'unit/test-async-await.js', expected: 20, format: 'unit', tier: TIER_QUICK },
@@ -148,7 +150,8 @@ const allTestFiles = [
     { name: 'AST Validation', file: 'unit/test-ast-validation.js', expected: 12, format: 'unit', tier: TIER_QUICK },
     { name: 'Built-in Automatic Constants', file: 'unit/test-auto-macros.js', expected: 6, format: 'unit', tier: TIER_QUICK },
     { name: 'AST Format', file: 'unit/test-format-ast.js', expected: 4, format: 'unit', tier: TIER_QUICK },
-    { name: 'Language Server (LSP)', file: 'unit/test-lsp.js', expected: 39, format: 'unit', tier: TIER_QUICK },
+    // 39 条里有 2 条走 AST DB 索引，同样依赖 node:sqlite（Node >= 22.5）。
+    { name: 'Language Server (LSP)', file: 'unit/test-lsp.js', expected: 39, format: 'unit', tier: TIER_QUICK, skipReasons: ['no-sqlite'] },
     // 网络 / npm 相关组串行跑：并行时曾连续多轮卡在 npm install 的 300s 子进程超时
     { name: 'Published Package Usability', file: 'unit/test-published-package.js', expected: 7, format: 'unit', timeout: 300, serial: true, tier: TIER_STANDARD },
     { name: 'Concurrent Safety Unit Test', file: 'unit/test-concurrent.js', expected: 22, format: 'unit', tier: TIER_STANDARD },
@@ -487,7 +490,19 @@ function runTestFileAsync(testFile) {
                 // 边界：**部分跳过**。一个测试组可能只跳过其中几条（例如有 gcc 但缺
                 // 某个平台特性），此时 total > 0、整体算通过，跳过的部分却没人记账。
                 // 只要输出里出现过 [SKIP] 就记一笔，理由带上原文。
-                if (/\[SKIP[^\]]*\]/.test(output) && code === 0) noteSkip(testFile.name, output);
+                //
+                // 这里也必须过 skipVerdict：否则"声明了 skipReasons"的用例只要整体
+                // 通过，就能用任意原因偷偷跳过几条——白名单只挡住了整组跳过那一半。
+                if (/\[SKIP[^\]]*\]/.test(output) && code === 0) {
+                    const v = skipVerdict(testFile, output);
+                    if (!v.allowed) {
+                        const why = v.code ? `unexpected skip: ${v.code}` : 'skip without reason code';
+                        logVerbose(`${progress} [FAIL] ${testFile.name} (${why}) [${elapsed}s]`);
+                        fail(testFile, `${why} (allowed: ${testFile.skipReasons.join('/')})`, output);
+                        return resolve({ passed, failed: failed + 1, total: total + 1, time: parseFloat(elapsed) });
+                    }
+                    noteSkip(testFile.name, output);
+                }
                 const elapsedNum = parseFloat(elapsed);
                 const slowWarn = elapsedNum >= SLOW_THRESHOLD ? ' ⚠' : '';
                 logVerbose(`${progress} [OK] ${testFile.name} (${passed}/${total}) [${elapsed}s]${slowWarn}`);

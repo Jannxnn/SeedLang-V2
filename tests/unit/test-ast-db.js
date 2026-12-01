@@ -3,8 +3,9 @@
 // 覆盖：AST↔行模型往返、跨版本稳定身份、diff、按地址 patch、三方 merge（含冲突标记）、
 // CLC 代码生成缓存。
 //
-// 依赖 Node 22.5+ 的内置 node:sqlite；CI 若跑在 Node 20 上会输出 [SKIP] 并以 0 退出
-// （test-suite.js 支持自跳过）。
+// 依赖 Node 22.5+ 的内置 node:sqlite。
+// 跳过时**必须带原因码** `[SKIP:no-sqlite]`：套件靠它判断这次跳过是不是环境缺失。
+// 裸 `[SKIP]` 会被 test-suite 视为"不知道为什么不跑"，在声明了 skipReasons 的用例上直接算失败。
 
 const fs = require('fs');
 const os = require('os');
@@ -19,7 +20,7 @@ try {
 }
 
 if (!sqliteAvailable) {
-    console.log('[SKIP] node:sqlite unavailable (requires Node >= 22.5)');
+    console.log(`[SKIP:no-sqlite] node:sqlite unavailable (requires Node >= 22.5, current ${process.version})`);
     process.exit(0);
 }
 
