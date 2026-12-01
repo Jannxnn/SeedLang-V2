@@ -117,6 +117,6 @@
     "@types/node": "^20.0.0",
     "jest": "^29.7.0",
     "ts-node": "^10.9.0",
-    "typescript": "^5.3.0"
+    "typescript": "^7.0.2"
   }
 }
