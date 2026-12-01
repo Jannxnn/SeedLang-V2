@@ -1,0 +1,18 @@
+// SeedLang 实现的 clamp builtin —— VM 自举试点（Phase 4: builtins 先 SelfHost）
+//
+// 语义必须与 extras.js 的 JS 版逐位一致：
+//   clamp(v, lo, hi) = Math.min(Math.max(Number(v) || 0, Number(lo) || 0), Number(hi) || 0)
+// 关键点：JS 版用 `Number(x) || 0`，NaN 会被转成 0（不是保留 NaN）。
+// 若这里不做 NaN 归一，clamp(NaN, 0, 10) 会得 NaN 而 JS 版得 0 —— 下游任何
+// 数值比较都会分叉。所以先 isNaN 归零，再做 min/max。
+fn clampSeed(v lo hi) {
+  if isNaN(v) { v = 0.0 }
+  if isNaN(lo) { lo = 0.0 }
+  if isNaN(hi) { hi = 0.0 }
+  x = v + 0.0
+  a = lo + 0.0
+  b = hi + 0.0
+  if x < a { x = a }
+  if x > b { x = b }
+  return x
+}

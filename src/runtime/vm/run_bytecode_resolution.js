@@ -1,6 +1,7 @@
 'use strict';
 
 const { runCacheKey } = require('./run_cache_key');
+const { findUndefinedGlobals, knownGlobalsFromOwner } = require('./undefined_globals');
 
 function resolveRunBytecode(owner, code, options, globalBcCache, maxGlobalCacheSize) {
     let bc;
@@ -23,6 +24,20 @@ function resolveRunBytecode(owner, code, options, globalBcCache, maxGlobalCacheS
                 const parsedResult = owner.parseCode(normalizedCode);
                 fullAst = parsedResult.fullAst;
                 ast = parsedResult.simpleAst;
+
+                /**
+                 * 与解释器 / CLC 共享的 AST 上下文校验：
+                 * 顶层 return / break / continue、闭包里的 yield 给出带行号诊断。
+                 * 只在第一次解析时跑；校验不过的源码不会进入 bc 缓存。
+                 */
+                const { validateProgram, ValidationError } = require('../../../dist/core/validator.js');
+                const issues = validateProgram(fullAst);
+                if (issues.length > 0) {
+                    return {
+                        handled: true,
+                        result: { success: false, error: new ValidationError(issues).message, output: [] }
+                    };
+                }
             } else {
                 ast = owner.parser.parse(normalizedCode);
                 fullAst = ast;
@@ -76,6 +91,52 @@ function resolveRunBytecode(owner, code, options, globalBcCache, maxGlobalCacheS
             bc = owner.compiler.compile(ast, {
                 sourcePath: owner._vm ? owner._vm._sourcePath : null
             });
+
+            /**
+             * 编译期「未定义标识符」检查（默认开启，strictUndefined:false 可关）。
+             *
+             * 必须在 compile **之后**：编译器会把 `import "<文件>"` 内联进 AST，
+             * 被导入模块的顶层定义在编译期才进入 compiler.globalVars；
+             * 只扫主文件 AST 会把 greet / whoami 这类合法名字误报成未定义。
+             *
+             * 合法集合 = AST 中写入的名字 ∪ compiler.globalVars（含 import 内联）
+             *          ∪ owner._vm 的 builtins/modules/globals（含 reset 后的内置与 host 注入）。
+             */
+            // 关闭开关可来自 run(code, options) 或构造时的 owner.options
+            const strictUndefined = options.strictUndefined !== false
+                && owner.options?.strictUndefined !== false
+                && process.env.SEED_DISABLE_UNDEFINED_CHECK !== '1';
+            if (strictUndefined) {
+                const knownGlobals = knownGlobalsFromOwner(owner);
+                if (knownGlobals) {
+                    try {
+                        const astForCheck = fullAst && fullAst.body ? fullAst : ast;
+                        const undefineds = findUndefinedGlobals(
+                            astForCheck,
+                            [...knownGlobals, ...(owner.compiler.globalVars || [])]
+                        );
+                        if (undefineds.length > 0) {
+                            const first = undefineds[0];
+                            const lineInfo = first.line ? ` (line ${first.line})` : '';
+                            return {
+                                handled: true,
+                                result: {
+                                    success: false,
+                                    error: `Undefined variable: ${first.name}${lineInfo}`,
+                                    undefinedGlobals: undefineds,
+                                    output: []
+                                }
+                            };
+                        }
+                    } catch (checkErr) {
+                        // 检查器自身异常不应阻断执行（保守降级）
+                        if (process.env.SEED_DEBUG_UNDEFINED_CHECK) {
+                            console.warn('[undefined-check]', checkErr && checkErr.message);
+                        }
+                    }
+                }
+            }
+
             owner.cache.set(h, bc);
             if (globalBcCache.size < maxGlobalCacheSize) {
                 globalBcCache.set(h, bc);

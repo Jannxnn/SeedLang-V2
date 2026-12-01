@@ -437,7 +437,17 @@ function vmEvalStmt(vm, node, bindings = {}) {
 function vmStr(vm, v) {
     if (v == null) return 'null';
     if (typeof v === 'string') return v;
-    if (Array.isArray(v)) return '[' + v.map(x => vmStr(vm, x)).join(', ') + ']';
+    /**
+     * **稀疏空洞要打印成 `null`**（2026-11-24）：`[1 2 3]` + `a[5] = 9` 在 VM 里是
+     * JS 稀疏数组，`map()` 会**跳过**空洞、`join()` 把空洞当空串 —— 输出
+     * `[1, 2, 3, , , 9]`，而解释器与 CLC 都是 `[1, 2, 3, null, null, 9]`。
+     * 改成按下标遍历，`undefined` 归一成 `null`。
+     */
+    if (Array.isArray(v)) {
+        const parts = [];
+        for (let i = 0; i < v.length; i++) parts.push(vmStr(vm, v[i] === undefined ? null : v[i]));
+        return '[' + parts.join(', ') + ']';
+    }
     if (typeof v === 'object') return '{' + Object.entries(v).map(([k, x]) => k + ': ' + vmStr(vm, x)).join(', ') + '}';
     return String(v);
 }

@@ -1,0 +1,44 @@
+// SeedLang 实现的字节码写入原语 —— Phase 4 任务 B 第四刀
+//
+// 语义基准：src/runtime/vm/compiler.js:4982-4999 的 emit / patch / const：
+//   emit(op, arg, arg2, arg3, arg4):
+//     _opStarts.add(code.length)；依次 push 已定义的参数；返回新指令的起始下标。
+//     !!! _opStarts 必须同步维护，否则 peephole 会把操作数当操作码改写 !!!
+//   patch(pos, value): code[pos+1] = value
+//   const(v): consts.push(字符串则解 &amp; 实体); return consts.length-1
+//
+// ⚠️ CLC 的 --compile-c 对「参数对象上的 .add() 方法调用」会生成未定义的
+// `sl_unknown(...)`（全语料符号扫描会拦下来）。所以这里用宿主注入的函数
+// `addStart(starts, i)` 代替方法调用；语义与 `starts.add(i)` 完全一致，
+// 但生成物只引用参数函数指针，符号契约干净。
+//
+// 未做 var()：它同时改 vars 对象和 varCount 计数器，JS 的按值传参无法把
+// 更新后的 varCount 传回宿主；要替换需改成返回 {value, varCount} 的 ABI。
+
+fn emitSeed(code, starts, addStart, op, arg, arg2, arg3, arg4) {
+  addStart(starts, len(code))
+  push(code, op)
+  if arg != undefined { push(code, arg) }
+  if arg2 != undefined { push(code, arg2) }
+  if arg3 != undefined { push(code, arg3) }
+  if arg4 != undefined { push(code, arg4) }
+
+  n = 1
+  if arg != undefined { n = 2 }
+  if arg2 != undefined { n = 3 }
+  if arg3 != undefined { n = 4 }
+  if arg4 != undefined { n = 5 }
+  return len(code) - n
+}
+
+fn patchSeed(code, pos, value) {
+  code[pos + 1] = value
+  return code
+}
+
+fn constSeed(consts, v, dec) {
+  x = v
+  if type(v) == "string" { x = dec(v) }
+  push(consts, x)
+  return len(consts) - 1
+}

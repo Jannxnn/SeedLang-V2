@@ -1,0 +1,10 @@
+// SeedLang 实现的 sign builtin —— VM 自举试点（Phase 4: builtins 先 SelfHost）
+// sign(x): x<0 -> -1, x==0 -> 0, x>0 -> 1。
+// NaN 归一到 0，与项目里"数值 builtin 遇 NaN 取 0"的口径一致（同 clamp）。
+fn signSeed(v) {
+  if isNaN(v) { return 0.0 }
+  x = v + 0.0
+  if x < 0.0 { return -1.0 }
+  if x > 0.0 { return 1.0 }
+  return 0.0
+}

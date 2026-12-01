@@ -1,0 +1,142 @@
+// SeedLang 实现的函数规格识别 —— Phase 4 任务 B 第十三刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的三个纯函数：
+//   _getPushRangeReturnArrayFuncSpec(node) -> {end} | null
+//   _isOnlyZeroArgCallableUsage(node, name) -> boolean
+//   _isOnlyConstCallableUsage(node, name)   -> boolean
+//
+// 第一个是严格 AST 结构匹配：空数组初始化 + forC(i=0; i<end; i=i+1) +
+// 单个 push 调用 + return 数组。第二个/第三个是同构递归遍历，只在 call
+// 分支的合法参数形状上不同（零参 vs 单个 number 常量）。
+//
+// 注入函数参数（避开 CLC 的 sl_unknown 与 SeedLang 类型口径差异）：
+//   isArr / isObj / isIdType / isNumValue / isInt / propName
+// 其中 isNumValue(n, v) 对齐 JS 的 `typeof n.value === 'number' && (v===undefined || n.value===v)`。
+
+fn unwrapAssignSeed(stmt, isObj) {
+  if stmt == null { return null }
+  if stmt.type == "assign" { return stmt }
+  if stmt.type == "expr" && stmt.expr != null && stmt.expr.type == "assign" { return stmt.expr }
+  if stmt.type == "varDecl" && stmt.pattern != null && stmt.pattern.type == "id" && stmt.init != null {
+    return { type: "assign", left: stmt.pattern, right: stmt.init }
+  }
+  return null
+}
+
+fn idNameSeed(n, isIdType) {
+  if n != null && isIdType(n.type) { return n.name }
+  return null
+}
+
+fn getPushRangeReturnArrayFuncSpecSeed(node, isArr, isObj, isIdType, isNumValue, isInt, propName) {
+  if node == null || node.type != "function" || !node.name || !isArr(node.params) || len(node.params) != 0 { return null }
+  body = node.body
+  if !isArr(body) || len(body) != 3 { return null }
+
+  initAssign = unwrapAssignSeed(body[0], isObj)
+  loop = body[1]
+  ret = body[2]
+  if initAssign == null { return null }
+  left = initAssign.left
+  rhs = initAssign.right
+  if left == null || !isIdType(left.type) { return null }
+  if rhs == null || (rhs.type != "array" && rhs.type != "Array") || !isArr(rhs.elements) || len(rhs.elements) != 0 { return null }
+  arrName = left.name
+  if loop == null || loop.type != "forC" { return null }
+
+  init = null
+  if loop.init != null { init = loop.init.expr }
+  cond = loop.condition
+  upd = null
+  if loop.update != null { upd = loop.update.expr }
+  if init == null || init.type != "assign" { return null }
+  if init.left == null || !isIdType(init.left.type) { return null }
+  if !isNumValue(init.right, 0) { return null }
+  idx = init.left.name
+
+  if cond == null || cond.type != "binary" || cond.op != "<" { return null }
+  if cond.left == null || !isIdType(cond.left.type) || cond.left.name != idx { return null }
+  if !isNumValue(cond.right, null) { return null }
+  end = cond.right.value
+  if !isInt(end) || end < 0 { return null }
+
+  if upd == null || upd.type != "assign" { return null }
+  if upd.left == null || !isIdType(upd.left.type) || upd.left.name != idx { return null }
+  ur = upd.right
+  if ur == null || ur.type != "binary" || ur.op != "+" { return null }
+  if ur.left == null || !isIdType(ur.left.type) || ur.left.name != idx { return null }
+  if !isNumValue(ur.right, 1) { return null }
+
+  b = loop.body
+  if !isArr(b) || len(b) != 1 { return null }
+  stmt = b[0]
+  call = null
+  if stmt != null && stmt.type == "expr" { call = stmt.expr }
+  if call == null || call.type != "call" { return null }
+
+  pushOk = false
+  callee = call.callee
+  if callee != null && (callee.type == "member" || callee.type == "Member") && isArr(call.args) && len(call.args) == 1 {
+    if propName(callee.property) == "push" {
+      objName = idNameSeed(callee.object, isIdType)
+      argName = idNameSeed(call.args[0], isIdType)
+      if objName != null && objName == arrName && argName != null && argName == idx { pushOk = true }
+    }
+  } else if callee != null && isIdType(callee.type) && callee.name == "push" && isArr(call.args) && len(call.args) == 2 {
+    a0 = idNameSeed(call.args[0], isIdType)
+    a1 = idNameSeed(call.args[1], isIdType)
+    if a0 != null && a0 == arrName && a1 != null && a1 == idx { pushOk = true }
+  }
+  if !pushOk { return null }
+  if ret == null || ret.type != "return" { return null }
+  retName = idNameSeed(ret.value, isIdType)
+  if retName == null || retName != arrName { return null }
+  return { end: end }
+}
+
+// 递归遍历：found 标志累加，循环内不 return（SeedLang 的 for 体是辅助函数）。
+// mode="zero" 对应 _isOnlyZeroArgCallableUsage；mode="const" 对应 _isOnlyConstCallableUsage。
+fn onlyCallableUsageSeed(node, name, mode, isArr, isObj, isIdType, keysOf) {
+  // 循环体内/条件分支内首次赋值的变量不会登记到外层 let，必须在此先初始化。
+  val = null
+  args = null
+  if node == null { return true }
+  if isArr(node) {
+    ok = true
+    for i in range(0, len(node)) {
+      if ok {
+        if !onlyCallableUsageSeed(node[i], name, mode, isArr, isObj, isIdType, keysOf) { ok = false }
+      }
+    }
+    return ok
+  }
+  if !isObj(node) { return true }
+  t = node.type
+  if isIdType(t) { return node.name != name }
+  if t == "call" || t == "Call" {
+    callee = node.callee
+    args = node.args
+    isTarget = false
+    if callee != null && isIdType(callee.type) && callee.name == name { isTarget = true }
+    if isTarget {
+      if !isArr(args) { return false }
+      if mode == "zero" { return len(args) == 0 }
+      if len(args) != 1 { return false }
+      return args[0] != null && args[0].type == "number"
+    }
+    if !onlyCallableUsageSeed(callee, name, mode, isArr, isObj, isIdType, keysOf) { return false }
+    return onlyCallableUsageSeed(args, name, mode, isArr, isObj, isIdType, keysOf)
+  }
+
+  ok = true
+  ks = keysOf(node)
+  for i in range(0, len(ks)) {
+    if ok {
+      k = ks[i]
+      if k != "type" {
+        if !onlyCallableUsageSeed(node[k], name, mode, isArr, isObj, isIdType, keysOf) { ok = false }
+      }
+    }
+  }
+  return ok
+}

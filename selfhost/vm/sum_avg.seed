@@ -1,0 +1,31 @@
+// SeedLang 实现的数组统计 builtins —— VM 自举（Phase 4）
+//
+// 语义基准：src/runtime/vm/builtins/collection.js：
+//   sum(arr) = 非数组 -> 0；否则 Σ (Number(x) || 0)
+//   avg(arr) = 非数组或空数组 -> 0；否则 Σ (Number(x) || 0) / len
+//
+// 这里第一次在 seed builtin 里用上循环和数组下标，而不只是公式包装。
+// Number() / isNaN() 是编译产物可见的宿主数值原语，只用于把 VM 的 JS 值
+// 归一到 SeedLang 的 number（与 JS 参考的 `Number(x) || 0` 同口径），
+// 具体业务逻辑（循环、累加、除零保护）全部是 SeedLang 源码。
+fn sumSeed(arr) {
+  s = 0.0
+  for i in range(0, len(arr)) {
+    v = Number(arr[i])
+    if isNaN(v) { v = 0.0 }
+    s = s + v
+  }
+  return s
+}
+
+fn avgSeed(arr) {
+  n = len(arr)
+  if n == 0 { return 0.0 }
+  s = 0.0
+  for i in range(0, n) {
+    v = Number(arr[i])
+    if isNaN(v) { v = 0.0 }
+    s = s + v
+  }
+  return s / n
+}

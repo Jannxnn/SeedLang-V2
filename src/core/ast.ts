@@ -59,11 +59,20 @@ export interface Token {
   value: string;
   line: number;
   column: number;
+  /** C 原生互操作：`w"..."` 宽字符串字面量。 */
+  wide?: boolean;
 }
 
 export interface ASTNode {
   type: string;
   line?: number;
+  /**
+   * 语句的结束位置（1 基，列取最后一个 token 的末尾）。
+   * 只有 parseStatement 产出的语句节点带这两个字段；表达式节点没有。
+   * 属于位置元数据：不进 payload、不参与内容哈希。
+   */
+  endLine?: number;
+  endColumn?: number;
 }
 
 export interface ProgramNode extends ASTNode {
@@ -101,6 +110,7 @@ export interface VarDeclStatement extends StatementNode {
   type: 'VarDecl';
   name: string;
   value?: ExpressionNode;
+  typeExpr?: TypeNode;
 }
 
 export interface QuestionStatement extends StatementNode {
@@ -131,6 +141,7 @@ export interface NounReference extends ASTNode {
 export interface TextLiteral extends ASTNode {
   type: 'TextLiteral';
   value: string;
+  wide?: boolean;
 }
 
 export interface NumberLiteral extends ASTNode {
@@ -195,6 +206,9 @@ export interface FunctionDef extends StatementNode {
   genericParams?: string[];
   body: StatementNode[];
   isStatic?: boolean;
+  /** C 原生互操作：extern 声明无函数体，符号名默认与 name 相同。 */
+  isExtern?: boolean;
+  linkName?: string;
 }
 
 export interface ReturnStatement extends StatementNode {
@@ -359,7 +373,10 @@ export type TypeNode =
   | UnionType
   | FunctionType
   | GenericType
-  | NamedType;
+  | NamedType
+  | PointerType
+  | FixedArrayType
+  | CNumType;
 
 export interface PrimitiveType {
   kind: 'primitive';
@@ -398,6 +415,95 @@ export interface NamedType {
   typeArgs?: TypeNode[];
 }
 
+/** C 原生互操作：指针类型（`*T`）。 */
+export interface PointerType {
+  kind: 'pointer';
+  to: TypeNode;
+}
+
+/** C 原生互操作：定长数组（`[T; N]`），仅用于结构体字段与原生局部。 */
+export interface FixedArrayType {
+  kind: 'fixed-array';
+  elementType: TypeNode;
+  length: number;
+}
+
+/** C 原生互操作：定宽整数/浮点（`u8`…`u64`、`i8`…`i64`、`f32`/`f64`）。 */
+export interface CNumType {
+  kind: 'cnum';
+  name: string;
+  isFloat?: boolean;
+  isUnsigned?: boolean;
+  bits?: number;
+}
+
+export interface CImportStatement extends StatementNode {
+  type: 'CImport';
+  headers: string[];
+}
+
+export interface CLinkStatement extends StatementNode {
+  type: 'CLink';
+  libs: string[];
+}
+
+export interface ExternFnDecl extends StatementNode {
+  type: 'ExternFn';
+  name: string;
+  params: string[];
+  paramTypes: TypeNode[];
+  returnType?: TypeNode;
+  linkName?: string;
+}
+
+export interface ExternBlock extends StatementNode {
+  type: 'ExternBlock';
+  fns: ExternFnDecl[];
+}
+
+export interface StructDef extends StatementNode {
+  type: 'StructDef';
+  name: string;
+  fields: { name: string; typeExpr: TypeNode }[];
+  isUnion?: boolean;
+}
+
+export interface EnumDef extends StatementNode {
+  type: 'EnumDef';
+  name: string;
+  members: { name: string; value?: number }[];
+}
+
+export interface ExternInterfaceDef extends StatementNode {
+  type: 'ExternInterfaceDef';
+  name: string;
+  superName?: string;
+  methods: ExternFnDecl[];
+}
+
+export interface StructLiteral extends ASTNode {
+  type: 'StructLiteral';
+  typeName: string;
+  fields: { name: string; value: ExpressionNode }[];
+}
+
+export interface SizeofExpr extends ASTNode {
+  type: 'Sizeof';
+  typeExpr: TypeNode;
+}
+
+export interface OffsetofExpr extends ASTNode {
+  type: 'Offsetof';
+  typeName: string;
+  field: string;
+}
+
+export interface CastExpr extends ASTNode {
+  type: 'Cast';
+  expression: ExpressionNode;
+  typeExpr: TypeNode;
+}
+
 export interface ObjectLiteral extends ASTNode {
   type: 'ObjectLiteral';
   properties: Map<string, ExpressionNode>;
@@ -418,6 +524,8 @@ export interface MemberExpression extends ASTNode {
   object: ExpressionNode;
   property: string | ExpressionNode;
   computed?: boolean;
+  /** C 原生互操作：`p->field`。 */
+  arrow?: boolean;
 }
 
 export interface AssignmentExpression extends ASTNode {
@@ -546,7 +654,11 @@ export type ExpressionNode =
   | YieldExpression
   | MacroCall
   | BlockExpression
-  | MatchExpression;
+  | MatchExpression
+  | StructLiteral
+  | SizeofExpr
+  | OffsetofExpr
+  | CastExpr;
 
 export interface WebComponent {
   type: 'WebComponent';

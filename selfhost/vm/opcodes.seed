@@ -1,0 +1,15 @@
+// SeedLang 实现的 opcode 算子表查询 —— Phase 4 任务 B 第二刀
+//
+// 语义基准：src/runtime/vm/compiler.js:4864-4872 的 Compiler.op()：
+//   const map = { '+': OP.ADD, ..., '<<': OP.SHL, '>>': OP.SHR };
+//   return map[op] || OP.NOP;
+//
+// OP 数值表本身是编译器与 VM 的共享数据（opcodes.js），不是编译器逻辑；
+// 由桥接层作为 map 注入，种子负责查表与未知算子归 NOP(0) 的逻辑。
+// 用 `map[name]` 动态下标，不用 `||`，避免把未来可能出现的 0 号有效算子吞掉。
+
+fn opSeed(name, map) {
+  v = map[name]
+  if v != undefined { return v }
+  return 0
+}

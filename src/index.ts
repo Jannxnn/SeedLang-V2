@@ -17,11 +17,33 @@ export type { ClcNativeCompileOptions } from './cli/cli_clc_native';
 
 export { Lexer } from './core/lexer';
 export { Parser, parse } from './core/parser';
+export { AstStore, astToRows, rowsToAst } from './core/ast_store';
+export { patchVersion, replacementNodeFromSource, subtreeRows, validateReplacement } from './core/ast_patch';
+export type { PatchOutcome, PatchVersionRow } from './core/ast_patch';
+export { printIndent, printProgram, printStatement, printType } from './core/ast_printer';
+export type { PrintOptions } from './core/ast_printer';
+export { CLC_CACHE_FORMAT, JS_CACHE_FORMAT, clcCacheKey, jsCacheKey, getCompilerFingerprint } from './core/compile_cache';
+export type {
+  AstRow,
+  SaveResult,
+  SaveOptions,
+  AstDiff,
+  PatchResult,
+  MergeResult,
+  MergeConflict,
+  MergeStats,
+  MergeConflictKind,
+  StoredFileInfo,
+  NodeLocation
+} from './core/ast_store';
 export { Interpreter, SeedValue, Environment, RuntimeError, ReturnSignal } from './core/interpreter';
+export { CAP_UNHANDLED, CAPABILITIES, CapabilityRegistry } from './core/capabilities';
+export type { CapabilityHandler } from './core/capabilities';
 export { expandMacrosInProgram, MAX_MACRO_EXPAND_DEPTH } from './core/macro_expand';
 export { YieldSignal } from './core/coroutine';
 export { WebRuntime } from './runtime/web';
 export { AgentRuntime, AgentConfig, Task } from './runtime/agent';
+export type { AgentRuntimeOptions } from './runtime/agent';
 export { GameRuntime, GameObject, GameScene, GameInput, GameAudio } from './runtime/game';
 export { MobileRuntime } from './runtime/mobile';
 export type { MobileRuntimeOptions, MobileDeviceProfile } from './runtime/mobile';
@@ -31,7 +53,8 @@ export type { EmbeddedRuntimeOptions } from './runtime/embedded';
 import { parse } from './core/parser';
 import { Interpreter } from './core/interpreter';
 import { WebRuntime } from './runtime/web';
-import { AgentRuntime, AgentConfig } from './runtime/agent';
+import { AgentRuntime } from './runtime/agent';
+import type { AgentRuntimeOptions } from './runtime/agent';
 import { GameRuntime } from './runtime/game';
 import { MobileRuntime, MobileRuntimeOptions } from './runtime/mobile';
 import { EmbeddedRuntime, EmbeddedRuntimeOptions } from './runtime/embedded';
@@ -74,7 +97,7 @@ export function createWebRuntime(): WebRuntime {
   return new WebRuntime();
 }
 
-export function createAgentRuntime(config?: Partial<AgentConfig>): AgentRuntime {
+export function createAgentRuntime(config?: AgentRuntimeOptions): AgentRuntime {
   return new AgentRuntime(config);
 }
 

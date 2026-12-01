@@ -1,0 +1,53 @@
+// SeedLang 实现的调用参数归一 —— Phase 4 任务 B 第十一刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的
+//   Compiler._getCalleeExpectedParamCount() 与 Compiler._normalizeCallArgsForNegLiteral()
+//
+// 这两个是纯函数：只读 callee / args 与宿主注入的 currentFuncConst / funcASTs，
+// 不改任何状态，适合做逐节点门禁。
+//
+// 注入函数参数：
+//   getCalleeParamCountSeed(callee, curConst, funcASTs, isArr, isIdType)
+//   normalizeArgsSeed(callee, args, getCount, isArr, isIdType, isInt)
+//
+// 注意：SeedLang 不支持数组展开 [...a, ...b]，用 range + push 拼新数组。
+// getCount 由宿主注入（callee-args 档独立开时走宿主 JS 版 _getCalleeExpectedParamCount，
+// 与 callee 档同开时自然走种子版），沿用 captured 档 collectLocal 的模式。
+// Number.isInteger 也由宿主注入，避免 SeedLang 数字判断口径偏差。
+
+fn getCalleeParamCountSeed(callee, curConst, funcASTs, isArr, isIdType) {
+  if callee == null { return null }
+  if !isIdType(callee.type) { return null }
+  name = callee.name
+  if !name { return null }
+
+  if curConst != null && curConst.name == name && isArr(curConst.params) {
+    return len(curConst.params)
+  }
+  if funcASTs == null { return null }
+  fnAst = funcASTs[name]
+  if fnAst != null && isArr(fnAst.params) {
+    return len(fnAst.params)
+  }
+  return null
+}
+
+fn normalizeArgsSeed(callee, args, getCount, isArr, isIdType, isInt) {
+  if !isArr(args) || len(args) == 0 { return args }
+
+  expected = getCount(callee)
+  if !isInt(expected) || expected != len(args) + 1 { return args }
+
+  last = args[len(args) - 1]
+  if last == null || last.type != "binary" || last.op != "-" { return args }
+  left = last.left
+  right = last.right
+  if left == null || !isIdType(left.type) { return args }
+  if right == null || right.type != "number" { return args }
+
+  out = []
+  for i in range(0, len(args) - 1) { push(out, args[i]) }
+  push(out, left)
+  push(out, { type: "unary", op: "-", operand: right })
+  return out
+}

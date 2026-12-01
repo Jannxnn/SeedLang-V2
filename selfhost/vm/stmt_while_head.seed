@@ -1,0 +1,90 @@
+// SeedLang 实现的 while 循环**头部**代码生成 —— Phase 4 任务 B 第二十四刀
+//
+// 为什么只搬头部：`whileStmt()` 尾部（compiler.js:3350-3479，约 130 行）是
+// 字节码融合，全部以 `code[codeLen-3] === OP.INC_GLOBAL` 为前提。而全仓 1396 个
+// `.seed` 实测 **INC_GLOBAL 从未被 emit 过**（`expr` 的 assign 分支要求
+// `_exprAsStmt` 为真，而语句级 `i = i + 1` 走的是 `stmt` 的 assign 分支，不设该标志）。
+// 所以 FOR_COUNT / FOR_SUM / FOR_ADD_CONST / INC_GLOBAL_JUMP /
+// LOOP_INC_GLOBAL_SIMPLE / FOR_COUNT_EVEN 全是死路径，搬过去只能算能力验证。
+//
+// 头部则真可达：295 语料里 LOOP_LT 13 次、LOOP_LT_GLOBAL 17 次、
+// LOOP_LT_LOCAL2 123 次、LOOP_LT_GLOBAL2 1 次。
+//
+// ABI：驱动式。宿主先算好 `oc = optimizeExpr(condition)` 与 `ctl = 是否含循环控制`，
+// 再交给种子选融合路径并直接 emit。返回 `[mode, endPos, usedLoopLt]`：
+//   mode 0 = 常量假条件 → 宿主直接 return，不生成任何字节码
+//   mode 1 = 已走融合路径 → 宿主用 endPos / usedLoopLt 继续
+//   mode 2 = 不融合 → 宿主自己 expr(oc) + emit(JUMP_FALSE, 0)
+//
+// `oc` 的字段一律用 dynGet 动态读：静态按字段名读会被推成 char*，数字按字符串指针装箱。
+
+fn dynGet(m: map, k): value {
+  return m[k]
+}
+
+fn whileHeadSeed(oc: map, start, ctl, isConst, truthy, isIdNode, isNumNode,
+                 kindOf, idxOf, varOf, constOf, emit3, pushZero, op) {
+  // 闭包形参只被转发，各放一个证据锚点，避免被推成 long long。
+  if false { isConst(oc) }
+  if false { truthy(oc) }
+  if false { isIdNode(oc) }
+  if false { isNumNode(oc) }
+  if false { kindOf(oc) }
+  if false { idxOf(oc) }
+  if false { varOf(oc) }
+  if false { constOf(oc) }
+  if false { emit3(0, 0, 0) }
+  if false { pushZero() }
+
+  opLT = int(op[0])
+  opLTG = int(op[1])
+  opLTG2 = int(op[2])
+  opLTL2 = int(op[3])
+
+  if isConst(oc) {
+    if !truthy(oc) { return [0, 0, 0] }
+  }
+
+  if ctl { return [2, 0, 0] }
+
+  isLt = dynGet(oc, "type") == "binary" && dynGet(oc, "op") == "<"
+  if !isLt { return [2, 0, 0] }
+
+  left = dynGet(oc, "left")
+  right = dynGet(oc, "right")
+  if !isIdNode(left) { return [2, 0, 0] }
+
+  leftName = dynGet(left, "name")
+
+  if isNumNode(right) {
+    // 分支 1：左端 id、右端数字字面量。局部走 LOOP_LT，否则 LOOP_LT_GLOBAL。
+    if kindOf(leftName) == 0 {
+      emit3(opLT, idxOf(leftName), constOf(dynGet(right, "value")))
+    } else {
+      emit3(opLTG, varOf(leftName), constOf(dynGet(right, "value")))
+    }
+    pushZero()
+    return [1, start + 3, 1]
+  }
+
+  if !isIdNode(right) { return [2, 0, 0] }
+  rightName = dynGet(right, "name")
+  lk = kindOf(leftName)
+  rk = kindOf(rightName)
+
+  if lk == 2 && rk == 2 {
+    // 分支 2：两端都是全局变量 → LOOP_LT_GLOBAL2（4 字节，上限活读）。
+    emit3(opLTG2, varOf(leftName), varOf(rightName))
+    pushZero()
+    return [1, start + 2, 0]
+  }
+
+  if lk == 0 && rk == 0 {
+    // 分支 3：两端都是当前帧局部/参数 → LOOP_LT_LOCAL2（4 字节，上限活读）。
+    emit3(opLTL2, idxOf(leftName), idxOf(rightName))
+    pushZero()
+    return [1, start + 2, 0]
+  }
+
+  return [2, 0, 0]
+}

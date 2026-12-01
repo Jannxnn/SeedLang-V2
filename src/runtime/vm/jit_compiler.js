@@ -1,6 +1,28 @@
 'use strict';
 
 const { isClassicFibFuncRef } = require('./fast_builtin_ops');
+const { isDangerousObjectKey } = require('./object_key_safety');
+
+/**
+ * JIT 只允许发射除数确定非零的 `/` / `%`。其余情况一律回退字节码路径，
+ * 因为只有那里会检查零除数并抛 `Division by zero`（2026-11-24）。
+ */
+function _jitDivisorSafe(b) {
+    return typeof b === 'string'
+        && /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(b)
+        && Number(b) !== 0;
+}
+
+const _METHOD_PROP_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+/**
+ * 方法体原生编译只接受「安全可发射」的属性名：
+ * - `_` 开头：instance 私钥（`canAccessInstanceKey` 依赖 currentClass，原生路径拿不到）；
+ * - 危险键：`__proto__` / `constructor` / `prototype` / 运行时内部键。
+ */
+function _isUnsafeMethodProp(key) {
+    return typeof key !== 'string' || key.length === 0 || key.charCodeAt(0) === 95 /* _ */ || isDangerousObjectKey(key);
+}
 
 /**
  * True when generated leaf source uses a `v<idx>` name that the caller's wrapper does not
@@ -267,8 +289,8 @@ function _compileLeafFunction(vm, closure) {
             case 135: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}+${b}`; break; }
             case 21: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}-${b}`; break; }
             case 22: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}*${b}`; break; }
-            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}/${b}`; break; }
-            case 24: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}%${b}`; break; }
+            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `${a}/${b}`; break; }
+            case 24: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `${a}%${b}`; break; }
             case 25: { stack[stackDepth-1] = `-${stack[stackDepth-1]}`; break; }
             case 30: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}===${b}`; break; }
             case 31: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}!==${b}`; break; }
@@ -585,7 +607,7 @@ function _compileLeafFunction(vm, closure) {
                     if (name === 'asin') { stack[stackDepth++] = `Math.asin(${a})`; break; }
                     if (name === 'acos') { stack[stackDepth++] = `Math.acos(${a})`; break; }
                     if (name === 'atan') { stack[stackDepth++] = `Math.atan(${a})`; break; }
-                    if (name === 'toString') { stack[stackDepth++] = `String(${a})`; break; }
+                    if (name === 'toString') { return null; /* 容器口径见 builtins toString；JIT 不发射 String() 以免数组给 "3,4" */ }
                     if (name === 'toNumber') { stack[stackDepth++] = `Number(${a})`; break; }
                     if (name === 'int') { stack[stackDepth++] = `parseInt(${a})`; break; }
                     if (name === 'float') { stack[stackDepth++] = `parseFloat(${a})`; break; }
@@ -785,8 +807,8 @@ function _compileSelfRecursive(vm, closure) {
             }
             case 21: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}-${b})`; break; }
             case 22: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}*${b})`; break; }
-            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}/${b})`; break; }
-            case 24: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}%${b})`; break; }
+            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `(${a}/${b})`; break; }
+            case 24: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `(${a}%${b})`; break; }
             case 25: { stack[stackDepth-1] = `(-${stack[stackDepth-1]})`; break; }
             case 50: {
                 const len = code[ip++];
@@ -915,6 +937,7 @@ function _compileWhileBody(vm, code, consts, loopBodyStart, loopBodyEnd) {
     let stackDepth = 0;
     const stack = [];
     const usedGlobals = new Set();
+    const usedLocals = new Set();
     const usedArrays = new Set();
     const vars = vm.vars;
     const globalVals = vm._globalVals;
@@ -983,8 +1006,8 @@ function _compileWhileBody(vm, code, consts, loopBodyStart, loopBodyEnd) {
             case 20: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}+${b})`; break; }
             case 21: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}-${b})`; break; }
             case 22: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}*${b})`; break; }
-            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}/${b})`; break; }
-            case 24: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}%${b})`; break; }
+            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `(${a}/${b})`; break; }
+            case 24: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `(${a}%${b})`; break; }
             case 25: { stack[stackDepth-1] = `(-${stack[stackDepth-1]})`; break; }
             case 30: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}===${b})`; break; }
             case 31: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}!==${b})`; break; }
@@ -1027,7 +1050,21 @@ function _compileWhileBody(vm, code, consts, loopBodyStart, loopBodyEnd) {
             case 46: { stack[stackDepth-1] = `~${stack[stackDepth-1]}`; break; }
             case 47: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}<<${b})`; break; }
             case 48: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}>>${b})`; break; }
-            case 60: { ip += code[ip++] + 1; break; }
+            case 60: {
+                const backOff = code[ip++];
+                const backTarget = ip + backOff;
+                if (backTarget < loopBodyStart) {
+                    // 本层 while 的收尾回边（跳回条件头）：身体到此为止。
+                    // 此前把它当普通跳转往回走，导致身体重复编译（实测输出 NaN）。
+                    ip = loopBodyEnd;
+                } else if (backTarget < loopBodyEnd) {
+                    // 体中部的回边 = 嵌套循环，不支持——放弃整个 while 的 JIT
+                    return null;
+                } else {
+                    ip = backTarget;
+                }
+                break;
+            }
             case 61: {
                 const offset = code[ip++];
                 const jumpTarget = ip + offset;
@@ -1076,7 +1113,7 @@ function _compileWhileBody(vm, code, consts, loopBodyStart, loopBodyEnd) {
                 const obj = stack[--stackDepth];
                 if (obj && key) {
                     usedArrays.add(obj);
-                    stack[stackDepth++] = `${obj}[${key}]`;
+                    stack[stackDepth++] = `(${obj}[${key}]??null)`;
                 } else {
                     return null;
                 }
@@ -1087,7 +1124,9 @@ function _compileWhileBody(vm, code, consts, loopBodyStart, loopBodyEnd) {
                 const key = consts[ci];
                 const obj = stack[--stackDepth];
                 if (obj && key !== undefined) {
-                    stack[stackDepth++] = `${obj}[${JSON.stringify(key)}]`;
+                    stack[stackDepth++] = typeof key === 'string'
+                        ? `${obj}[${JSON.stringify(key)}]`
+                        : `(${obj}[${JSON.stringify(key)}]??null)`;
                 } else {
                     return null;
                 }
@@ -1121,7 +1160,7 @@ function _compileWhileBody(vm, code, consts, loopBodyStart, loopBodyEnd) {
                 const arr = stack[--stackDepth];
                 if (arr) {
                     usedArrays.add(arr);
-                    stack[stackDepth++] = `${arr}[${idx}]`;
+                    stack[stackDepth++] = `(${arr}[${idx}]??null)`;
                 } else {
                     return null;
                 }
@@ -1165,7 +1204,36 @@ function _compileWhileBody(vm, code, consts, loopBodyStart, loopBodyEnd) {
             }
             case 12: {
                 const li = code[ip++];
+                usedLocals.add(li);
                 stack[stackDepth++] = `l${li}`;
+                break;
+            }
+            case 13: {
+                const li = code[ip++];
+                usedLocals.add(li);
+                if (stackDepth > 0) {
+                    const val = stack[--stackDepth];
+                    const lName = `l${li}`;
+                    if (typeof val === 'string' && val.startsWith(lName + '+')) {
+                        bodySrc += `${lName}+=${val.slice(lName.length + 1)};`;
+                    } else if (typeof val === 'string' && val.startsWith(lName + '-')) {
+                        bodySrc += `${lName}-=${val.slice(lName.length + 1)};`;
+                    } else {
+                        bodySrc += `${lName}=${val};`;
+                    }
+                }
+                break;
+            }
+            case 92: {
+                const li = code[ip++];
+                usedLocals.add(li);
+                bodySrc += `l${li}++;`;
+                break;
+            }
+            case 93: {
+                const si = code[ip++]; const ai = code[ip++];
+                usedLocals.add(si); usedLocals.add(ai);
+                bodySrc += `l${si}+=l${ai};`;
                 break;
             }
             case 72: {
@@ -1179,7 +1247,7 @@ function _compileWhileBody(vm, code, consts, loopBodyStart, loopBodyEnd) {
                     if (name === 'round') { stack[stackDepth++] = `Math.round(${a})`; break; }
                     if (name === 'abs') { stack[stackDepth++] = `Math.abs(${a})`; break; }
                     if (name === 'sqrt') { stack[stackDepth++] = `Math.sqrt(${a})`; break; }
-                    if (name === 'toString') { stack[stackDepth++] = `String(${a})`; break; }
+                    if (name === 'toString') { return null; /* 容器口径见 builtins toString；JIT 不发射 String() */ }
                     if (name === 'pop') { stack[stackDepth++] = `(${a}).pop()`; break; }
                     if (name === 'shift') { stack[stackDepth++] = `(${a}).shift()`; break; }
                     if (name === 'keys') { stack[stackDepth++] = `Object.keys(${a})`; break; }
@@ -1221,6 +1289,9 @@ function _compileWhileBody(vm, code, consts, loopBodyStart, loopBodyEnd) {
                 }
                 const fnObj = stack[--stackDepth];
                 if (fnObj && typeof fnObj === 'object' && fnObj._nativeFnSrc) {
+                    // 只有「单条 return 表达式」可内联（与 _compileGlobalLoop 同规则），
+                    // 多语句/void 函数体在此内联会被语句级 POP 吞掉副作用。
+                    if (!_leafSrcIsSingleReturnExpr(fnObj._nativeFnSrc)) return null;
                     let inlined = fnObj._nativeFnSrc.replace(/^return\s+/, '').replace(/;$/, '');
                     for (let i = 0; i < n; i++) {
                         inlined = inlined.replace(new RegExp(`\\ba${i}\\b`, 'g'), `(${args[i]})`);
@@ -1272,7 +1343,16 @@ function _compileWhileCondition(vm, code, consts, condStart, condEnd) {
             case 2: stack[stackDepth++] = 'null'; break;
             case 3: stack[stackDepth++] = 'true'; break;
             case 4: stack[stackDepth++] = 'false'; break;
-            case 5: { stackDepth--; break; }
+            case 5: {
+                // 语句级 POP：被丢弃的表达式仍带副作用，必须作为语句发射（同 _compileGlobalLoop）。
+                const discarded = stackDepth > 0 ? stack[--stackDepth] : null;
+                if (discarded && typeof discarded === 'object' && discarded._leafStmts) {
+                    bodySrc += discarded._leafStmts + ';';
+                } else if (typeof discarded === 'string' && discarded && !discarded.startsWith('{')) {
+                    bodySrc += discarded + ';';
+                }
+                break;
+            }
             case 10: {
                 const gi = code[ip++];
                 const gVal = vm._globalVals ? vm._globalVals[gi] : undefined;
@@ -1287,7 +1367,7 @@ function _compileWhileCondition(vm, code, consts, condStart, condEnd) {
             case 20: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}+${b})`; break; }
             case 21: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}-${b})`; break; }
             case 22: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}*${b})`; break; }
-            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}/${b})`; break; }
+            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `(${a}/${b})`; break; }
             case 25: { stack[stackDepth-1] = `(-${stack[stackDepth-1]})`; break; }
             case 30: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}===${b})`; break; }
             case 31: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}!==${b})`; break; }
@@ -1339,8 +1419,8 @@ function _compileWhileCondition(vm, code, consts, condStart, condEnd) {
                             case 20: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}+${paren(b)}`; break; }
                             case 21: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}-${paren(b)}`; break; }
                             case 22: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${paren(a)}*${paren(b)}`; break; }
-                            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${paren(a)}/${paren(b)}`; break; }
-                            case 24: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${paren(a)}%${paren(b)}`; break; }
+                            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `${paren(a)}/${paren(b)}`; break; }
+                            case 24: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `${paren(a)}%${paren(b)}`; break; }
                             case 97: { const gi = code[ip++]; const ci = code[ip++]; usedGlobals.add(gi); thenSrc += `v${gi}+=${consts[ci]};`; break; }
                             case 98: { const ti = code[ip++]; const si = code[ip++]; usedGlobals.add(ti); usedGlobals.add(si); thenSrc += `v${ti}+=v${si};`; break; }
                             case 102: { const gi = code[ip++]; const ci = code[ip++]; usedGlobals.add(gi); thenSrc += `v${gi}=${consts[ci]};`; break; }
@@ -1499,7 +1579,38 @@ function _compileWhileCondition(vm, code, consts, condStart, condEnd) {
     return { condition: conditions.join('&&'), usedGlobals: [...usedGlobals] };
 }
 
-function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi) {
+/**
+ * leaf 函数源码是否可以安全地作为**表达式**内联进循环体。
+ * 只有「单条 return 表达式」形态才安全：
+ *   - 多条语句（如属性写入序列）内联进表达式栈后被语句级 POP 静默丢弃，副作用丢失；
+ *   - 无 return 的 void 函数内联后值语义错误（赋值表达式的值 ≠ null）。
+ * 不满足时调用方必须放弃整个循环的 JIT（回退通用分派，正确但慢）。
+ */
+function _leafSrcIsSingleReturnExpr(src) {
+    if (typeof src !== 'string') return false;
+    const m = /^return\s+([\s\S]+?)\s*;?\s*$/.exec(src.trim());
+    if (!m) return false;
+    return !m[1].includes(';');
+}
+
+/**
+ * leaf 函数源码 → 纯副作用语句体（参数已替换），用于语句级内联。
+ * leaf 编译器会在语句尾部合成 `return <末表达式>;`（隐式末值）——剥离它；
+ * 剥离后仍含 return（中体早退）或以 return 开头则返回 null（无法安全语句内联）。
+ */
+function _leafStmtsFor(src, argExprs) {
+    let out = String(src).trim();
+    if (/^return\b/.test(out)) return null;
+    out = out.replace(/;\s*return\b[^;]*;\s*$/, ';');
+    if (/\breturn\b/.test(out)) return null;
+    out = out.replace(/;\s*$/, '');
+    for (let i = 0; i < argExprs.length; i++) {
+        out = out.replace(new RegExp('\\ba' + i + '\\b', 'g'), `(${argExprs[i]})`);
+    }
+    return out;
+}
+
+function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi, loopCondGj) {
     let bodySrc = '';
     let ip = loopStart;
     let stackDepth = 0;
@@ -1512,6 +1623,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
     };
     const usedGlobals = new Set();
     const usedArrays = new Set();
+    const usedLocals = new Set();
     const vars = vm.vars;
 
     while (ip < code.length) {
@@ -1535,7 +1647,18 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
             case 2: stack[stackDepth++] = 'null'; break;
             case 3: stack[stackDepth++] = 'true'; break;
             case 4: stack[stackDepth++] = 'false'; break;
-            case 5: { stackDepth--; break; }
+            case 5: {
+                // 语句级 POP：void leaf 调用在此以语句形式发射（副作用保留）。
+                // 同样不能丢弃普通表达式（如成员方法调用 `v6.bump(1)`）——此前被静默吞掉，
+                // 循环里 `p.bump(1)` 这类语句等于没执行（输出错误且无声）。
+                const discarded = stackDepth > 0 ? stack[--stackDepth] : null;
+                if (discarded && typeof discarded === 'object' && discarded._leafStmts) {
+                    bodySrc += discarded._leafStmts + ';';
+                } else if (typeof discarded === 'string' && discarded && !discarded.startsWith('{')) {
+                    bodySrc += discarded + ';';
+                }
+                break;
+            }
             case 10: {
                 const gi = code[ip++];
                 const gVal = vm._globalVals ? vm._globalVals[gi] : undefined;
@@ -1555,6 +1678,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
             }
             case 12: {
                 const li = code[ip++];
+                usedLocals.add(li);
                 stack[stackDepth++] = `l${li}`;
                 break;
             }
@@ -1572,8 +1696,8 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
             case 104: { const ti = code[ip++]; const ai = code[ip++]; const bi = code[ip++]; usedGlobals.add(ti); usedGlobals.add(ai); usedGlobals.add(bi); bodySrc += `v${ti}=v${ai}+v${bi};`; break; }
             case 21: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}-${paren(b)}`; break; }
             case 22: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${paren(a)}*${paren(b)}`; break; }
-            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${paren(a)}/${paren(b)}`; break; }
-            case 24: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${paren(a)}%${paren(b)}`; break; }
+            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `${paren(a)}/${paren(b)}`; break; }
+            case 24: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `${paren(a)}%${paren(b)}`; break; }
             case 25: { stack[stackDepth-1] = `-${paren(stack[stackDepth-1])}`; break; }
             case 30: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}===${b}`; break; }
             case 31: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `${a}!==${b}`; break; }
@@ -1643,10 +1767,12 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                 if (obj && key) {
                     if (typeof key === 'string' && key.startsWith('"')) {
                         const propName = key.slice(1, -1);
+                        // 属性读不套 `??null`：它可能是方法调用的接收者 `(v5.get??null)()`
+                        // 会丢 this。元素/动态键读才需要把 undefined 归一成 VM 的 null。
                         stack[stackDepth++] = `${obj}.${propName}`;
                     } else {
                         usedArrays.add(obj);
-                        stack[stackDepth++] = `${obj}[${key}]`;
+                        stack[stackDepth++] = `(${obj}[${key}]??null)`;
                     }
                 } else {
                     return null;
@@ -1662,7 +1788,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                         stack[stackDepth++] = `${obj}.${key}`;
                     } else {
                         usedArrays.add(obj);
-                        stack[stackDepth++] = `${obj}[${JSON.stringify(key)}]`;
+                        stack[stackDepth++] = `(${obj}[${JSON.stringify(key)}]??null)`;
                     }
                 } else {
                     return null;
@@ -1730,7 +1856,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                 const arr = stack[--stackDepth];
                 if (arr) {
                     usedArrays.add(arr);
-                    stack[stackDepth++] = `${arr}[${idx}]`;
+                    stack[stackDepth++] = `(${arr}[${idx}]??null)`;
                 } else {
                     return null;
                 }
@@ -1757,7 +1883,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                     if (name === 'round') { stack[stackDepth++] = `Math.round(${a})`; break; }
                     if (name === 'abs') { stack[stackDepth++] = `Math.abs(${a})`; break; }
                     if (name === 'sqrt') { stack[stackDepth++] = `Math.sqrt(${a})`; break; }
-                    if (name === 'toString') { stack[stackDepth++] = `String(${a})`; break; }
+                    if (name === 'toString') { return null; /* 容器口径见 builtins toString；JIT 不发射 String() */ }
                     if (name === 'pop') { stack[stackDepth++] = `(${a}).pop()`; break; }
                     if (name === 'shift') { stack[stackDepth++] = `(${a}).shift()`; break; }
                     if (name === 'keys') { stack[stackDepth++] = `Object.keys(${a})`; break; }
@@ -1790,6 +1916,22 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                 }
                 return null;
             }
+            case 75: {
+                // NEW：与 case 63 的裸全局调用同路——交给 `__call` 构造实例
+                const nNew = code[ip++];
+                const newArgs = [];
+                for (let i = 0; i < nNew; i++) newArgs.unshift(stack[--stackDepth]);
+                const clsExpr = stack[--stackDepth];
+                if (typeof clsExpr === 'string' && /^v\d+$/.test(clsExpr)) {
+                    // 位置实参直传：`__call(fn,a0…)`，避免每次构造分配实参数组
+                    stack[stackDepth++] = newArgs.length
+                        ? `__call(${clsExpr},${newArgs.join(',')})`
+                        : `__call(${clsExpr})`;
+                } else {
+                    return null;
+                }
+                break;
+            }
             case 63: {
                 const n = code[ip++];
                 if (n === 1) {
@@ -1805,9 +1947,18 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                         break;
                     }
                     if (method && typeof method === 'object' && method._nativeFnSrc) {
-                        let inlined = method._nativeFnSrc.replace(/^return\s+/, '').replace(/;$/, '');
-                        inlined = inlined.replace(/\ba0\b/g, `(${arg})`);
-                        stack[stackDepth++] = `(${inlined})`;
+                        // 单条 return 表达式 → 内联为表达式；void/多语句（无 return）→
+                        // 压语句标记，由语句级 POP（case 5）作为语句发射——副作用得以保留。
+                        // 含 return 的多语句体两边都不成立，放弃整个循环。
+                        if (_leafSrcIsSingleReturnExpr(method._nativeFnSrc)) {
+                            let inlined = method._nativeFnSrc.replace(/^return\s+/, '').replace(/;$/, '');
+                            inlined = inlined.replace(/\ba0\b/g, `(${arg})`);
+                            stack[stackDepth++] = `(${inlined})`;
+                            break;
+                        }
+                        const stmts0 = _leafStmtsFor(method._nativeFnSrc, [arg]);
+                        if (stmts0 === null) return null;
+                        stack[stackDepth++] = { _leafStmts: stmts0 };
                         break;
                     }
                     if (typeof method === 'string') {
@@ -1817,10 +1968,19 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                             let fnSrc = fn._nativeFnSrc;
                             if (!fnSrc) { fnSrc = _compileLeafFunction(vm, fn); if (fnSrc) fn._nativeFnSrc = fnSrc; }
                             if (fnSrc) {
-                                let inlined = fnSrc.replace(/^return\s+/, '').replace(/;$/, '');
-                                inlined = inlined.replace(/\ba0\b/g, `(${arg})`);
-                                stack[stackDepth++] = `(${inlined})`;
-                                break;
+                                if (_leafSrcIsSingleReturnExpr(fnSrc)) {
+                                    let inlined = fnSrc.replace(/^return\s+/, '').replace(/;$/, '');
+                                    inlined = inlined.replace(/\ba0\b/g, `(${arg})`);
+                                    stack[stackDepth++] = `(${inlined})`;
+                                    break;
+                                }
+                                {
+                                    const stmtsB = _leafStmtsFor(fnSrc, [arg]);
+                                    if (stmtsB === null) return null;
+                                    stack[stackDepth++] = { _leafStmts: stmtsB };
+                                    break;
+                                }
+                                return null;
                             }
                         }
                         if (fn && typeof fn === 'function') {
@@ -1837,7 +1997,12 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                             return null;
                         }
                         if (fn && fn._type === 'closure') return null;
-                        stack[stackDepth++] = `${method}(${arg})`;
+                        // 同 n>=2：裸全局调用交给 JIT 的 `__call` 运行时分派（位置实参）
+                        if (/^v\d+$/.test(method)) {
+                            stack[stackDepth++] = `__call(${method},${arg})`;
+                        } else {
+                            stack[stackDepth++] = `${method}(${arg})`;
+                        }
                         break;
                     }
                 } else {
@@ -1846,11 +2011,18 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                     const fnRef = stack[--stackDepth];
                     if (fnRef && typeof fnRef === 'object' && fnRef._nativeFnSrc) {
                         const src = fnRef._nativeFnSrc;
-                        let inlined = src.replace(/^return\s+/, '').replace(/;$/, '');
-                        for (let i = 0; i < n; i++) {
-                            inlined = inlined.replace(new RegExp('\\ba' + i + '\\b', 'g'), `(${args[i]})`);
+                        // 同 case 63 n===1：单 return 表达式内联；void/多语句压语句标记
+                        if (_leafSrcIsSingleReturnExpr(src)) {
+                            let inlined = src.replace(/^return\s+/, '').replace(/;$/, '');
+                            for (let i = 0; i < n; i++) {
+                                inlined = inlined.replace(new RegExp('\\ba' + i + '\\b', 'g'), `(${args[i]})`);
+                            }
+                            stack[stackDepth++] = `(${inlined})`;
+                        } else {
+                            const stmts1 = _leafStmtsFor(src, args);
+                            if (stmts1 === null) return null;
+                            stack[stackDepth++] = { _leafStmts: stmts1 };
                         }
-                        stack[stackDepth++] = `(${inlined})`;
                     } else if (typeof fnRef === 'string') {
                         const varIdx = parseInt(fnRef.slice(1));
                         const fn = vm._globalVals ? vm._globalVals[varIdx] : undefined;
@@ -1865,17 +2037,30 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                             let fnSrc = fn._nativeFnSrc;
                             if (!fnSrc) { fnSrc = _compileLeafFunction(vm, fn); if (fnSrc) fn._nativeFnSrc = fnSrc; }
                             if (fnSrc) {
-                                let inlined = fnSrc.replace(/^return\s+/, '').replace(/;$/, '');
-                                for (let i = 0; i < n; i++) {
-                                    inlined = inlined.replace(new RegExp('\\ba' + i + '\\b', 'g'), `(${args[i]})`);
+                                if (_leafSrcIsSingleReturnExpr(fnSrc)) {
+                                    let inlined = fnSrc.replace(/^return\s+/, '').replace(/;$/, '');
+                                    for (let i = 0; i < n; i++) {
+                                        inlined = inlined.replace(new RegExp('\\ba' + i + '\\b', 'g'), `(${args[i]})`);
+                                    }
+                                    stack[stackDepth++] = `(${inlined})`;
+                                } else {
+                                    const stmtsD = _leafStmtsFor(fnSrc, args);
+                                    if (stmtsD === null) return null;
+                                    stack[stackDepth++] = { _leafStmts: stmtsD };
                                 }
-                                stack[stackDepth++] = `(${inlined})`;
                             } else {
                                 return null;
                             }
                         } else {
                             if (fn && fn._type === 'closure') return null;
-                            stack[stackDepth++] = `${fnRef}(${args.join(',')})`;
+                            // 裸全局调用（`Box(i)` / `f(a b)`）：编译期拿不到值，交给
+                            // JIT 的 `__call` 运行时分派（class 构造 / JS 函数 / 否则回退）；
+                            // 实参按位置直传，避免循环内每次调用分配数组
+                            if (/^v\d+$/.test(fnRef)) {
+                                stack[stackDepth++] = `__call(${fnRef},${args.join(',')})`;
+                            } else {
+                                stack[stackDepth++] = `${fnRef}(${args.join(',')})`;
+                            }
                         }
                     } else {
                         return null;
@@ -1889,9 +2074,9 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                 usedGlobals.add(gi);
                 bodySrc += `v${gi}+=${consts[ci]};`;
                 if (offset < 0) {
-                    return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], loopVar: gi, loopInc: consts[ci] };
+                    return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], usedLocals: [...usedLocals], loopVar: gi, loopInc: consts[ci] };
                 }
-                return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], loopVar: gi, loopInc: consts[ci] };
+                return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], usedLocals: [...usedLocals], loopVar: gi, loopInc: consts[ci] };
             }
             case 96: {
                 const gi = code[ip++]; const ci = code[ip++]; const offset = code[ip++];
@@ -1950,10 +2135,59 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                 }
                 break;
             }
+            case 95: {
+                // LOOP_LT（局部 < 常量）嵌套：while-form，计数器自增保留在体内
+                const li95 = code[ip++]; const ci95 = code[ip++]; const offset95 = code[ip++];
+                usedLocals.add(li95);
+                const inner95 = _compileGlobalLoop(vm, code, consts, ip, li95, ci95, -1);
+                if (inner95) {
+                    for (const g of inner95.usedGlobals) usedGlobals.add(g);
+                    for (const l of inner95.usedLocals) usedLocals.add(l);
+                    for (const a of inner95.usedArrays) usedArrays.add(a);
+                    bodySrc += `while(l${li95}<${consts[ci95]}){${inner95.bodySrc}}`;
+                    ip += offset95;
+                } else {
+                    return null;
+                }
+                break;
+            }
+            case 165: {
+                // LOOP_LT_LOCAL2 的嵌套形态：内层 while 以上限局部变量为界（活读）
+                const nli = code[ip++]; const nlj = code[ip++]; const noffset = code[ip++];
+                usedLocals.add(nli); usedLocals.add(nlj);
+                const inner165 = _compileGlobalLoop(vm, code, consts, ip, nli, -1, nlj);
+                if (inner165) {
+                    for (const g of inner165.usedGlobals) usedGlobals.add(g);
+                    for (const l of inner165.usedLocals) usedLocals.add(l);
+                    for (const a of inner165.usedArrays) usedArrays.add(a);
+                    bodySrc += `while(l${nli}<l${nlj}){${inner165.bodySrc}}`;
+                    ip += noffset;
+                } else {
+                    return null;
+                }
+                break;
+            }
+            case 164: {
+                // LOOP_LT_GLOBAL2 的嵌套形态：内层 while 以全局变量为上限（活读）。
+                // 与 case 96 不同：计数器自增保留在体内（while-form），上限为 v{gj} 活读。
+                const ngi = code[ip++]; const ngj = code[ip++]; const offset = code[ip++];
+                usedGlobals.add(ngi);
+                usedGlobals.add(ngj);
+                const inner = _compileGlobalLoop(vm, code, consts, ip, ngi, -1, ngj);
+                if (inner) {
+                    for (const g of inner.usedGlobals) usedGlobals.add(g);
+                    for (const a of inner.usedArrays) usedArrays.add(a);
+                    bodySrc += `while(v${ngi}<v${ngj}){${inner.bodySrc}}`;
+                    ip += offset;
+                } else {
+                    return null;
+                }
+                break;
+            }
             case 133: {
                 const gi = code[ip++]; const ci = code[ip++]; ip++;
                 usedGlobals.add(gi);
-                return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], loopVar: gi, loopInc: 1 };
+                return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], usedLocals: [...usedLocals], loopVar: gi, loopInc: 1 };
             }
             case 65: {
                 const ci = code[ip++];
@@ -1971,7 +2205,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
             case 60: {
                 const offset = code[ip++];
                 if (offset < 0) {
-                    return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], isWhileLoop: true };
+                    return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], usedLocals: [...usedLocals], isWhileLoop: true };
                 }
                 ip += offset;
                 break;
@@ -1981,13 +2215,14 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                 const cond = stack[--stackDepth];
                 const jumpTarget = ip + offset;
                 if (offset < 0) {
-                    return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], isWhileLoop: true, whileCond: cond };
+                    return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], usedLocals: [...usedLocals], isWhileLoop: true, whileCond: cond };
                 }
                 const compileBodyBlock = (startIp, endIp) => {
                     let bIp = startIp;
                     let bStackDepth = 0;
                     let bSrc = '';
                     const bUsedGlobals = new Set();
+                    const bUsedLocals = new Set();
                     const bStack = [];
                     let bHasBackJump = false;
                     let bElseEndIp = -1;
@@ -2009,12 +2244,14 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                             }
                             case 5: { bStackDepth--; break; }
                             case 10: { const gi = code[bIp++]; bUsedGlobals.add(gi); bStack[bStackDepth++] = `v${gi}`; break; }
+                            case 12: { const li = code[bIp++]; bUsedLocals.add(li); bStack[bStackDepth++] = `l${li}`; break; }
+                            case 13: { const li = code[bIp++]; bUsedLocals.add(li); if (bStackDepth > 0) { const val = bStack[--bStackDepth]; bSrc += `l${li}=${val};`; } break; }
                             case 11: { const gi = code[bIp++]; bUsedGlobals.add(gi); if (bStackDepth > 0) { const val = bStack[--bStackDepth]; bSrc += `v${gi}=${val};`; } break; }
                             case 20: { const b = bStack[--bStackDepth]; const a = bStack[--bStackDepth]; bStack[bStackDepth++] = `${a}+${b}`; break; }
                             case 21: { const b = bStack[--bStackDepth]; const a = bStack[--bStackDepth]; bStack[bStackDepth++] = `${a}-${b}`; break; }
                             case 22: { const b = bStack[--bStackDepth]; const a = bStack[--bStackDepth]; bStack[bStackDepth++] = `${a}*${b}`; break; }
-                            case 23: { const b = bStack[--bStackDepth]; const a = bStack[--bStackDepth]; bStack[bStackDepth++] = `${a}/${b}`; break; }
-                            case 24: { const b = bStack[--bStackDepth]; const a = bStack[--bStackDepth]; bStack[bStackDepth++] = `${paren(a)}%${paren(b)}`; break; }
+                            case 23: { const b = bStack[--bStackDepth]; const a = bStack[--bStackDepth]; if (!_jitDivisorSafe(b)) return null; bStack[bStackDepth++] = `${a}/${b}`; break; }
+                            case 24: { const b = bStack[--bStackDepth]; const a = bStack[--bStackDepth]; if (!_jitDivisorSafe(b)) return null; bStack[bStackDepth++] = `${paren(a)}%${paren(b)}`; break; }
                             case 30: { const b = bStack[--bStackDepth]; const a = bStack[--bStackDepth]; bStack[bStackDepth++] = `${a}===${b}`; break; }
                             case 31: { const b = bStack[--bStackDepth]; const a = bStack[--bStackDepth]; bStack[bStackDepth++] = `${a}!==${b}`; break; }
                             case 32: { const b = bStack[--bStackDepth]; const a = bStack[--bStackDepth]; bStack[bStackDepth++] = `${a}<${b}`; break; }
@@ -2092,7 +2329,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                             case 163: { const obj = bStack[--bStackDepth]; const key = bStack[--bStackDepth]; const val = bStack[--bStackDepth]; if (obj) { bSrc += `${obj}[${key}]=${val};`; bStack[bStackDepth++] = val; } break; }
                             case 149: { const val = bStack[--bStackDepth]; const arr = bStack[--bStackDepth]; if (arr) { bSrc += `${arr}.push(${val});`; bStack[bStackDepth++] = `${arr}`; } break; }
                             case 162: { const val = bStack[--bStackDepth]; const arr = bStack[--bStackDepth]; if (arr) { bSrc += `${arr}.push(${val});`; } break; }
-                            case 150: { const idx = bStack[--bStackDepth]; const arr = bStack[--bStackDepth]; if (arr) { bStack[bStackDepth++] = `${arr}[${idx}]`; } break; }
+                            case 150: { const idx = bStack[--bStackDepth]; const arr = bStack[--bStackDepth]; if (arr) { bStack[bStackDepth++] = `(${arr}[${idx}]??null)`; } break; }
                             case 151: { const arr = bStack[--bStackDepth]; if (arr) { bStack[bStackDepth++] = `${arr}.length`; } break; }
                             case 72: {
                                 const bName = consts[code[bIp++]];
@@ -2105,7 +2342,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                                     if (bName === 'round') { bStack[bStackDepth++] = `Math.round(${a})`; break; }
                                     if (bName === 'abs') { bStack[bStackDepth++] = `Math.abs(${a})`; break; }
                                     if (bName === 'sqrt') { bStack[bStackDepth++] = `Math.sqrt(${a})`; break; }
-                                    if (bName === 'toString') { bStack[bStackDepth++] = `String(${a})`; break; }
+                                    if (bName === 'toString') { return null; /* 容器口径见 builtins toString；JIT 不发射 String() */ }
                                     if (bName === 'pop') { bStack[bStackDepth++] = `(${a}).pop()`; break; }
                                     if (bName === 'shift') { bStack[bStackDepth++] = `(${a}).shift()`; break; }
                                     if (bName === 'keys') { bStack[bStackDepth++] = `Object.keys(${a})`; break; }
@@ -2131,14 +2368,61 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                                 }
                                 return null;
                             }
+                            case 61: {
+                                // 嵌套 if：递归编译 then / else 块（此前 default → null，
+                                // 外层循环里只要出现嵌套分支就整体放弃 loop-JIT）。
+                                const bOff = code[bIp++];
+                                const bCond = bStack[--bStackDepth];
+                                if (bOff < 0 || !bCond) return null;
+                                const bTarget = bIp + bOff;
+                                const bTrue = compileBodyBlock(bIp, bTarget);
+                                if (!bTrue || bTrue.hasBackJump) return null;
+                                for (const g of bTrue.usedGlobals) bUsedGlobals.add(g);
+                                if (bTrue.usedLocals) for (const l of bTrue.usedLocals) bUsedLocals.add(l);
+                                if (bTrue.elseEndIp > 0) {
+                                    const bElse = compileBodyBlock(bTarget, bTrue.elseEndIp);
+                                    if (!bElse || bElse.hasBackJump) return null;
+                                    for (const g of bElse.usedGlobals) bUsedGlobals.add(g);
+                                    if (bElse.usedLocals) for (const l of bElse.usedLocals) bUsedLocals.add(l);
+                                    bSrc += `if(${bCond}){${bTrue.src}}else{${bElse.src}}`;
+                                    bIp = bTrue.elseEndIp;
+                                } else {
+                                    bSrc += `if(${bCond}){${bTrue.src}}`;
+                                    bIp = bTarget;
+                                }
+                                break;
+                            }
+                            case 52: {
+                                const bKey = bStack[--bStackDepth];
+                                const bObj = bStack[--bStackDepth];
+                                if (bObj && bKey) {
+                                    bStack[bStackDepth++] = `(${bObj}[${bKey}]??null)`;
+                                } else {
+                                    return null;
+                                }
+                                break;
+                            }
+                            case 172: {
+                                const bci = code[bIp++];
+                                const bKey = consts[bci];
+                                const bObj = bStack[--bStackDepth];
+                                if (bObj && bKey !== undefined) {
+                                    if (typeof bKey === 'string') bStack[bStackDepth++] = `${bObj}.${bKey}`;
+                                    else bStack[bStackDepth++] = `(${bObj}[${JSON.stringify(bKey)}]??null)`;
+                                } else {
+                                    return null;
+                                }
+                                break;
+                            }
                             default: return null;
                         }
                     }
-                    return { src: bSrc, usedGlobals: bUsedGlobals, hasBackJump: bHasBackJump, elseEndIp: bElseEndIp, stackDepth: bStackDepth, stack: bStack };
+                    return { src: bSrc, usedGlobals: bUsedGlobals, usedLocals: bUsedLocals, hasBackJump: bHasBackJump, elseEndIp: bElseEndIp, stackDepth: bStackDepth, stack: bStack };
                 };
                 const trueResult = compileBodyBlock(ip, jumpTarget);
                 if (!trueResult) { return null; }
                 for (const g of trueResult.usedGlobals) usedGlobals.add(g);
+                if (trueResult.usedLocals) for (const l of trueResult.usedLocals) usedLocals.add(l);
                 if (trueResult.hasBackJump && trueResult.src) {
                     bodySrc += `while(${cond}){${trueResult.src}}`;
                     ip = jumpTarget;
@@ -2146,6 +2430,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                     const elseResult = compileBodyBlock(jumpTarget, trueResult.elseEndIp);
                     if (!elseResult) { return null; }
                     for (const g of elseResult.usedGlobals) usedGlobals.add(g);
+                    if (elseResult.usedLocals) for (const l of elseResult.usedLocals) usedLocals.add(l);
                     if (trueResult.stackDepth > 0 && elseResult.stackDepth > 0 && code[trueResult.elseEndIp] === 11) {
                         const storeGi = code[trueResult.elseEndIp + 1];
                         usedGlobals.add(storeGi);
@@ -2171,7 +2456,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                 const jumpTarget = ip + offset;
                 if (offset < 0) {
                     stackDepth--;
-                    return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], isWhileLoop: true, whileCond: cond };
+                    return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], usedLocals: [...usedLocals], isWhileLoop: true, whileCond: cond };
                 }
                 const inner = _compileGlobalLoop(vm, code, consts, ip, -1, -1);
                 if (inner && inner.isWhileLoop) {
@@ -2192,7 +2477,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                 const cond = `${a}${cmpOp}${b}`;
                 const jumpTarget = ip + offset;
                 if (offset < 0) {
-                    return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], isWhileLoop: true, whileCond: cond };
+                    return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], usedLocals: [...usedLocals], isWhileLoop: true, whileCond: cond };
                 }
                 const inner = _compileGlobalLoop(vm, code, consts, ip, -1, -1);
                 if (inner && inner.isWhileLoop) {
@@ -2208,7 +2493,7 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
                 break;
             }
             case 255: {
-                return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays] };
+                return { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays], usedLocals: [...usedLocals] };
             }
             case 66: {
                 const catchOffset = code[ip++];
@@ -2274,7 +2559,6 @@ function _compileGlobalLoop(vm, code, consts, loopStart, loopCondGi, loopCondCi)
             default: return null;
         }
     }
-    return bodySrc ? { bodySrc, usedGlobals: [...usedGlobals], usedArrays: [...usedArrays] } : null;
 }
 
 function _compileLocalLoop(vm, code, consts, loopStart, loopCondLi, loopCondCi) {
@@ -2318,7 +2602,7 @@ function _compileLocalLoop(vm, code, consts, loopStart, loopCondLi, loopCondCi) 
                 break;
             }
             case 22: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}*${b})`; break; }
-            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}/${b})`; break; }
+            case 23: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; if (!_jitDivisorSafe(b)) return null; stack[stackDepth++] = `(${a}/${b})`; break; }
             case 21: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}-${b})`; break; }
             case 25: { stack[stackDepth-1] = `(-${stack[stackDepth-1]})`; break; }
             case 20: { const b = stack[--stackDepth]; const a = stack[--stackDepth]; stack[stackDepth++] = `(${a}+${b})`; break; }
@@ -2432,13 +2716,171 @@ function _compileLocalLoop(vm, code, consts, loopStart, loopCondLi, loopCondCi) 
     return bodySrc ? { bodySrc, usedLocals: [...usedLocals] } : null;
 }
 
+/**
+ * 方法体原生编译：把 class 方法的字节码编成 `function(self, a0, ...)` 并缓存到 method 对象。
+ *
+ * 为什么需要：方法调用此前逐个 opcode 走 `_executeOpInline`（400k 次 `p.norm()` ≈ 600ms，
+ * 对手写 JS 约 230×）。包装闭包分配只占约 2%，真正的成本是通用分派。
+ *
+ * 有意保持狭窄：只接直线代码（常量 / 局部槽 / 属性读写 / 四则 / 比较 / return / push），
+ * 任何分支、循环、调用、全局读写、捕获变量、私有键都返回 null，调用方回退现有解释路径。
+ * 语义等价性优先于覆盖率。
+ */
+function _compileSimpleMethod(vm, method) {
+    if (!method) return null;
+    if (method._nativeMethod !== undefined) return method._nativeMethod;
+    let fn = null;
+    try { fn = _compileSimpleMethodInner(vm, method); } catch (e) { fn = null; }
+    method._nativeMethod = fn;
+    return fn;
+}
+
+function _compileSimpleMethodInner(vm, method) {
+    if (method.fiber || method.isStatic) return null;
+    const code = method.code;
+    const consts = method.consts || [];
+    if (!Array.isArray(code) || code.length === 0) return null;
+    if (!vm._validateJitConsts(consts)) return null;
+    const paramCount = (method.params || []).length;
+    let maxLocal = paramCount;
+    const stack = [];
+    let src = '';
+    let ip = 0;
+
+    const push = (expr, lit) => { stack.push({ expr, lit }); };
+    const pop = () => (stack.length ? stack.pop() : null);
+    const note = (idx) => { if (idx > maxLocal) maxLocal = idx; };
+    const literal = (v) => {
+        if (typeof v === 'number') return String(v);
+        if (typeof v === 'boolean') return String(v);
+        if (v === null) return 'null';
+        if (typeof v === 'string') return JSON.stringify(v);
+        return null;
+    };
+    const finish = (bodySrc) => {
+        const localCount = Math.max(method.localCount || 0, maxLocal + 1);
+        if (localCount > 16) return null;
+        /**
+         * 同时产出两个签名：
+         *   - `s` 版（`function(s,a0…){var l0=s;…}`）：解释器方法分派 / run_fast 直接调用；
+         *   - `this` 版（`function(a0…){var l0=this;…}`）：挂到实例原型上，
+         *     `p.norm()` 不再经过「包装函数 → 原生方法」两跳（实测包装占方法负载 ~21%）。
+         * 两者从同一份字节码发射，语义完全一致。
+         */
+        const build = (selfExpr) => {
+            let body = `var l0=${selfExpr};`;
+            for (let i = 0; i < paramCount; i++) body += `var l${i + 1}=a${i};`;
+            for (let i = paramCount + 1; i < localCount; i++) body += `var l${i};`;
+            body += bodySrc;
+            const params = [];
+            if (selfExpr === 's') params.push('s');
+            for (let i = 0; i < paramCount; i++) params.push(`a${i}`);
+            try {
+                const maker = vm._safeNewFunction([], 'return function(' + params.join(',') + '){' + body + '}');
+                return maker ? maker() : null;
+            } catch (e) { return null; }
+        };
+        const fn = build('s');
+        if (fn) {
+            // 失败不阻断主路径：原型侧会回退到共享包装函数
+            method._nativeThisMethod = build('this') || null;
+        }
+        return fn;
+    };
+
+    while (ip < code.length) {
+        const op = code[ip++];
+        switch (op) {
+            case 0: break;
+            case 1: {
+                const v = consts[code[ip++]];
+                const expr = literal(v);
+                if (expr === null) return null;
+                push(expr, v);
+                break;
+            }
+            case 2: push('null', null); break;
+            case 3: push('true', true); break;
+            case 4: push('false', false); break;
+            case 5: pop(); break;
+            case 12: { const li = code[ip++]; note(li); push(`l${li}`); break; }
+            case 13: {
+                const li = code[ip++]; note(li);
+                const v = pop();
+                if (!v) return null;
+                src += `l${li}=${v.expr};`;
+                break;
+            }
+            case 20: case 21: case 22: case 24: case 135: {
+                const b = pop(), a = pop();
+                if (!a || !b) return null;
+                // 取模只有在除数确定非零时才允许原生发射，否则回退字节码路径抛错。
+                if (op === 24 && !_jitDivisorSafe(b.expr)) return null;
+                const m = op === 20 || op === 135 ? '+' : op === 21 ? '-' : op === 22 ? '*' : '%';
+                push(`(${a.expr}${m}${b.expr})`, undefined);
+                break;
+            }
+            case 25: {
+                const a = stack[stack.length - 1];
+                if (!a) return null;
+                a.expr = `(-${a.expr})`; a.lit = undefined;
+                break;
+            }
+            case 32: case 33: case 34: case 35: {
+                const b = pop(), a = pop();
+                if (!a || !b) return null;
+                const m = op === 32 ? '<' : op === 33 ? '<=' : op === 34 ? '>' : '>=';
+                push(`(${a.expr}${m}${b.expr})`, undefined);
+                break;
+            }
+            case 172: {
+                const key = consts[code[ip++]];
+                const o = pop();
+                if (!o || _isUnsafeMethodProp(key)) return null;
+                push(_METHOD_PROP_IDENT_RE.test(key) ? `${o.expr}.${key}` : `${o.expr}[${JSON.stringify(key)}]`, undefined);
+                break;
+            }
+            case 53: {
+                const o = pop(), k = pop(), v = pop();
+                if (!o || !k || !v) return null;
+                if (typeof k.lit !== 'string' || _isUnsafeMethodProp(k.lit)) return null;
+                src += `${o.expr}[${JSON.stringify(k.lit)}]=${v.expr};`;
+                push(v.expr, v.lit);
+                break;
+            }
+            case 149: {
+                const v = pop(), arr = pop();
+                if (!v || !arr) return null;
+                src += `${arr.expr}.push(${v.expr});`;
+                push(arr.expr, undefined);
+                break;
+            }
+            case 64: case 143: {
+                const v = stack.length ? stack[stack.length - 1] : { expr: 'null' };
+                return finish(`${src}return ${v.expr};`);
+            }
+            case 91: { const li = code[ip++]; note(li); return finish(`${src}return l${li};`); }
+            case 121: case 122: case 123: case 124: {
+                const a = code[ip++], b = code[ip++];
+                note(a); note(b);
+                const m = op === 121 ? '+' : op === 122 ? '-' : op === 123 ? '*' : '/';
+                if (op === 124) return null; // 除零语义由解释路径负责
+                return finish(`${src}return (l${a}${m}l${b});`);
+            }
+            default: return null;
+        }
+    }
+    return finish(`${src}return null;`);
+}
+
 function wireJitCompiler(VMProto) {
     VMProto._compileLeafFunction = function (closure) { return _compileLeafFunction(this, closure); };
     VMProto._compileSelfRecursive = function (closure) { return _compileSelfRecursive(this, closure); };
     VMProto._compileWhileBody = function (code, consts, loopBodyStart, loopBodyEnd) { return _compileWhileBody(this, code, consts, loopBodyStart, loopBodyEnd); };
     VMProto._compileWhileCondition = function (code, consts, condStart, condEnd) { return _compileWhileCondition(this, code, consts, condStart, condEnd); };
-    VMProto._compileGlobalLoop = function (code, consts, loopStart, loopCondGi, loopCondCi) { return _compileGlobalLoop(this, code, consts, loopStart, loopCondGi, loopCondCi); };
+    VMProto._compileGlobalLoop = function (code, consts, loopStart, loopCondGi, loopCondCi, loopCondGj) { return _compileGlobalLoop(this, code, consts, loopStart, loopCondGi, loopCondCi, loopCondGj); };
     VMProto._compileLocalLoop = function (code, consts, loopStart, loopCondLi, loopCondCi) { return _compileLocalLoop(this, code, consts, loopStart, loopCondLi, loopCondCi); };
+    VMProto._compileSimpleMethod = function (method) { return _compileSimpleMethod(this, method); };
 }
 
 module.exports = {
@@ -2448,5 +2890,6 @@ module.exports = {
     _compileWhileCondition,
     _compileGlobalLoop,
     _compileLocalLoop,
+    _compileSimpleMethod,
     wireJitCompiler
 };

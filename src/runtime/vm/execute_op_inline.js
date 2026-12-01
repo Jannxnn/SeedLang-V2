@@ -18,6 +18,7 @@ const { isReturnOpcodeValue, isComputedReturnOpcodeValue } = require('./return_o
 const { consumeExecutionBudget, consumeExecutionBudgetBatch } = require('./execution_budget');
 const { _decodeAmpCompressedString } = require('./amp');
 const { isClassicFibFuncRef: _isClassicFibFuncRef, canUseFastFib: _canUseFastFib, tryFastBuiltinUnaryCall: _tryFastBuiltinUnaryCall, hydrateBuiltinGlobals: _hydrateBuiltinGlobals, NO_FAST_BUILTIN: _NO_FAST_BUILTIN } = require('./fast_builtin_ops');
+const { promiseMethod: _promiseMethod } = require('./promise_ops');
 const { MAX_FRAME_DEPTH, ensureOperandHeadroom, enforceAggregateCount, enforceAggregateMerge } = require('./frame_limits');
 
 const _EXEC_BUDGET_TIME_SLICE = 4096;
@@ -663,6 +664,9 @@ function _executeOpInline(op) {
             if (this.strict && typeof a !== 'number') {
                 throw new SeedLangError(`Cannot modulo ${typeof a} and ${typeof b}`, 'TypeError', 0, this.callStack);
             }
+            if (b === 0) {
+                throw new SeedLangError('Division by zero', 'RuntimeError', 0, this.callStack);
+            }
             this.stack.push(a % b); 
             break; 
         }
@@ -832,6 +836,18 @@ function _executeOpInline(op) {
                 } else {
                     this.stack.push(o[k] ?? null);
                 }
+            } else if (typeof Promise !== 'undefined' && o instanceof Promise) {
+                /**
+                 * 原生 Promise 的成员访问：`then` / `catch` 必须包一层，把
+                 * SeedLang 闭包回调转成 JS 回调（VM 闭包是 `_type:'closure'` 对象，
+                 * JS 直接 `.then(closure)` 会把它当普通值）。
+                 */
+                if (k === 'then' || k === 'catch') {
+                    this.stack.push((args) => _promiseMethod(this, o, k, args));
+                } else {
+                    const v = o[k];
+                    this.stack.push(typeof v === 'function' ? (args) => v.call(o, ...args) : (v !== undefined ? v : null));
+                }
             } else if (o?._type === 'module') {
                 const fn = o.exports[k];
                 this.stack.push(typeof fn === 'function' ? (args) => fn(args) : fn ?? null);
@@ -938,6 +954,18 @@ function _executeOpInline(op) {
                     this.stack.push((args) => o.state === 'done');
                 } else {
                     this.stack.push(o[k] ?? null);
+                }
+            } else if (typeof Promise !== 'undefined' && o instanceof Promise) {
+                /**
+                 * 原生 Promise 的成员访问：`then` / `catch` 必须包一层，把
+                 * SeedLang 闭包回调转成 JS 回调（VM 闭包是 `_type:'closure'` 对象，
+                 * JS 直接 `.then(closure)` 会把它当普通值）。
+                 */
+                if (k === 'then' || k === 'catch') {
+                    this.stack.push((args) => _promiseMethod(this, o, k, args));
+                } else {
+                    const v = o[k];
+                    this.stack.push(typeof v === 'function' ? (args) => v.call(o, ...args) : (v !== undefined ? v : null));
                 }
             } else if (o?._type === 'module') {
                 const fn = o.exports[k];
@@ -1977,7 +2005,15 @@ function _executeOpInline(op) {
             }
             if (typeof idx === 'number') {
                 if (Array.isArray(arr) || typeof arr === 'string') {
-                    this.stack[this.stack.length - 1] = arr[idx] ?? null;
+                    /**
+                     * 负索引回溯，与解释器 `evaluateMember` 的
+                     * `effectiveIndex = index < 0 ? len + index : index` 一致。
+                     * 只有负数会走到这里（上面已有 `idx >= 0 && idx < len` 的快路径），
+                     * 所以热路径没有额外成本。
+                     */
+                    let i = idx;
+                    if (i < 0) i += arr.length;
+                    this.stack[this.stack.length - 1] = (i >= 0 ? arr[i] : undefined) ?? null;
                     break;
                 }
                 if (arr && arr._type === undefined) {
@@ -2019,6 +2055,20 @@ function _executeOpInline(op) {
             const ci = this.code[this.ip++];
             const offset = this.code[this.ip++];
             if (!(this._globalVals[gi] < this.consts[ci])) this.ip += offset;
+            break;
+        }
+        case OP.LOOP_LT_GLOBAL2: {
+            const gi = this.code[this.ip++];
+            const gj = this.code[this.ip++];
+            const offset = this.code[this.ip++];
+            if (!(this._globalVals[gi] < this._globalVals[gj])) this.ip += offset;
+            break;
+        }
+        case OP.LOOP_LT_LOCAL2: {
+            const li = this.code[this.ip++];
+            const lj = this.code[this.ip++];
+            const offset = this.code[this.ip++];
+            if (!(this.stack[this._fp + li] < this.stack[this._fp + lj])) this.ip += offset;
             break;
         }
         case OP.INC_GLOBAL: {

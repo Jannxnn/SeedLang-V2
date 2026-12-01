@@ -3,6 +3,9 @@ import * as path from 'path';
 import { execFileSync } from 'child_process';
 import {
   getClcWin32GccLinkSuffix,
+  CLC_GPU_LIBS_MINGW,
+  CLC_WIN32_GPU_RT_FILENAME,
+  resolveClcWin32GpuRtSourcePath,
   getClcWin32MsvcLinkLibs,
   resolveClcWin32RtSourcePath,
   resolveClcWin32ToolsClcDir,
@@ -15,6 +18,8 @@ export type ClcNativeCompileOptions = {
   clcRequireNative?: boolean;
   /** MinGW/MSVC Win32 link extras; omit for legacy plain console link line */
   clcSubsystem?: 'windows' | 'console';
+  /** `c_link "..."` 收集到的额外链接库（由 compileToC 回填）。 */
+  cLinkLibs?: string[];
 };
 
 /**
@@ -26,22 +31,33 @@ const CLC_CONSOLE_EXTRA_LIBS = ['-ladvapi32', '-lshell32'];
 
 /** MinGW Win32 link flags as argv items (registry/shell libs even without a subsystem). */
 function mingwLinkArgs(opt: ClcNativeCompileOptions): string[] {
+  const extra = (opt.cLinkLibs || []).map((l) => `-l${l}`);
   if (!opt.clcSubsystem) {
-    return process.platform === 'win32' ? [...CLC_CONSOLE_EXTRA_LIBS] : [];
+    return [...(process.platform === 'win32' ? CLC_CONSOLE_EXTRA_LIBS : []), ...extra];
   }
-  return getClcWin32GccLinkSuffix(opt.clcSubsystem);
+  const base = getClcWin32GccLinkSuffix(opt.clcSubsystem);
+  /* GPU 后端：只有运行时源在仓库里才追加 D3D12 库，避免无 SDK 环境整体编译失败。 */
+  if (opt.clcSubsystem === 'windows' && resolveClcWin32GpuRtSourcePath(__dirname)) {
+    return [...base, ...CLC_GPU_LIBS_MINGW.map((l) => `-l${l}`), ...extra];
+  }
+  return [...base, ...extra];
 }
 
 /** MSVC `/link …` tail as argv items. Mirrors the historical shell-string behavior. */
 function msvcLinkArgs(opt: ClcNativeCompileOptions): string[] {
-  if (!opt.clcSubsystem) return ['/link', 'advapi32.lib', 'shell32.lib'];
+  const extra = (opt.cLinkLibs || []).map((l) => (l.endsWith('.lib') ? l : `${l}.lib`));
+  if (!opt.clcSubsystem) return ['/link', 'advapi32.lib', 'shell32.lib', ...extra];
   if (opt.clcSubsystem === 'windows') {
-    return ['/link', '/SUBSYSTEM:WINDOWS', ...getClcWin32MsvcLinkLibs().split(/\s+/).filter(Boolean)];
+    const base = getClcWin32MsvcLinkLibs();
+    const gpu = resolveClcWin32GpuRtSourcePath(__dirname)
+      ? ' ' + CLC_GPU_LIBS_MINGW.map((l) => `${l}.lib`).join(' ')
+      : '';
+    return ['/link', '/SUBSYSTEM:WINDOWS', ...(base + gpu).split(/\s+/).filter(Boolean), ...extra];
   }
-  return ['/link', '/SUBSYSTEM:CONSOLE', 'advapi32.lib', 'shell32.lib'];
+  return ['/link', '/SUBSYSTEM:CONSOLE', 'advapi32.lib', 'shell32.lib', ...extra];
 }
 
-/** Source list as argv items: generated `.c` plus Win32 runtime when subsystem windows. */
+/** Source list as argv items: generated `.c` plus Win32 runtime (+ GPU runtime) when subsystem windows. */
 function clcCompileSourceArgs(outputPath: string, options: ClcNativeCompileOptions): string[] {
   if (options.clcSubsystem !== 'windows') {
     return [outputPath];
@@ -52,7 +68,8 @@ function clcCompileSourceArgs(outputPath: string, options: ClcNativeCompileOptio
     console.error('Expected tools/clc/sl_win32_rt.c in the Seed repo (GUI subsystem needs wWinMain).');
     process.exit(2);
   }
-  return [outputPath, rt];
+  const gpuRt = resolveClcWin32GpuRtSourcePath(__dirname);
+  return gpuRt ? [outputPath, rt, gpuRt] : [outputPath, rt];
 }
 
 /**
@@ -89,6 +106,89 @@ type CompilerCandidate = {
   env?: NodeJS.ProcessEnv;
 };
 
+/**
+ * gcc 的 `-march` 档位：本机实测（Rocket Lake / gcc 15.2，2026-11-23，3~7 轮配对中位数）。
+ *
+ * | 档位             | nested  | loop    |
+ * |------------------|---------|---------|
+ * | `x86-64`（默认） | 1.951x  | 1.792x  |
+ * | `x86-64-v2`      | 1.858x  | 1.793x  |
+ * | `x86-64-v3`      | 1.908x  | 0.961x  |
+ * | `x86-64-v4`      | 0.776x  | 0.722x  |
+ * | `native`         | 1.000x  | 1.000x  |
+ *
+ * 两个结论都和直觉相反：
+ * 1. GCC 默认档位只有 SSE2，比开向量化慢近一倍 —— 不显式指定等于白扔一半性能。
+ * 2. **`x86-64-v4` 比 `native` 还快 23%~26%**。`native` 在本机解析成
+ *    `-march=rocketlake`，其专属 `-mtune` 模型倾向发 256-bit 向量；`v4` 走通用
+ *    模型、倾向 512-bit，在这两处循环上更划算。GCC 对这颗 CPU 的专属调优是帮倒忙的。
+ *
+ * 但不能无条件写死 v4：AVX-512 指令在不支持的 CPU 上是**非法指令（SIGILL 崩溃）**，
+ * 不是降速。所以先探一次编译机能力，不支持就退回 `native`。
+ * `SEED_CLC_MARCH` 可强制覆盖（`x86-64-v4` / `x86-64-v3` / `native` / `none`）。
+ */
+let cachedMarchFlag: string | null = null;
+
+/** 编译机是否支持 AVX-512（`-march=native` 展开后的 `-mavx512f` 是否为 enabled）。 */
+function hostHasAvx512(gccExe: string, env?: NodeJS.ProcessEnv): boolean {
+  try {
+    const out = String(
+      execFileSync(gccExe, ['-march=native', '-Q', '--help=target'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: env || process.env,
+        timeout: 8000,
+        encoding: 'utf8',
+      })
+    );
+    return /-mavx512f\s+\[enabled\]/.test(out);
+  } catch {
+    return false;
+  }
+}
+
+function resolveClcMarchFlag(gccExe: string, env?: NodeJS.ProcessEnv): string {
+  if (cachedMarchFlag !== null) return cachedMarchFlag;
+  const override = (process.env.SEED_CLC_MARCH || '').trim();
+  if (override) {
+    cachedMarchFlag = override === 'none' ? '' : `-march=${override}`;
+    return cachedMarchFlag;
+  }
+  if (process.arch !== 'x64') {
+    cachedMarchFlag = '-march=native';
+    return cachedMarchFlag;
+  }
+  cachedMarchFlag = hostHasAvx512(gccExe, env) ? '-march=x86-64-v4' : '-march=native';
+  return cachedMarchFlag;
+}
+
+/**
+ * gcc 的优化 flag 串（不含 `-I`/`-o` 等路径项）。
+ *
+ * `-flto`：实测在 array 基准上稳定快 20%（7 轮 0.76~0.85）。CLC 是单文件生成，
+ * 收益不来自跨编译单元，而是 LTO 放宽了内联阈值，把 `sl_arr_get`/`sl_arr_push_int`
+ * 的编码分派压进了热循环。`SEED_CLC_LTO=0` 可关闭（排查 setjmp/longjmp 相关
+ * 稳定性问题时有用）。
+ */
+function resolveClcOptFlags(gccExe: string, env?: NodeJS.ProcessEnv): string[] {
+  const flags = ['-O3'];
+  const march = resolveClcMarchFlag(gccExe, env);
+  if (march) flags.push(march);
+  if (process.env.SEED_CLC_LTO !== '0') flags.push('-flto');
+  return flags;
+}
+
+/**
+ * 回退编译器（PATH 上的裸 `gcc` / `clang`）的 flag 串。
+ *
+ * 和主候选的区别是**不加 `-flto`**：回退链意味着"主编译器不可用"，此时最该避免的是
+ * 再引入链接器差异（clang 需要能用 LTO plugin 的 ld，mingw 环境不一定）。`-march` 则
+ * 沿用同一个探测结果 —— 探测失败时 `resolveClcMarchFlag` 会退回 `native`，不会写死 v4。
+ */
+function resolveFallbackOptFlags(): string[] {
+  const march = resolveClcMarchFlag('gcc', process.env);
+  return march ? ['-O3', march] : ['-O3'];
+}
+
 const COMPILE_TIMEOUT_MS = 300000;
 const RUN_TIMEOUT_MS = 30000;
 const MAX_BUFFER = 64 * 1024 * 1024;
@@ -117,6 +217,110 @@ function compilerDiagnostics(err: any, maxLines = 20): string {
 type CompileAttempt = { name: string; kind: 'missing' | 'failed'; diagnostics: string };
 
 /**
+ * **tcc 的复合字面量限制**（2026-11-24 实测）：
+ *
+ *     (SlValue[]){ SL_BOX_INT(1), SL_BOX_INT(2) }   → tcc: index too large
+ *     (SlValue[]){{ SL_INT, .ival = 1 }, …}        → tcc / gcc 都能编
+ *
+ * tcc 接受结构体复合字面量本身，但**不接受用函数调用/嵌套复合字面量作为元素初值**。
+ * 生成器给 gcc 的 C 保持原样（快照不能动），只在编译回退到 tcc 时把
+ * `(SlValue[]){…}` 的元素改写成花括号初始化器。语义逐字等价：tag + union 字段，
+ * `SL_BOX_ARR/MAP` 的空指针分支用"运行时选 tag"表达。
+ */
+function splitTopLevelInitItems(text: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let par = 0, brace = 0, bracket = 0;
+  let inStr = false, escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; continue; }
+    if (c === '(') par++;
+    else if (c === ')') par--;
+    else if (c === '{') brace++;
+    else if (c === '}') brace--;
+    else if (c === '[') bracket++;
+    else if (c === ']') bracket--;
+    else if (c === ',' && par === 0 && brace === 0 && bracket === 0) {
+      out.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  out.push(text.slice(start));
+  return out.filter(s => s.trim().length > 0);
+}
+
+function callArgument(text: string, name: string): string | null {
+  const s = text.trim();
+  if (!s.startsWith(name + '(') || !s.endsWith(')')) return null;
+  return s.slice(name.length + 1, -1);
+}
+
+function tccCompatibleSlValueInit(item: string): string {
+  const s = item.trim();
+  /** 已经是 `{…}` 形态就别动（`sl_display_*` 等运行时里的数组）。 */
+  if (s.startsWith('{')) return s;
+  let x: string | null;
+  if (s === 'sl_null()') return '{ SL_NULL, .ival = 0 }';
+  if ((x = callArgument(s, 'SL_BOX_INT')) !== null) return `{ SL_INT, .ival = (long long)(${x}) }`;
+  if ((x = callArgument(s, 'sl_int')) !== null) return `{ SL_INT, .ival = (long long)(${x}) }`;
+  if ((x = callArgument(s, 'SL_BOX_DBL')) !== null) return `{ SL_DBL, .dval = (double)(${x}) }`;
+  if ((x = callArgument(s, 'sl_dbl')) !== null) return `{ SL_DBL, .dval = (double)(${x}) }`;
+  if ((x = callArgument(s, 'SL_BOX_STR')) !== null) return `{ SL_STR, .sval = strdup(${x}) }`;
+  if ((x = callArgument(s, 'sl_str_view')) !== null) return `{ SL_STR, .sval = (char*)(${x}) }`;
+  if ((x = callArgument(s, 'SL_BOX_BOOL')) !== null) return `{ SL_BOOL, .ival = (${x}) ? 1 : 0 }`;
+  if ((x = callArgument(s, 'sl_bool')) !== null) return `{ SL_BOOL, .ival = (${x}) ? 1 : 0 }`;
+  if ((x = callArgument(s, 'SL_BOX_ARR')) !== null) {
+    return `{ (${x}) ? SL_ARR : SL_NULL, .aval = (struct SlArray_s*)(${x}) }`;
+  }
+  if ((x = callArgument(s, 'SL_BOX_MAP')) !== null) {
+    return `{ (${x}) ? SL_MAP : SL_NULL, .mval = (struct SlMap_s*)(${x}) }`;
+  }
+  if ((x = callArgument(s, 'sl_ptr')) !== null) return `{ SL_PTR, .pval = (void*)(${x}) }`;
+  if ((x = callArgument(s, 'sl_closure_ptr')) !== null) {
+    return `{ SL_CLOSURE, .pval = (void*)(intptr_t)(long long)(${x}) }`;
+  }
+  /* 未知形态原样保留：gcc 路径完全不受影响，tcc 仍会明确报错而不是静默错值。 */
+  return s;
+}
+
+function tccCompatibleCSource(src: string): string | null {
+  const marker = '(SlValue[]){';
+  if (!src.includes(marker)) return null;
+  let out = '', pos = 0;
+  for (;;) {
+    const start = src.indexOf(marker, pos);
+    if (start < 0) { out += src.slice(pos); break; }
+    out += src.slice(pos, start);
+    /** 扫到与开头配对的 `}`（只数花括号；字符串里的 `{}` 不算）。 */
+    let i = start + marker.length, depth = 1, inStr = false, escaped = false;
+    for (; i < src.length && depth > 0; i++) {
+      const c = src[i];
+      if (inStr) {
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') { inStr = true; continue; }
+      if (c === '{') depth++;
+      else if (c === '}') depth--;
+    }
+    const inner = src.slice(start + marker.length, i - 1);
+    const rewritten = splitTopLevelInitItems(inner).map(tccCompatibleSlValueInit).join(', ');
+    out += marker + rewritten + '}';
+    pos = i;
+  }
+  return out;
+}
+
+/**
  * After writing CLC `.c`, try local gcc / cl / gcc / clang / tcc to produce `exePath` and run once.
  *
  * 实现说明：历史上这里用 execSync 拼 shell 命令字符串。有两个坑：
@@ -137,6 +341,21 @@ export function runClcNativeCompile(
   const mingwExtra = mingwLinkArgs(options);
   const clLink = msvcLinkArgs(options);
   const srcArgs = clcCompileSourceArgs(outputPath, options);
+  /**
+   * tcc 专用的等价 C：只改 `(SlValue[]){…}` 的元素初始化写法，gcc/cl 仍读原文件。
+   * 生成物与快照一律保持原样，避免把编译器兜底的兼容问题扩散到代码生成契约。
+   */
+  let tccSrcArgs = srcArgs;
+  let tccRewritePath = '';
+  try {
+    const rawSrc = fs.readFileSync(outputPath, 'utf8');
+    const fixed = tccCompatibleCSource(rawSrc);
+    if (fixed && fixed !== rawSrc) {
+      tccRewritePath = outputPath.replace(/\.c$/i, '.tcc.c');
+      fs.writeFileSync(tccRewritePath, fixed);
+      tccSrcArgs = srcArgs.map(a => a === outputPath ? tccRewritePath : a);
+    }
+  } catch { /* 读不到源文件就保持原参数，错误仍由编译器正常报告 */ }
   const toolsClcDir = resolveClcWin32ToolsClcDir(__dirname);
   const gccInc = fs.existsSync(toolsClcDir) ? ['-I', toolsClcDir] : [];
   const msvcInc = fs.existsSync(toolsClcDir) ? ['/I', toolsClcDir] : [];
@@ -158,7 +377,7 @@ export function runClcNativeCompile(
         name: 'gcc-O3+cuda',
         exe: gccExe,
         args: [
-          '-O3', '-march=native', ...(ompFlag ? [ompFlag] : []), ...gccInc,
+          ...resolveClcOptFlags(gccExe, gccEnv), ...(ompFlag ? [ompFlag] : []), ...gccInc,
           '-I', cudaInclude, '-L', cudaLib, '-lcudart',
           '-o', exePath, ...srcArgs, ...mingwExtra
         ],
@@ -176,7 +395,7 @@ export function runClcNativeCompile(
       name: 'gcc-O3',
       exe: gccExe,
       args: [
-        '-O3', '-march=native', ...(ompFlag ? [ompFlag] : []), ...gccInc,
+        ...resolveClcOptFlags(gccExe, gccEnv), ...(ompFlag ? [ompFlag] : []), ...gccInc,
         '-o', exePath, ...srcArgs, ...mingwExtra
       ],
       env: gccEnv
@@ -194,7 +413,7 @@ export function runClcNativeCompile(
     name: 'gcc',
     exe: 'gcc',
     args: [
-      '-O2', ...(ompFlag ? [ompFlag] : []), ...gccInc,
+      ...resolveFallbackOptFlags(), ...(ompFlag ? [ompFlag] : []), ...gccInc,
       '-o', exePath.replace('.exe', ''), ...srcArgs, '-lm', ...mingwExtra
     ]
   });
@@ -202,16 +421,23 @@ export function runClcNativeCompile(
     name: 'clang',
     exe: 'clang',
     args: [
-      '-O2', ...(ompFlag ? [ompFlag] : []), ...gccInc,
+      ...resolveFallbackOptFlags(), ...(ompFlag ? [ompFlag] : []), ...gccInc,
       '-o', exePath.replace('.exe', ''), ...srcArgs, '-lm', ...mingwExtra
     ]
   });
   const tccPath = path.resolve(__dirname, '..', '..', 'tools', 'tcc', 'tcc', 'tcc.exe');
   if (fs.existsSync(tccPath)) {
+    /**
+     * tcc 兜底只编 Win32 外壳，不含 GPU 运行时：tcc 既没有 D3D12 头，
+     * 也不支持 `-ld3d12`。带 GPU 的程序在没有 gcc/clang 的机器上会明确失败，
+     * 而不是给出一个"能启动但画不出东西"的假产物。
+     */
+    const tccSources = tccSrcArgs.filter((a) => !a.endsWith(CLC_WIN32_GPU_RT_FILENAME));
+    const tccLibs = mingwExtra.filter((a) => !CLC_GPU_LIBS_MINGW.some((l) => a === `-l${l}`));
     compilers.push({
       name: 'tcc',
       exe: tccPath,
-      args: [...gccInc, '-o', exePath, ...srcArgs, ...mingwExtra]
+      args: [...gccInc, '-o', exePath, ...tccSources, ...tccLibs]
     });
   }
 
@@ -246,6 +472,9 @@ export function runClcNativeCompile(
         diagnostics: missing ? '' : compilerDiagnostics(err),
       });
     }
+  }
+  if (tccRewritePath) {
+    try { fs.unlinkSync(tccRewritePath); } catch { /* 清理失败不影响编译结果 */ }
   }
 
   /** 真正跑起来了却拒绝这份代码的编译器（`missing` 的不算 —— 那是"没装"，不是"代码错"）。 */

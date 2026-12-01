@@ -1,0 +1,62 @@
+// SeedLang 实现的 if 语句代码生成 —— Phase 4 任务 B 第二十三刀
+//
+// 这是第一块**代码生成**（不是纯谓词）：`ifStmt()` 的 `stmt()` 频次占 16.3%
+// （295 语料 11607 条语句里 1907 条是 if），仅次于 assign。
+//
+// ABI 口径：种子做**驱动**，宿主注入回调。不能把宿主对象当形参再调它的方法——
+// CLC 对形参对象上的成员调用会生成 `sl_unknown`，破坏 31/31 严格编译。
+// 所以九个能力全部拆成独立形参，每个形参只用一种 arity。
+//
+// 与 JS 版的逐字对应（src/runtime/vm/compiler.js: ifStmt）：
+//   oc = optimizeExpr(condition)
+//   if isConstant(oc):
+//       if evalConstant(oc): 编译 then
+//       elif else 存在: else 是 if → 递归 elseIf，否则编译 else
+//       return
+//   expr(oc); elsePos = emit(JUMP_FALSE, 0); 编译 then
+//   if else 存在: endPos = emit(JUMP, 0); patch(elsePos); [else 分支]; patch(endPos)
+//   else: patch(elsePos)
+//
+// `else` 是关键字，不能写 `node.else`，用 dynGet 动态读。
+
+fn dynGet(m: map, k): value {
+  return m[k]
+}
+
+fn ifStmtSeed(node: map, prep, isConst, truthy, exprFn, emit2, patchAt, stmts, elseIf, opJF, opJ) {
+  // 五个闭包形参都只被转发，各放一个证据锚点，避免被推成 long long。
+  if false { prep(node) }
+  if false { isConst(node) }
+  if false { truthy(node) }
+  if false { exprFn(node) }
+  if false { elseIf(node) }
+  if false { stmts(node) }
+
+  oc = prep(node.condition)
+
+  if isConst(oc) {
+    if truthy(oc) {
+      stmts(node.then)
+      return
+    }
+    e = dynGet(node, "else")
+    if e != null {
+      if dynGet(e, "type") == "if" { elseIf(e) } else { stmts(e) }
+    }
+    return
+  }
+
+  exprFn(oc)
+  elsePos = emit2(opJF, 0)
+  stmts(node.then)
+
+  e = dynGet(node, "else")
+  if e != null {
+    endPos = emit2(opJ, 0)
+    patchAt(elsePos)
+    if dynGet(e, "type") == "if" { elseIf(e) } else { stmts(e) }
+    patchAt(endPos)
+  } else {
+    patchAt(elsePos)
+  }
+}

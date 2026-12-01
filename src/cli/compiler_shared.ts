@@ -1,5 +1,8 @@
-export function collectLocalVars(body: any[], params: string[], outerLocals?: Set<string>): { locals: Set<string>, initExprs: Map<string, any>, reassignedVars: Set<string>, forInScopedVars: Set<string> } {
+export function collectLocalVars(body: any[], params: string[], outerLocals?: Set<string>): { locals: Set<string>, initExprs: Map<string, any>, reassignedVars: Set<string>, forInScopedVars: Set<string>, explicitDecls: Set<string> } {
     const locals = new Set<string>();
+    // [2026-11-23] 显式 let/var/const 声明的名字。与裸赋值区分：前者要求函数内局部，
+    // 后者对顶层同名变量保持写穿全局语义。供 CLC codegen 的 shadowTopLocal 判定使用。
+    const explicitDecls = new Set<string>();
     const paramSet = new Set(params);
     const forInitVars = new Set<string>();
     const forInScopedVars = new Set<string>();
@@ -52,6 +55,7 @@ export function collectLocalVars(body: any[], params: string[], outerLocals?: Se
             }
         }
         if (node.type === 'VarDecl' && node.name && !paramSet.has(node.name)) {
+            explicitDecls.add(node.name);
             locals.add(node.name);
             if (node.value && !isBranch && !firstAssignInBranch.has(node.name)) {
                 initExprs.set(node.name, node.value);
@@ -160,7 +164,7 @@ export function collectLocalVars(body: any[], params: string[], outerLocals?: Se
     for (const v of forInitVars) forInScopedVars.delete(v);
     for (const v of firstAssignInBranch) initExprs.delete(v);
     for (const v of forInScopedVars) { locals.delete(v); reassignedVars.delete(v); initExprs.delete(v); }
-    return { locals, initExprs, reassignedVars, forInScopedVars };
+    return { locals, initExprs, reassignedVars, forInScopedVars, explicitDecls };
 }
 
 export function hasLoopInBody(body: any[]): boolean {

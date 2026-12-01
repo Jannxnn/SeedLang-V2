@@ -1,0 +1,147 @@
+// SeedLang 实现的闭包捕获扫描 —— Phase 4 任务 B 第九刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的
+//   Compiler._scanForCapturedVars() 与 Compiler._scanDirectCapturedVars()。
+// 两块都靠宿主注入共享状态与宿主行为：Set.add、Object.create(null)、
+// Object.keys、Array.isArray、in 判断，以及 _collectLocalVars 回调。
+//
+// 注入函数参数：
+//   scanForSeed(node, localScope, capturedSet, depth,
+//               collectLocal, isArr, isObj, keysOf, hasIn,
+//               addCaptured, newScope, isFnBoundary, isIdType)
+//   scanDirectSeed(node, localScope, outerScope, capturedSet,
+//                  isArr, isObj, keysOf, hasIn, addCaptured, isFnBoundary, isIdType)
+
+fn isFnBoundarySeed(t) {
+  if t == "function" { return true }
+  if t == "FunctionDef" { return true }
+  if t == "lambda" { return true }
+  if t == "Lambda" { return true }
+  if t == "ArrowFunction" { return true }
+  if t == "Arrow" { return true }
+  return false
+}
+
+fn isIdSeed(t) {
+  if t == "identifier" { return true }
+  if t == "id" { return true }
+  if t == "Identifier" { return true }
+  return false
+}
+
+// JS 版 scanInner 不把嵌套函数当边界：函数体里所有 identifier 都参与捕获判断。
+fn scanInnerSeed(node, localScope, innerLocals, capturedSet, isArr, isObj, keysOf, hasIn, addCaptured) {
+  if node == null || !isObj(node) { return null }
+
+  if isIdSeed(node.type) {
+    name = node.name
+    if hasIn(localScope, name) && !hasIn(innerLocals, name) {
+      addCaptured(capturedSet, name)
+    }
+  }
+
+  ks = keysOf(node)
+  for i in range(0, len(ks)) {
+    k = ks[i]
+    if k == "type" { continue }
+    v = node[k]
+    if isArr(v) {
+      for j in range(0, len(v)) {
+        scanInnerSeed(v[j], localScope, innerLocals, capturedSet, isArr, isObj, keysOf, hasIn, addCaptured)
+      }
+    } else if v != null && isObj(v) {
+      scanInnerSeed(v, localScope, innerLocals, capturedSet, isArr, isObj, keysOf, hasIn, addCaptured)
+    }
+  }
+  return null
+}
+
+fn scanForSeed(node, localScope, capturedSet, depth, collectLocal, isArr, isObj, keysOf, hasIn, addCaptured, newScope, isFnBoundary, isIdType) {
+  // CLC 证据锚点：addCaptured 在本函数里只被转发给 scanInnerSeed。
+  // 死代码分支给类型推断留下"这是闭包"的证据，运行时无副作用。
+  if false { addCaptured(capturedSet, "") }
+  if node == null || !isObj(node) { return null }
+
+  if isFnBoundary(node.type) {
+    innerLocals = newScope()
+    innerLocalCount = 0
+    params = node.params
+    if params == null { params = [] }
+    for i in range(0, len(params)) {
+      p = params[i]
+      if !hasIn(innerLocals, p) {
+        innerLocals[p] = innerLocalCount
+        innerLocalCount = innerLocalCount + 1
+      }
+    }
+
+    body = node.body
+    if body != null {
+      bodyArr = body
+      if !isArr(body) { bodyArr = [body] }
+      for i in range(0, len(bodyArr)) {
+        innerLocalCount = collectLocal(bodyArr[i], innerLocals, innerLocalCount, node)
+      }
+      if depth >= 0 {
+        scanInnerSeed(body, localScope, innerLocals, capturedSet, isArr, isObj, keysOf, hasIn, addCaptured)
+      }
+      for i in range(0, len(bodyArr)) {
+        scanForSeed(bodyArr[i], localScope, capturedSet, depth + 1, collectLocal,
+                    isArr, isObj, keysOf, hasIn, addCaptured, newScope, isFnBoundary, isIdType)
+      }
+    }
+    return null
+  }
+
+  // 普通 identifier 节点不递归；与 JS 版提前 return 一致。
+  if isIdType(node.type) { return null }
+
+  ks = keysOf(node)
+  for i in range(0, len(ks)) {
+    k = ks[i]
+    if k == "type" { continue }
+    v = node[k]
+    if isArr(v) {
+      for j in range(0, len(v)) {
+        scanForSeed(v[j], localScope, capturedSet, depth, collectLocal,
+                    isArr, isObj, keysOf, hasIn, addCaptured, newScope, isFnBoundary, isIdType)
+      }
+    } else if v != null && isObj(v) {
+      scanForSeed(v, localScope, capturedSet, depth, collectLocal,
+                  isArr, isObj, keysOf, hasIn, addCaptured, newScope, isFnBoundary, isIdType)
+    }
+  }
+  return null
+}
+
+fn scanDirectSeed(node, localScope, outerScope, capturedSet, isArr, isObj, keysOf, hasIn, addCaptured, isFnBoundary, isIdType) {
+  // CLC 证据锚点：同上，addCaptured 只被转发给 scanInnerSeed。
+  if false { addCaptured(capturedSet, "") }
+  if node == null || !isObj(node) { return null }
+  if isFnBoundary(node.type) { return null }
+
+  if isIdType(node.type) {
+    name = node.name
+    if !hasIn(localScope, name) && hasIn(outerScope, name) {
+      addCaptured(capturedSet, name)
+    }
+    return null
+  }
+
+  ks = keysOf(node)
+  for i in range(0, len(ks)) {
+    k = ks[i]
+    if k == "type" { continue }
+    v = node[k]
+    if isArr(v) {
+      for j in range(0, len(v)) {
+        scanDirectSeed(v[j], localScope, outerScope, capturedSet,
+                       isArr, isObj, keysOf, hasIn, addCaptured, isFnBoundary, isIdType)
+      }
+    } else if v != null && isObj(v) {
+      scanDirectSeed(v, localScope, outerScope, capturedSet,
+                     isArr, isObj, keysOf, hasIn, addCaptured, isFnBoundary, isIdType)
+    }
+  }
+  return null
+}

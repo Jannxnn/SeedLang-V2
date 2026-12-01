@@ -8,12 +8,92 @@ const { Parser } = require('./parser');
 const { OBJECT_SPREAD_MARKER, _fastFibNonNegInt } = require('./shared');
 const { _decodeAmpCompressedString } = require('./amp');
 
+// Phase 4 任务 B：编译器的纯函数子模块可由 SeedLang 实现。默认全关（字段为 null），
+// 开关 SEED_VM_COMPILER_SEED=1|all|constant-fold|opcode|peephole|emit|var|ast|locals|captured|contains
+// 时按字段改走种子版。
+const { createSeedConstantFolder } = require('./compiler_seed');
+const _seedConstFolder = createSeedConstantFolder();
+
+// 驱动式种子（stmt_if.seed）需要宿主注入回调。回调只依赖 Compiler 实例，
+// 所以按实例缓存一份，避免每条 if 语句都重新分配九个闭包。
+// 用 WeakMap 而不是实例字段：不往 Compiler 上加可枚举属性，零副作用。
+const _ifStmtHostCache = new WeakMap();
+function ifStmtHostOf(self) {
+    let host = _ifStmtHostCache.get(self);
+    if (host) return host;
+    host = [
+        (n) => self.optimizeExpr(n),
+        (n) => self.isConstant(n),
+        (n) => !!self.evalConstant(n),
+        (n) => self.expr(n),
+        (op, arg) => self.emit(op, arg),
+        (pos) => { self.code[pos + 1] = self.code.length - pos - 2; },
+        (list) => { for (const s of list) self.stmt(s); },
+        (n) => self.ifStmt(n),
+        OP.JUMP_FALSE,
+        OP.JUMP,
+    ];
+    _ifStmtHostCache.set(self, host);
+    return host;
+}
+
+// 驱动式种子（stmt_while_head.seed）的宿主能力。同样按实例缓存。
+// kindOf 归一成数字，避免把 {type,idx} 这种异构对象跨 ABI 传：
+//   -1 = 既不是局部也不是全局；0 = 当前帧局部/参数；1 = 捕获变量；2 = 全局。
+const _whileHeadHostCache = new WeakMap();
+function whileHeadHostOf(self) {
+    let host = _whileHeadHostCache.get(self);
+    if (host) return host;
+    const kindOf = (name) => {
+        const r = self.findLocal(name);
+        if (r !== -1) return r.type === 'local' ? 0 : 1;
+        return self.globalVars.has(name) ? 2 : -1;
+    };
+    host = [
+        (n) => self.isConstant(n),
+        (n) => !!self.evalConstant(n),
+        (n) => !!(n && (n.type === 'id' || n.type === 'identifier' || n.type === 'Identifier')),
+        (n) => !!(n && n.type === 'number'),
+        kindOf,
+        (name) => { const r = self.findLocal(name); return r === -1 ? -1 : r.idx; },
+        (name) => self.var(name),
+        (v) => self.const(v),
+        (op, a, b) => self.emit(op, a, b),
+        () => { self.code.push(0); },
+        [OP.LOOP_LT, OP.LOOP_LT_GLOBAL, OP.LOOP_LT_GLOBAL2, OP.LOOP_LT_LOCAL2],
+    ];
+    _whileHeadHostCache.set(self, host);
+    return host;
+}
+
+// Phase 4 任务 B 第二十五刀：expr() 的 and/or 短路代码生成。
+// emit 的 arity 拆成两个回调（emit1 / emit2），因为种子侧两种调用混用同一个
+// 形参会让 CLC 生成 SlClosure / SlClosure2 互转。
+const _shortCircuitHostCache = new WeakMap();
+function shortCircuitHostOf(self) {
+    let host = _shortCircuitHostCache.get(self);
+    if (host) return host;
+    host = [
+        (n) => self.expr(n),                              // exprFn
+        (op) => self.emit(op),                            // emit1
+        (op, arg) => self.emit(op, arg),                  // emit2
+        (pos, val) => self.patch(pos, val),               // patchFn
+        () => self.code.length,                           // codeLen
+        [OP.JUMP_FALSE_PEEK, OP.JUMP, OP.POP],            // 算子注入（数组，不用标量）
+    ];
+    _shortCircuitHostCache.set(self, host);
+    return host;
+}
+
 // Optional: Tail-call optimizer (loaded at runtime if available)
 let _TailCallOptimizerCtor = null;
 try { _TailCallOptimizerCtor = require('../../jit/tail-call.js').TailCallOptimizer; } catch(_) {}
 
 class Compiler {
     _isClassicFibAstNode(node) {
+        if (_seedConstFolder && _seedConstFolder.isClassicFibAstNode) {
+            return _seedConstFolder.isClassicFibAstNode(node);
+        }
         if (!node || node.type !== 'function') return false;
         if (!node.name || !Array.isArray(node.params) || node.params.length !== 1) return false;
         const p = node.params[0];
@@ -40,6 +120,9 @@ class Compiler {
         return (d1 === 1 && d2 === 2) || (d1 === 2 && d2 === 1);
     }
     _isSeriesSumFuncAstNode(node) {
+        if (_seedConstFolder && _seedConstFolder.isSeriesSumFuncAstNode) {
+            return _seedConstFolder.isSeriesSumFuncAstNode(node);
+        }
         if (!node || node.type !== 'function' || !node.name || !Array.isArray(node.params) || node.params.length !== 1) return false;
         const unwrapAssign = (stmt) => {
             if (!stmt) return null;
@@ -67,6 +150,9 @@ class Compiler {
         return ret && ret.type === 'return' && ret.value && ret.value.type === 'id' && ret.value.name === acc;
     }
     _isSeriesSquareMinusFuncAstNode(node) {
+        if (_seedConstFolder && _seedConstFolder.isSeriesSquareMinusFuncAstNode) {
+            return _seedConstFolder.isSeriesSquareMinusFuncAstNode(node);
+        }
         if (!node || node.type !== 'function' || !node.name || !Array.isArray(node.params) || node.params.length !== 1) return false;
         const unwrapAssign = (stmt) => {
             if (!stmt) return null;
@@ -98,6 +184,9 @@ class Compiler {
         return mul.left.type === 'id' && mul.right.type === 'id' && mul.left.name === idx && mul.right.name === idx && ret && ret.type === 'return' && ret.value && ret.value.type === 'id' && ret.value.name === acc;
     }
     _isSeriesSquareFuncAstNode(node) {
+        if (_seedConstFolder && _seedConstFolder.isSeriesSquareFuncAstNode) {
+            return _seedConstFolder.isSeriesSquareFuncAstNode(node);
+        }
         if (!node || node.type !== 'function' || !node.name || !Array.isArray(node.params) || node.params.length !== 1) return false;
         const unwrapAssign = (stmt) => {
             if (!stmt) return null;
@@ -127,6 +216,9 @@ class Compiler {
         return mul.left.type === 'id' && mul.right.type === 'id' && mul.left.name === idx && mul.right.name === idx && ret && ret.type === 'return' && ret.value && ret.value.type === 'id' && ret.value.name === acc;
     }
     _getPushRangeReturnArrayFuncSpec(node) {
+        if (_seedConstFolder && _seedConstFolder.getPushRangeReturnArrayFuncSpec) {
+            return _seedConstFolder.getPushRangeReturnArrayFuncSpec(node);
+        }
         if (!node || node.type !== 'function' || !node.name || !Array.isArray(node.params) || node.params.length !== 0) return null;
         const body = node.body;
         if (!Array.isArray(body) || body.length !== 3) return null;
@@ -170,6 +262,9 @@ class Compiler {
         return { end };
     }
     _isOnlyZeroArgCallableUsage(node, name) {
+        if (_seedConstFolder && _seedConstFolder.isOnlyZeroArgCallableUsage) {
+            return _seedConstFolder.isOnlyZeroArgCallableUsage(node, name);
+        }
         if (node == null) return true;
         if (Array.isArray(node)) {
             for (let i = 0; i < node.length; i++) {
@@ -194,6 +289,9 @@ class Compiler {
         return true;
     }
     _isOnlyConstCallableUsage(node, name) {
+        if (_seedConstFolder && _seedConstFolder.isOnlyConstCallableUsage) {
+            return _seedConstFolder.isOnlyConstCallableUsage(node, name);
+        }
         if (node == null) return true;
         if (Array.isArray(node)) {
             for (let i = 0; i < node.length; i++) {
@@ -222,6 +320,10 @@ class Compiler {
         return true;
     }
     _canElideClassicFibFunction(astBody, idx, node) {
+        if (_seedConstFolder && _seedConstFolder.canElideClassicFibFunction) {
+            return _seedConstFolder.canElideClassicFibFunction(astBody, idx, node,
+                (n, name) => this._isOnlyConstCallableUsage(n, name));
+        }
         if (!this._isClassicFibAstNode(node)) return false;
         const name = node.name;
         for (let i = idx + 1; i < astBody.length; i++) {
@@ -230,6 +332,7 @@ class Compiler {
         return true;
     }
     _peephole() {
+        if (_seedConstFolder && _seedConstFolder.peephole) return _seedConstFolder.peephole(this.code, this._opStarts);
         const code = this.code;
         const len = code.length;
         /**
@@ -274,6 +377,22 @@ class Compiler {
         }
     }
     _markClassicFibFuncs() {
+        // Phase 4 任务 B 第十七刀：整块搬到 fib_mark.seed。
+        // 判定在种子里，副作用（写 f._isClassicFib / 调试站点）留在宿主：
+        // 种子返回 [{idx, ok, ip}]，这里只负责落标记。
+        if (_seedConstFolder && _seedConstFolder.scanFibFuncs) {
+            const results = _seedConstFolder.scanFibFuncs(this.code, this.consts);
+            for (let i = 0; i < results.length; i++) {
+                const r = results[i];
+                const f = this.consts[r.idx];
+                if (!f || typeof f !== 'object') continue;
+                f._isClassicFib = !!r.ok;
+                // 保留原调试通道：S1..S12 的失败站点等价于「结束时 ip 停在哪」。
+                if (r.ok) globalThis.__cfOk = true;
+                else { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'ip=' + r.ip; }
+            }
+            return;
+        }
         const code = this.code;
         const consts = this.consts;
         for (let i = 0; i < consts.length; i++) {
@@ -282,38 +401,55 @@ class Compiler {
             const params = f.params || [];
             const start = f.start | 0;
             const end = f.end | 0;
+            // 2026-11-18：头部长度放宽（18 → 24）——LT_CONST_RETURN_LOCAL（144）变体
+            // 的条件融合形态含 4 字节零填充，身体跨度更长。
             if (params.length !== 1 || start < 0 || end <= start + 18 || end > code.length) {
-                f._isClassicFib = false;
+                globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S1-length'; f._isClassicFib = false;
                 continue;
             }
             let ip = start;
-            if (code[ip++] !== OP.GET_LOCAL) { f._isClassicFib = false; continue; }
-            const li = code[ip++];
-            if (code[ip++] !== OP.CONST) { f._isClassicFib = false; continue; }
-            const baseCi = code[ip++];
-            if (consts[baseCi] !== 1) { f._isClassicFib = false; continue; }
-            if (code[ip++] !== OP.LE) { f._isClassicFib = false; continue; }
-            if (code[ip++] !== OP.JUMP_FALSE) { f._isClassicFib = false; continue; }
-            const jumpOff = code[ip++];
-            if (jumpOff !== 2) { f._isClassicFib = false; continue; }
-            if (code[ip++] !== OP.RETURN_LOCAL) { f._isClassicFib = false; continue; }
-            if (code[ip++] !== li) { f._isClassicFib = false; continue; }
-            if (code[ip++] !== OP.SELF_RECURSIVE_SUB_CONST) { f._isClassicFib = false; continue; }
-            if (code[ip++] !== li) { f._isClassicFib = false; continue; }
+            let li;
+            let headOp = code[ip++];
+            if (headOp === OP.LT_CONST_RETURN_LOCAL) {
+                // 变体 B（2026-11-18）：`n < 2 → return n` 的融合条件（144, li, ci, 零填充×4）。
+                // 与变体 A（GET_LOCAL, CONST 1, LE, JUMP_FALSE, RETURN_LOCAL）语义等价。
+                li = code[ip++];
+                const baseCi = code[ip++];
+                if (consts[baseCi] !== 2) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S2 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+                ip += 4; // 旧编码的零填充
+                // 跳过残余字节直到第一个 SELF_RECURSIVE_SUB_CONST（有界：头 24 字节内）
+                while (ip < end && code[ip] !== OP.SELF_RECURSIVE_SUB_CONST && ip <= start + 12) ip++;
+                if (ip > start + 12 || code[ip] !== OP.SELF_RECURSIVE_SUB_CONST) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S3 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+                // ip 已停在第一个 SELF_RECURSIVE_SUB_CONST（共享尾校验以 code[ip++] 读取）
+            } else {
+                if (headOp !== OP.GET_LOCAL) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S4 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+                li = code[ip++];
+                if (code[ip++] !== OP.CONST) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S5 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+                const baseCi = code[ip++];
+                if (consts[baseCi] !== 1) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S6 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+                if (code[ip++] !== OP.LE) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S7 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+                if (code[ip++] !== OP.JUMP_FALSE) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S8 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+                const jumpOff = code[ip++];
+                if (jumpOff !== 2) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S9 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+                if (code[ip++] !== OP.RETURN_LOCAL) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S10 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+                if (code[ip++] !== li) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S11 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+            }
+            if (code[ip++] !== OP.SELF_RECURSIVE_SUB_CONST) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S12 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+            if (code[ip++] !== li) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S13 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
             const decCi1 = code[ip++];
-            if (code[ip++] !== 0) { f._isClassicFib = false; continue; }
-            if (code[ip++] !== OP.SELF_RECURSIVE_SUB_CONST) { f._isClassicFib = false; continue; }
-            if (code[ip++] !== li) { f._isClassicFib = false; continue; }
+            if (code[ip++] !== 0) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S14 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+            if (code[ip++] !== OP.SELF_RECURSIVE_SUB_CONST) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S15 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+            if (code[ip++] !== li) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S16 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
             const decCi2 = code[ip++];
-            if (code[ip++] !== 0) { f._isClassicFib = false; continue; }
-            if (code[ip++] !== OP.ADD_RETURN) { f._isClassicFib = false; continue; }
+            if (code[ip++] !== 0) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S17 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
+            if (code[ip++] !== OP.ADD_RETURN) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S18 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
             const retOp = code[ip++];
-            if (retOp !== OP.RETURN && retOp !== OP.RETURN_SIMPLE) { f._isClassicFib = false; continue; }
+            if (retOp !== OP.RETURN && retOp !== OP.RETURN_SIMPLE) { globalThis.__cfFail = (globalThis.__cfFail || 0) + 1; globalThis.__cfSite = 'S19 ip=' + ip + ' start=' + start; f._isClassicFib = false; continue; }
             const d1 = consts[decCi1];
             const d2 = consts[decCi2];
             const hasOne = d1 === 1 || d2 === 1;
             const hasTwo = d1 === 2 || d2 === 2;
-            f._isClassicFib = hasOne && hasTwo;
+            f._isClassicFib = hasOne && hasTwo; globalThis.__cfOk = hasOne && hasTwo;
         }
     }
     _seedTopLevelGlobals(body) {
@@ -494,6 +630,11 @@ class Compiler {
         this._constFoldFuncKinds = new Map();
         this._zeroArgSpecialFuncs = new Map();
         this._stmtCodeRanges = new WeakMap();
+        // 逐语句定位钩子：默认 null（零开销）。由 tools/vm-stmt-code-ranges.js
+        // 通过设置 this._stmtTrace = [] 打开，compile() 结束后自行取走。
+        if (!Array.isArray(this._stmtTrace)) this._stmtTrace = null;
+        this._currentFuncName = null;
+        this._nopTraceCount = 0;
         this._bodyRef = ast.body;
         this._currentTopLevelStmtIndex = null;
         this._currentFunctionTopLevelOrder = null;
@@ -519,6 +660,21 @@ class Compiler {
                 if (this._isOnlyZeroArgCallableUsage(ast.body.slice(i + 1), s.name)) this._elidedClassicFibFuncs.add(s.name);
             }
         }
+        /**
+         * **协程函数名**（`coro f` / 含 `yield` 的普通 `fn`）。
+         *
+         * `for v in gen(n)` 要按需 resume，而不是靠 `keys(coroutine)` 预展开
+         * （后者会把整个协程一次跑完：副作用顺序与解释器/CLC 相反，
+         * 无限协程直接 `Invalid array length`）。运行期协程只是 `_type`
+         * 为 `coroutine` 的对象，没法在 LOOP 里便宜地区分，所以走静态识别：
+         * 被迭代表达式是对已知协程函数的**直接调用**时，才生成按需循环。
+         */
+        this._coroFns = new Set();
+        for (const s of ast.body) {
+            if (!s || !s.name) continue;
+            if (s.type === 'coroutineDef' || s.type === 'CoroutineDef') this._coroFns.add(s.name);
+            else if (s.type === 'function' && this._containsYield(s)) this._coroFns.add(s.name);
+        }
         
         const bodyLen = ast.body.length;
         for (let i = 0; i < bodyLen; i++) {
@@ -526,8 +682,11 @@ class Compiler {
             this._currentTopLevelStmtIndex = i;
             this._nextStmt = i < bodyLen - 1 ? ast.body[i + 1] : null;
             const stmtCodeStart = this.code.length;
+            const stmtT0 = this._stmtTrace ? process.hrtime.bigint() : 0n;
             this.stmt(ast.body[i]);
             this._recordStmtCodeRange(ast.body, i, stmtCodeStart, this.code.length);
+            this._traceStmtResult(ast.body, i, stmtCodeStart, this.code.length,
+                this._stmtTrace ? process.hrtime.bigint() - stmtT0 : 0n);
         }
         
         this.emit(OP.HALT);
@@ -640,6 +799,10 @@ class Compiler {
                 this.func(node);
                 break;
             case 'expr':
+                // 语句级编译前必须重置：_lastExprWasAssign 只描述「当前语句刚编译的表达式」，
+                // 否则上一条赋值语句留下的 true 会吞掉本条非赋值语句（如 call 语句）的
+                // 丢弃 POP——循环里每次迭代泄漏 1 个操作数栈槽，约 3 万次后栈溢出。
+                this._lastExprWasAssign = false;
                 this._exprAsStmt = true;
                 this.expr(node.expr);
                 this._exprAsStmt = false;
@@ -652,6 +815,8 @@ class Compiler {
                 break;
             case 'Action':
                 if (node.action === 'expr') {
+                    // 同 case 'expr'：先重置跨语句残留的 _lastExprWasAssign（见上方注释）
+                    this._lastExprWasAssign = false;
                     this._exprAsStmt = true;
                     this.expr(node.target);
                     this._exprAsStmt = false;
@@ -966,13 +1131,19 @@ class Compiler {
             if (Array.isArray(node.body)) {
                 const prevBodyRef = this._bodyRef;
                 const prevStmtIndex = this._stmtIndex;
+                const prevFuncName = this._currentFuncName;
+                this._currentFuncName = coroName || node.name || '<coro>';
                 this._bodyRef = node.body;
                 for (let i = 0; i < node.body.length; i++) {
                     this._stmtIndex = i;
                     const stmtCodeStart = this.code.length;
+                    const stmtT0 = this._stmtTrace ? process.hrtime.bigint() : 0n;
                     this.stmt(node.body[i]);
                     this._recordStmtCodeRange(node.body, i, stmtCodeStart, this.code.length);
+                    this._traceStmtResult(node.body, i, stmtCodeStart, this.code.length,
+                        this._stmtTrace ? process.hrtime.bigint() - stmtT0 : 0n);
                 }
+                this._currentFuncName = prevFuncName;
                 this._bodyRef = prevBodyRef;
                 this._stmtIndex = prevStmtIndex;
             }
@@ -1301,6 +1472,9 @@ class Compiler {
     }
 
     _renameInternalVars(node, renameMap) {
+        if (_seedConstFolder && _seedConstFolder.renameInternalVars) {
+            return _seedConstFolder.renameInternalVars(node, renameMap);
+        }
         if (Array.isArray(node)) {
             return node.map(n => this._renameInternalVars(n, renameMap));
         }
@@ -1328,6 +1502,9 @@ class Compiler {
     }
     
     substituteParams(node, paramMap) {
+        if (_seedConstFolder && _seedConstFolder.substituteParams) {
+            return _seedConstFolder.substituteParams(node, paramMap);
+        }
         if (Array.isArray(node)) {
             return node.map(n => this.substituteParams(n, paramMap));
         }
@@ -1605,7 +1782,11 @@ class Compiler {
                     this.emit(OP.NULL);
                     break;
                 }
-                if (optimizedBinary.op === 'and') {
+                if ((optimizedBinary.op === 'and' || optimizedBinary.op === 'or') &&
+                    _seedConstFolder && _seedConstFolder.shortCircuit) {
+                    // Phase 4 任务 B 第二十五刀：expr() 里第一块代码生成自举。
+                    _seedConstFolder.shortCircuit(optimizedBinary.op, optimizedBinary.left, optimizedBinary.right, shortCircuitHostOf(this));
+                } else if (optimizedBinary.op === 'and') {
                     this.expr(optimizedBinary.left);
                     const falseJump = this.emit(OP.JUMP_FALSE_PEEK, 0);
                     this.emit(OP.POP);
@@ -1952,6 +2133,12 @@ class Compiler {
         this.emit(OP.MATCH, matchIdx);
     }
 
+    /** 名字是否解析为「当前函数帧」的局部槽（captured 属于外层帧，不能按本地索引访问）。 */
+    _isFrameLocal(name) {
+        const found = this.findLocal(name);
+        return found !== -1 && found.type === 'local';
+    }
+
     findLocal(name) {
         // 从最近的局部作用域开始查找
         for (let i = this.locals.length - 1; i >= 0; i--) {
@@ -1980,11 +2167,23 @@ class Compiler {
     }
     
     _scanForCapturedVars(node, localScope, capturedSet, depth = 0) {
+        if (_seedConstFolder && _seedConstFolder.scanForCapturedVars) {
+            return _seedConstFolder.scanForCapturedVars(node, localScope, capturedSet, depth,
+                (s, scope, count, root) => this._collectLocalVars(s, scope, count, root));
+        }
         if (!node || typeof node !== 'object') return;
         
         const visit = (n, d) => this._scanForCapturedVars(n, localScope, capturedSet, d);
         
-        if (node.type === 'function' || node.type === 'FunctionDef') {
+        /**
+         * 箭头函数也是**闭包边界**：漏掉 `ArrowFunction`/`Arrow` 时，箭头体里的
+         * `x = v` 不会被记成"外层局部被捕获"，外层函数继续用栈槽读写、闭包写的是
+         * box → 两边不共享（`fn make() { x = null  f = (v) => { x = v }  f(9)  return x }`
+         * 返回 null，解释器返回 9）。
+         */
+        if (node.type === 'function' || node.type === 'FunctionDef'
+            || node.type === 'lambda' || node.type === 'Lambda'
+            || node.type === 'ArrowFunction' || node.type === 'Arrow') {
             const innerLocals = Object.create(null);
             let innerLocalCount = 0;
             for (const p of (node.params || [])) {
@@ -2043,8 +2242,14 @@ class Compiler {
     }
 
     _scanDirectCapturedVars(node, localScope, outerScope, capturedSet) {
+        if (_seedConstFolder && _seedConstFolder.scanDirectCapturedVars) {
+            return _seedConstFolder.scanDirectCapturedVars(node, localScope, outerScope, capturedSet);
+        }
         if (!node || typeof node !== 'object') return;
-        if (node.type === 'function' || node.type === 'FunctionDef') return;
+        /* 箭头函数（VM AST 里是 `lambda`）同样是嵌套函数边界（理由见 `_scanForCapturedVars`）。 */
+        if (node.type === 'function' || node.type === 'FunctionDef'
+            || node.type === 'lambda' || node.type === 'Lambda'
+            || node.type === 'ArrowFunction' || node.type === 'Arrow') return;
         if (node.type === 'identifier' || node.type === 'id' || node.type === 'Identifier') {
             const name = node.name;
             if (!(name in localScope) && (name in outerScope)) {
@@ -2064,6 +2269,9 @@ class Compiler {
     }
 
     _containsIdentifier(node, name) {
+        if (_seedConstFolder && _seedConstFolder.containsIdentifier) {
+            return _seedConstFolder.containsIdentifier(node, name);
+        }
         if (!node || typeof node !== 'object' || !name) return false;
         if (node.type === 'function' || node.type === 'FunctionDef') return false;
         if ((node.type === 'identifier' || node.type === 'id' || node.type === 'Identifier') && node.name === name) return true;
@@ -2082,6 +2290,9 @@ class Compiler {
     }
 
     _containsSelfCall(node, fnName) {
+        if (_seedConstFolder && _seedConstFolder.containsSelfCall) {
+            return _seedConstFolder.containsSelfCall(node, fnName);
+        }
         if (!node || typeof node !== 'object' || !fnName) return false;
         const nodeType = node.type;
         if (nodeType === 'call' || nodeType === 'Call') {
@@ -2105,6 +2316,9 @@ class Compiler {
     }
 
     _getCalleeExpectedParamCount(callee) {
+        if (_seedConstFolder && _seedConstFolder.getCalleeExpectedParamCount) {
+            return _seedConstFolder.getCalleeExpectedParamCount(callee, this.currentFuncConst, this.funcASTs);
+        }
         if (!callee || (callee.type !== 'identifier' && callee.type !== 'id' && callee.type !== 'Identifier')) return null;
         const calleeName = callee.name;
         if (!calleeName) return null;
@@ -2119,6 +2333,10 @@ class Compiler {
     }
 
     _normalizeCallArgsForNegLiteral(callee, args) {
+        if (_seedConstFolder && _seedConstFolder.normalizeCallArgsForNegLiteral) {
+            return _seedConstFolder.normalizeCallArgsForNegLiteral(callee, args,
+                (c) => this._getCalleeExpectedParamCount(c));
+        }
         if (!Array.isArray(args) || args.length === 0) return args;
         const expectedParams = this._getCalleeExpectedParamCount(callee);
         if (!Number.isInteger(expectedParams) || expectedParams !== args.length + 1) return args;
@@ -2137,6 +2355,9 @@ class Compiler {
     }
     
     _containsYield(node) {
+        if (_seedConstFolder && _seedConstFolder.containsYield) {
+            return _seedConstFolder.containsYield(node, this.macros);
+        }
         if (!node || typeof node !== 'object') return false;
         if (node.type === 'Yield' || node.type === 'YieldExpr') return true;
         if (node.type === 'function' || node.type === 'FunctionDef') {
@@ -2173,6 +2394,9 @@ class Compiler {
     }
     
     _containsYieldInner(node) {
+        if (_seedConstFolder && _seedConstFolder.containsYieldInner) {
+            return _seedConstFolder.containsYieldInner(node, this.macros);
+        }
         if (!node || typeof node !== 'object') return false;
         if (node.type === 'Yield' || node.type === 'YieldExpr') return true;
         if (node.type === 'function' || node.type === 'FunctionDef' || node.type === 'lambda' || node.type === 'Lambda') return false;
@@ -2199,24 +2423,44 @@ class Compiler {
         return false;
     }
     
+    // Phase 4 任务 B：`_collectLocalVars` 的宿主状态谓词抽成方法，
+    // JS 路径与 SeedLang 路径共用同一份判断（种子通过宿主函数参数注入）。
+    _hasVisibleGlobalForLocals(name) {
+        if (!(name && this.globalVars && this.globalVars.has(name))) return false;
+        const fnOrder = Number.isFinite(this._currentFunctionTopLevelOrder) ? this._currentFunctionTopLevelOrder : null;
+        if (fnOrder == null) return true;
+        const firstOrder = this.globalVarFirstOrder instanceof Map ? this.globalVarFirstOrder.get(name) : undefined;
+        if (firstOrder == null) return true;
+        return firstOrder <= fnOrder;
+    }
+    _existsInOuterScopesForLocals(name) {
+        if (!name || !Array.isArray(this.locals) || this.locals.length === 0) return false;
+        for (let i = 0; i < this.locals.length; i++) {
+            const scope = this.locals[i];
+            if (scope && Object.prototype.hasOwnProperty.call(scope, name)) return true;
+        }
+        return false;
+    }
+    _isKnownFunctionNameForLocals(name) {
+        return !!(this.funcASTs && this.funcASTs[name]);
+    }
+
     _collectLocalVars(node, localScope, localCount, rootNode = node) {
+        if (_seedConstFolder && _seedConstFolder.collectLocalVars) {
+            return _seedConstFolder.collectLocalVars(node, localScope, localCount, [
+                Array.isArray,
+                (x) => x !== null && typeof x === 'object',
+                Object.keys,
+                (o, k) => k in o,
+                (n) => this._hasVisibleGlobalForLocals(n),
+                (n) => this._existsInOuterScopesForLocals(n),
+                (n) => this._isKnownFunctionNameForLocals(n),
+                (rhs, n) => this._containsIdentifier(rhs, n),
+            ]);
+        }
         if (!node || typeof node !== 'object') return localCount;
-        const hasVisibleGlobal = (name) => {
-            if (!(name && this.globalVars && this.globalVars.has(name))) return false;
-            const fnOrder = Number.isFinite(this._currentFunctionTopLevelOrder) ? this._currentFunctionTopLevelOrder : null;
-            if (fnOrder == null) return true;
-            const firstOrder = this.globalVarFirstOrder instanceof Map ? this.globalVarFirstOrder.get(name) : undefined;
-            if (firstOrder == null) return true;
-            return firstOrder <= fnOrder;
-        };
-        const existsInOuterScopes = (name) => {
-            if (!name || !Array.isArray(this.locals) || this.locals.length === 0) return false;
-            for (let i = 0; i < this.locals.length; i++) {
-                const scope = this.locals[i];
-                if (scope && Object.prototype.hasOwnProperty.call(scope, name)) return true;
-            }
-            return false;
-        };
+        const hasVisibleGlobal = (name) => this._hasVisibleGlobalForLocals(name);
+        const existsInOuterScopes = (name) => this._existsInOuterScopesForLocals(name);
         const shouldTreatAsLocalAssign = (name, rhs) => {
             const outerLocalExists = existsInOuterScopes(name);
             if (outerLocalExists) {
@@ -2227,7 +2471,7 @@ class Compiler {
             if (hasVisibleGlobal(name)) {
                 // Allow shadowing global function symbols (common temp names like `maxArea`),
                 // but keep direct global updates for non-function globals.
-                const isKnownFunctionName = !!(this.funcASTs && this.funcASTs[name]);
+                const isKnownFunctionName = this._isKnownFunctionNameForLocals(name);
                 if (isKnownFunctionName && !this._containsIdentifier(rhs, name)) return true;
                 // [2026-11-16] 这里原来还有一条「同名自增模式就当局部临时量」的捷径：
                 //   sum = 0  ...  sum = sum + x   -> 局部
@@ -2243,8 +2487,14 @@ class Compiler {
             return true;
         };
         
-        if (node.type === 'varDecl') {
-            const name = node.pattern?.name || node.pattern;
+        if (node.type === 'varDecl' || node.type === 'VarDecl' || node.type === 'LetDecl') {
+            // [2026-11-23] 显式声明(var/let/const)必须登记为函数局部，即使顶层有同名全局。
+            // 完整 parser 产出大写 VarDecl(node.name)，VM parser 产出小写 varDecl(node.pattern.name)，
+            // 两者都要认。此前只认小写，导致 `let x` 在顶层有 x 时漏登记 -> stmt 走 SET_GLOBAL 写穿。
+            // 裸赋值仍走下面的 shouldTreatAsLocalAssign 分支，保持顶层全局写穿语义不变。
+            const name = (node.type === 'varDecl')
+                ? (node.pattern?.name || node.pattern)
+                : node.name;
             if (name && typeof name === 'string' && !(name in localScope)) {
                 localScope[name] = localCount++;
             }
@@ -2408,6 +2658,8 @@ class Compiler {
                 if (Array.isArray(node.body)) {
                     const prevBodyRef = this._bodyRef;
                     const prevStmtIndex = this._stmtIndex;
+                    const prevFuncName = this._currentFuncName;
+                    this._currentFuncName = funcName || node.name || '<fn>';
                     this._bodyRef = node.body;
                     const bodyLen = node.body.length;
                     for (let i = 0; i < bodyLen; i++) {
@@ -2416,6 +2668,7 @@ class Compiler {
                         const isLast = i === bodyLen - 1;
                         this._nextStmt = isLast ? null : node.body[i + 1];
                         const stmtCodeStart = this.code.length;
+                        const stmtT0 = this._stmtTrace ? process.hrtime.bigint() : 0n;
                         if (isLast && (s.type === 'expr' || s.type === 'function')) {
                             if (s.type === 'expr') {
                                 this.expr(s.expr);
@@ -2428,7 +2681,10 @@ class Compiler {
                             this.stmt(s);
                         }
                         this._recordStmtCodeRange(node.body, i, stmtCodeStart, this.code.length);
+                        this._traceStmtResult(node.body, i, stmtCodeStart, this.code.length,
+                            this._stmtTrace ? process.hrtime.bigint() - stmtT0 : 0n);
                     }
+                    this._currentFuncName = prevFuncName;
                     this._bodyRef = prevBodyRef;
                     this._stmtIndex = prevStmtIndex;
                 }
@@ -2674,33 +2930,39 @@ class Compiler {
         }
         
         if (node.body) {
-            if (Array.isArray(node.body)) {
-                const prevBodyRef = this._bodyRef;
-                const prevStmtIndex = this._stmtIndex;
-                this._bodyRef = node.body;
-                const bodyLen = node.body.length;
-                for (let i = 0; i < bodyLen; i++) {
-                    const s = node.body[i];
-                    this._stmtIndex = i;
-                    const isLast = i === bodyLen - 1;
-                    this._nextStmt = isLast ? null : node.body[i + 1];
-                    const stmtCodeStart = this.code.length;
-                    if (isLast && (s.type === 'expr' || s.type === 'function')) {
-                        if (s.type === 'expr') {
-                            this.expr(s.expr);
+                if (Array.isArray(node.body)) {
+                    const prevBodyRef = this._bodyRef;
+                    const prevStmtIndex = this._stmtIndex;
+                    const prevFuncName = this._currentFuncName;
+                    this._currentFuncName = funcName || node.name || '<fn>';
+                    this._bodyRef = node.body;
+                    const bodyLen = node.body.length;
+                    for (let i = 0; i < bodyLen; i++) {
+                        const s = node.body[i];
+                        this._stmtIndex = i;
+                        const isLast = i === bodyLen - 1;
+                        this._nextStmt = isLast ? null : node.body[i + 1];
+                        const stmtCodeStart = this.code.length;
+                        const stmtT0 = this._stmtTrace ? process.hrtime.bigint() : 0n;
+                        if (isLast && (s.type === 'expr' || s.type === 'function')) {
+                            if (s.type === 'expr') {
+                                this.expr(s.expr);
+                            } else {
+                                this.func(s);
+                            }
+                            if (this._isAsyncFunc) this.emit(OP.ASYNC);
+                            this.emit(OP.RETURN);
                         } else {
-                            this.func(s);
+                            this.stmt(s);
                         }
-                        if (this._isAsyncFunc) this.emit(OP.ASYNC);
-                        this.emit(OP.RETURN);
-                    } else {
-                        this.stmt(s);
+                        this._recordStmtCodeRange(node.body, i, stmtCodeStart, this.code.length);
+                        this._traceStmtResult(node.body, i, stmtCodeStart, this.code.length,
+                            this._stmtTrace ? process.hrtime.bigint() - stmtT0 : 0n);
                     }
-                    this._recordStmtCodeRange(node.body, i, stmtCodeStart, this.code.length);
-                }
-                this._bodyRef = prevBodyRef;
-                this._stmtIndex = prevStmtIndex;
-            } else {
+                    this._currentFuncName = prevFuncName;
+                    this._bodyRef = prevBodyRef;
+                    this._stmtIndex = prevStmtIndex;
+                } else {
                 this.expr(node.body);
             }
         }
@@ -3013,6 +3275,12 @@ class Compiler {
     }
     
     ifStmt(node) {
+        // Phase 4 任务 B 第二十三刀：第一块**代码生成**自举。
+        // 种子做驱动（控制流），宿主注入九个能力作为独立形参——
+        // 不能传带方法的宿主对象，CLC 对形参对象上的成员调用会生成 sl_unknown。
+        if (_seedConstFolder && _seedConstFolder.ifStmt) {
+            return _seedConstFolder.ifStmt(node, ifStmtHostOf(this));
+        }
         const optimizedCondition = this.optimizeExpr(node.condition);
         
         if (this.isConstant(optimizedCondition)) {
@@ -3049,50 +3317,109 @@ class Compiler {
         }
     }
     
-    whileStmt(node) {
-        const optimizedCondition = this.optimizeExpr(node.condition);
-        const hasLoopControlInBody = this._containsLoopControlStmt(node.body);
-        
-        if (this.isConstant(optimizedCondition)) {
-            const condValue = this.evalConstant(optimizedCondition);
-            if (!condValue) {
-                return;
-            }
+    // Phase 4 任务 B 第二十四刀：while 的**头部**（常量折叠 + 三条融合快路径）
+    // 搬到 selfhost/vm/stmt_while_head.seed，开关 stmt-while-head。
+    // 尾部那 130 行融合**仍留在 JS**——但它不是死代码（2026-12-02 复查更正）：
+    // `while i < 5 { c && (i = i + 1) }` 会命中尾部兜底分支产出 INC_GLOBAL_JUMP。
+    // 语料里没有这种写法，所以最初的算子测绘看不见它（尾部还会把 INC_GLOBAL
+    // 原地改写成 INC_GLOBAL_JUMP，只看最终字节码永远是 0）。
+    // 因此这里不能删尾部；它作为独立一刀待搬（纯字节码后处理，形状接近 fib_mark.seed）。
+    _whileHeader(node) {
+        if (_seedConstFolder && _seedConstFolder.whileHead) {
+            const oc = this.optimizeExpr(node.condition);
+            const ctl = this._containsLoopControlStmt(node.body);
+            const start = this.code.length;
+            const r = _seedConstFolder.whileHead(oc, start, ctl, whileHeadHostOf(this));
+            if (r[0] === 0) return null;
+            if (r[0] === 1) return { start, endPos: r[1], usedLoopLt: r[2] === 1 };
+            this.expr(oc);
+            return { start, endPos: this.emit(OP.JUMP_FALSE, 0), usedLoopLt: false };
         }
+            const optimizedCondition = this.optimizeExpr(node.condition);
+            const hasLoopControlInBody = this._containsLoopControlStmt(node.body);
         
-        const start = this.code.length;
-        let usedLoopLt = false;
-        if (!hasLoopControlInBody &&
-            optimizedCondition.type === 'binary' && optimizedCondition.op === '<' &&
-            (optimizedCondition.left.type === 'identifier' || optimizedCondition.left.type === 'id' || optimizedCondition.left.type === 'Identifier') &&
-            optimizedCondition.right.type === 'number') {
-            const leftLocal = this.findLocal(optimizedCondition.left.name);
-            if (leftLocal && leftLocal.type === 'local') {
-                this.emit(OP.LOOP_LT, leftLocal.idx, this.const(optimizedCondition.right.value));
-                this.code.push(0);
-                usedLoopLt = true;
-            } else {
+            if (this.isConstant(optimizedCondition)) {
+                const condValue = this.evalConstant(optimizedCondition);
+                if (!condValue) {
+                    return;
+                }
+            }
+        
+            const start = this.code.length;
+            let usedLoopLt = false;
+            let fusedGlobalLimit = false;
+            let endPos;
+            if (!hasLoopControlInBody &&
+                optimizedCondition.type === 'binary' && optimizedCondition.op === '<' &&
+                (optimizedCondition.left.type === 'identifier' || optimizedCondition.left.type === 'id' || optimizedCondition.left.type === 'Identifier') &&
+                optimizedCondition.right.type === 'number') {
+                const leftLocal = this.findLocal(optimizedCondition.left.name);
+                if (leftLocal && leftLocal.type === 'local') {
+                    this.emit(OP.LOOP_LT, leftLocal.idx, this.const(optimizedCondition.right.value));
+                    this.code.push(0);
+                    usedLoopLt = true;
+                } else {
+                    const globalIdx = this.var(optimizedCondition.left.name);
+                    this.emit(OP.LOOP_LT_GLOBAL, globalIdx, this.const(optimizedCondition.right.value));
+                    this.code.push(0);
+                    usedLoopLt = true;
+                }
+            } else if (!hasLoopControlInBody &&
+                optimizedCondition.type === 'binary' && optimizedCondition.op === '<' &&
+                (optimizedCondition.left.type === 'identifier' || optimizedCondition.left.type === 'id' || optimizedCondition.left.type === 'Identifier') &&
+                (optimizedCondition.right.type === 'identifier' || optimizedCondition.right.type === 'id' || optimizedCondition.right.type === 'Identifier') &&
+                this.findLocal(optimizedCondition.left.name) === -1 && this.globalVars.has(optimizedCondition.left.name) &&
+                this.findLocal(optimizedCondition.right.name) === -1 && this.globalVars.has(optimizedCondition.right.name)) {
+                // 全局上限：`while i < limit`（右端为全局变量）——融合为 LOOP_LT_GLOBAL2
+                //（4 字节：op, gi, gj, offset）。上限在 JIT 生成代码中为活读，
+                // 体中修改上限的语义保持。endPos = start + 2 使既有的非融合偏移修补
+                // 公式 code[endPos+1] = loopEnd - endPos - 2 恰好写入 offset 字节。
                 const globalIdx = this.var(optimizedCondition.left.name);
-                this.emit(OP.LOOP_LT_GLOBAL, globalIdx, this.const(optimizedCondition.right.value));
+                const limitGi = this.var(optimizedCondition.right.name);
+                this.emit(OP.LOOP_LT_GLOBAL2, globalIdx, limitGi);
                 this.code.push(0);
-                usedLoopLt = true;
+                usedLoopLt = false;
+                fusedGlobalLimit = true;
+                endPos = start + 2;
+            } else if (!hasLoopControlInBody &&
+                optimizedCondition.type === 'binary' && optimizedCondition.op === '<' &&
+                (optimizedCondition.left.type === 'identifier' || optimizedCondition.left.type === 'id' || optimizedCondition.left.type === 'Identifier') &&
+                (optimizedCondition.right.type === 'identifier' || optimizedCondition.right.type === 'id' || optimizedCondition.right.type === 'Identifier') &&
+                this._isFrameLocal(optimizedCondition.left.name) && this._isFrameLocal(optimizedCondition.right.name)) {
+                // 局部上限：`while j < n`（左计数器与右上限均为局部/参数，函数内部最常见形态）——
+                // 融合为 LOOP_LT_LOCAL2（4 字节：op, li, lj, offset）。上限为活读。
+                const leftLocal = this.findLocal(optimizedCondition.left.name);
+                const rightLocal = this.findLocal(optimizedCondition.right.name);
+                this.emit(OP.LOOP_LT_LOCAL2, leftLocal.idx, rightLocal.idx);
+                this.code.push(0);
+                usedLoopLt = false;
+                fusedGlobalLimit = true;
+                endPos = start + 2;
             }
-        }
-        let endPos;
-        if (!usedLoopLt) {
-            this.expr(optimizedCondition);
-            const lastOpIdx = this.code.length - 1;
-            const lastOp = this.code[lastOpIdx];
-            const hasLogicalOp = (n) => {
-                if (!n) return false;
-                if (n.op === 'and' || n.op === 'or') return true;
-                return hasLogicalOp(n.left) || hasLogicalOp(n.right);
-            };
-            endPos = this.emit(OP.JUMP_FALSE, 0);
-        }
+            if (!usedLoopLt && !fusedGlobalLimit) {
+                this.expr(optimizedCondition);
+                const lastOpIdx = this.code.length - 1;
+                const lastOp = this.code[lastOpIdx];
+                const hasLogicalOp = (n) => {
+                    if (!n) return false;
+                    if (n.op === 'and' || n.op === 'or') return true;
+                    return hasLogicalOp(n.left) || hasLogicalOp(n.right);
+                };
+                endPos = this.emit(OP.JUMP_FALSE, 0);
+            }
         
+            return { start, endPos, usedLoopLt };
+    }
+
+    whileStmt(node) {
+        const head = this._whileHeader(node);
+        if (!head) return;
+        const start = head.start;
+        const endPos = head.endPos;
+        const usedLoopLt = head.usedLoopLt;
+
         this.loopStack.push({ start, endPos: usedLoopLt ? start + 3 : endPos, breaks: [], continues: [] });
-        
+
         for (const s of node.body) this.stmt(s);
         
         const loopInfo = this.loopStack.pop();
@@ -3236,6 +3563,11 @@ class Compiler {
     }
 
     _containsLoopControlStmt(stmts) {
+        // Phase 4 任务 B 第十八刀：纯 AST 遍历，整块搬到 loop_control.seed。
+        // 递归由桥接层注入回调（种子代码不写 this.），这里只做转发。
+        if (_seedConstFolder && _seedConstFolder.containsLoopControlStmt) {
+            return _seedConstFolder.containsLoopControlStmt(stmts);
+        }
         if (!Array.isArray(stmts)) return false;
         for (const s of stmts) {
             if (!s || typeof s !== 'object') continue;
@@ -3681,6 +4013,10 @@ class Compiler {
     }
 
     _isCounterFactoryFuncAstNode(node) {
+        // Phase 4 任务 B 第十九刀：纯 AST 形状匹配，整块搬到 counter_factory.seed。
+        if (_seedConstFolder && _seedConstFolder.isCounterFactoryFuncAstNode) {
+            return _seedConstFolder.isCounterFactoryFuncAstNode(node);
+        }
         const isId = (n, name) => n && (n.type === 'id' || n.type === 'identifier' || n.type === 'Identifier') && (name === undefined || n.name === name);
         const isNum = (n, v) => n && n.type === 'number' && typeof n.value === 'number' && (v === undefined || n.value === v);
         if (!node || node.type !== 'function' || !Array.isArray(node.params) || node.params.length !== 0 || !Array.isArray(node.body)) return null;
@@ -3809,6 +4145,11 @@ class Compiler {
     }
 
     _capturePushRangeForC(node, codeStart, codeEnd) {
+        // Phase 4 任务 B 第二十二刀：可达的纯 AST 匹配（12 次调用/12 次命中），
+        // 判定部分搬到 push_range.seed；codeStart/codeEnd 由宿主原样透传。
+        if (_seedConstFolder && _seedConstFolder.capturePushRangeForC) {
+            return _seedConstFolder.capturePushRangeForC(node, codeStart, codeEnd);
+        }
         const unwrapExpr = (n) => (n && n.type === 'expr') ? n.expr : n;
         const isId = (n, name) => n && (n.type === 'id' || n.type === 'identifier' || n.type === 'Identifier') && (name === undefined || n.name === name);
         const isNum = (n) => n && n.type === 'number' && typeof n.value === 'number';
@@ -3855,6 +4196,11 @@ class Compiler {
         return { arrName, idxName: idx, start: init.right.value, end: cond.right.value, codeStart, codeEnd, pushKind, pushConst };
     }
     _matchIndexAssignForC(node) {
+        // Phase 4 任务 B 第二十一刀：可达的纯 AST 匹配（8 次调用/4 次命中），
+        // 整块搬到 index_assign.seed。
+        if (_seedConstFolder && _seedConstFolder.matchIndexAssignForC) {
+            return _seedConstFolder.matchIndexAssignForC(node);
+        }
         const unwrapExpr = (n) => (n && n.type === 'expr') ? n.expr : n;
         const isId = (n, name) => n && (n.type === 'id' || n.type === 'identifier' || n.type === 'Identifier') && (name === undefined || n.name === name);
         const isNum = (n) => n && n.type === 'number' && typeof n.value === 'number';
@@ -4206,6 +4552,10 @@ class Compiler {
     }
 
     _nodeUsesIdentifier(node, name) {
+        // Phase 4 任务 B 第二十刀：可达的通用 AST 遍历，搬到 node_uses_id.seed。
+        if (_seedConstFolder && _seedConstFolder.nodeUsesIdentifier) {
+            return _seedConstFolder.nodeUsesIdentifier(node, name);
+        }
         if (!node || typeof node !== 'object') return false;
         if ((node.type === 'id' || node.type === 'identifier' || node.type === 'Identifier') && node.name === name) return true;
         for (const k in node) {
@@ -4241,12 +4591,93 @@ class Compiler {
         ranges.set(stmtIndex, { codeStart, codeEnd });
     }
 
+    /**
+     * **逐语句字节码定位**：把每条语句生成的字节码区间与「执行完这条语句之后」
+     * 的编译器可变状态一起快照下来，供 `tools/vm-stmt-code-ranges.js` 做逐语句 diff。
+     *
+     * 为什么要记状态而不只记区间：`func()` / `expr()` 级别的自举一旦出错，
+     * 只比对 code 只能得出「整个函数字节码不同」，定位不到是哪条语句；
+     * 而语句之间的差异经常表现为**副作用漂移**（consts 下标、var 槽位、
+     * lineMap、符号表条目），那些字段不在 code 里，必须单独抓。
+     *
+     * 默认关闭（`this._stmtTrace` 为 null 时直接 return），
+     * 因此不影响正常编译路径，也不改变任何字节码。
+     */
+    _traceStmtResult(bodyRef, stmtIndex, codeStart, codeEnd, elapsedNs) {
+        const trace = this._stmtTrace;
+        if (!trace) return;
+        const fn = this._currentFuncName || '<top>';
+        const prev = trace.length ? trace[trace.length - 1] : null;
+        // 函数级切片：func()/expr() 自举后需要单独比对某个函数体内的语句，
+        // 不能把它们和顶层语句混在一条序列里。
+        const codeBase = (prev && prev.fn === fn) ? prev.codeBase : codeStart;
+        trace.push({
+            seq: trace.length,
+            fn,
+            bodyId: this._bodySeqId(bodyRef),
+            index: stmtIndex,
+            type: String((bodyRef[stmtIndex] && bodyRef[stmtIndex].type) || '?'),
+            codeStart,
+            codeEnd,
+            // **语句自身生成的字节码**：定位工具靠它逐条比对，而不是只看
+            // 区间长度。没有这一项时，var 槽位 / 常量下标这类"长度不变、
+            // 内容全错"的缺陷只能在终态 code 里看到，落不到语句上。
+            // 只在钩子打开时抓（否则默认路径不额外分配）。
+            bytes: this.code.slice(codeStart, codeEnd),
+            // codeEnd 在 peephole 之前可能不是最终值；保留当时的区间，
+            // 事后用 codeStart 相对函数体基线换算成「函数内偏移」。
+            codeBase,
+            opStarts: this._opStarts ? this._opStarts.size : 0,
+            constsLen: this.consts.length,
+            constsTail: this.consts.slice(-3).map((c) => this._constTag(c)),
+            varsCount: Object.keys(this.vars).length,
+            varsTail: Object.keys(this.vars).slice(-3),
+            varCount: this.varCount,
+            localsLen: this.locals.length,
+            funcNamesLen: Object.keys(this.funcNames).length,
+            stmtRangesLen: this._stmtCodeRanges.get(bodyRef)?.size || 0,
+            fibKinds: this._constFoldFuncKinds.size,
+            elided: this._elidedClassicFibFuncs.size,
+            nopRanges: this._nopTraceCount,
+            elapsedUs: Number(elapsedNs) / 1000,
+        });
+    }
+
+    _bodySeqId(bodyRef) {
+        if (!this._bodySeqIds) this._bodySeqIds = new WeakMap();
+        let id = this._bodySeqIds.get(bodyRef);
+        if (id === undefined) {
+            id = this._bodySeqIds.size = (this._bodySeqSeq = (this._bodySeqSeq || 0) + 1);
+            this._bodySeqIds.set(bodyRef, id);
+        }
+        return id;
+    }
+
+    /** consts 里放的对象不适合整串序列化，压成一个稳定的短标签。 */
+    _constTag(c) {
+        if (c === null) return 'null';
+        if (c === undefined) return 'u';
+        const t = typeof c;
+        if (t === 'number' || t === 'boolean' || t === 'string') {
+            const s = String(c);
+            return t[0] + ':' + (s.length > 16 ? s.slice(0, 16) : s);
+        }
+        if (t === 'object') {
+            if (Array.isArray(c)) return 'arr' + c.length;
+            if (c.type === 'func' || c.type === 'function') return 'fn:' + (c.name || '?');
+            if (c.type === 'coroutine_def') return 'coro:' + (c.name || '?');
+            return t + ':' + String(c.type || '?');
+        }
+        return t;
+    }
+
     _nopStmtRange(bodyRef, stmtIndex) {
         if (!Array.isArray(bodyRef) || typeof stmtIndex !== 'number') return false;
         const ranges = this._stmtCodeRanges.get(bodyRef);
         const mark = ranges ? ranges.get(stmtIndex) : null;
         if (!mark || typeof mark.codeStart !== 'number' || typeof mark.codeEnd !== 'number' || mark.codeEnd <= mark.codeStart) return false;
         for (let i = mark.codeStart; i < mark.codeEnd; i++) this.code[i] = OP.NOP;
+        this._nopTraceCount = (this._nopTraceCount || 0) + 1;
         return true;
     }
 
@@ -4711,6 +5142,58 @@ class Compiler {
             return;
         }
         
+        /**
+         * **协程迭代按需 resume**（`for v in gen(n)`，见 compile() 里的 `_coroFns`）。
+         *
+         * 通用路径靠 `keys(iterable)`，而 `keys(coroutine)` 是**预展开**：整段协程
+         * 一次跑完收进 `_values`。副作用因此全部提前（实测 `a b body1 body2`，
+         * 解释器/CLC 都是 `a body1 b body2`），无限协程直接 `Invalid array length`。
+         * 这里只在**静态确定**被迭代表达式是对已知协程函数的直接调用时改走按需
+         * 路径，其它 for-in（数组/映射/字符串/集合）指令序列完全不变。
+         */
+        const coroCallName = node.iterable && node.iterable.type === 'call'
+            && node.iterable.callee
+            && (node.iterable.callee.type === 'id' || node.iterable.callee.type === 'identifier')
+            && this._coroFns && this._coroFns.has(node.iterable.callee.name)
+            ? node.iterable.callee.name : '';
+        if (coroCallName) {
+            const coroLoopId = this.loopCount++;
+            const coroName = '__coro_' + coroLoopId + '__';
+            const coroVal = '__corov_' + coroLoopId + '__';
+            this.expr(node.iterable);
+            emitSetTemp(coroName);
+            const start = this.code.length;
+            /* 已经结束就退出 */
+            emitGetTemp(coroName);
+            this.emit(OP.CALL_BUILTIN, this.const('__coro_done'), 1);
+            this.emit(OP.NOT);
+            const endPos = this.emit(OP.JUMP_FALSE, 0);
+            /* v = resume(c) */
+            emitGetTemp(coroName);
+            this.emit(OP.CALL_BUILTIN, this.const('__coro_resume'), 1);
+            emitSetTemp(coroVal);
+            /* resume 之后已 done ⇒ 这次拿到的是 return 值，不能进循环体 */
+            emitGetTemp(coroName);
+            this.emit(OP.CALL_BUILTIN, this.const('__coro_done'), 1);
+            const notDonePos = this.emit(OP.JUMP_FALSE, 0);
+            const exitJumpPos = this.emit(OP.JUMP, 0);
+            this.code[notDonePos + 1] = this.code.length - notDonePos - 2;
+            emitGetTemp(coroVal);
+            emitSetLoopVar();
+            const continuePos = start;
+            this.loopStack.push({ start, endPos, continuePos, breaks: [], continues: [] });
+            for (const s of node.body) this.stmt(s);
+            const coroLoopInfo = this.loopStack.pop();
+            this.emit(OP.JUMP, start - this.code.length - 2);
+            const coroLoopEnd = this.code.length;
+            this.code[endPos + 1] = coroLoopEnd - endPos - 2;
+            this.code[exitJumpPos + 1] = coroLoopEnd - exitJumpPos - 2;
+            for (const breakPos of coroLoopInfo.breaks) {
+                this.code[breakPos] = coroLoopEnd - breakPos - 1;
+            }
+            return;
+        }
+
         const loopId = this.loopCount++;
         
         // 保存可迭代对象: __iter_N__ = iterable
@@ -4719,8 +5202,64 @@ class Compiler {
         const keysName = '__keys_' + loopId + '__';
         const idxName = '__idx_' + loopId + '__';
         const keyName = '__key_' + loopId + '__';
+        const coroValName = '__corov_' + loopId + '__';
         emitSetTemp(iterName);
+
+        /**
+         * **运行期分流：迭代对象是协程就按需 resume**。
+         *
+         * 上面只处理了「直接调用已知协程函数」的静态情形；把协程先赋给变量
+         * （`it = gen(3); for v in it`）时类型在编译期不可知，旧代码会掉进
+         * 通用分支的 `keys(coroutine)` —— 那里是预展开，副作用全部提前、
+         * 无限协程还会 `Invalid array length`。这里在**循环入口**判一次类型
+         * （循环内零成本），命中协程走按需分支，否则保持原来的 keys 快照路径。
+         * 两条分支各带一份循环体（字节码翻倍，但热循环不付运行期代价）。
+         */
+        emitGetTemp(iterName);
+        this.code.push(OP.CALL_BUILTIN);
+        this.code.push(this.const('__coro_kind'));
+        this.code.push(1);
+        const toGenericPos = this.emit(OP.JUMP_FALSE, 0);
+
+        /* --- 协程分支：done 即退出，否则 resume 一次进循环体 --- */
+        const coroStart = this.code.length;
+        emitGetTemp(iterName);
+        this.code.push(OP.CALL_BUILTIN);
+        this.code.push(this.const('__coro_done'));
+        this.code.push(1);
+        this.emit(OP.NOT);
+        const coroEndPos = this.emit(OP.JUMP_FALSE, 0);
+        emitGetTemp(iterName);
+        this.code.push(OP.CALL_BUILTIN);
+        this.code.push(this.const('__coro_resume'));
+        this.code.push(1);
+        emitSetTemp(coroValName);
+        /* resume 之后已 done ⇒ 这次拿到的是返回值，不进循环体 */
+        emitGetTemp(iterName);
+        this.code.push(OP.CALL_BUILTIN);
+        this.code.push(this.const('__coro_done'));
+        this.code.push(1);
+        const coroNotDonePos = this.emit(OP.JUMP_FALSE, 0);
+        const coroSkipPos = this.emit(OP.JUMP, 0);
+        this.code[coroNotDonePos + 1] = this.code.length - coroNotDonePos - 2;
+        emitGetTemp(coroValName);
+        emitSetLoopVar();
+
+        this.loopStack.push({ start: coroStart, endPos: coroEndPos, continuePos: coroStart, breaks: [], continues: [] });
+        for (const s of node.body) this.stmt(s);
+        const coroLoopInfo = this.loopStack.pop();
+
+        this.emit(OP.JUMP, coroStart - this.code.length - 2);
+        const coroLoopEnd = this.code.length;
+        this.code[coroEndPos + 1] = coroLoopEnd - coroEndPos - 2;
+        this.code[coroSkipPos + 1] = coroLoopEnd - coroSkipPos - 2;
+        for (const breakPos of coroLoopInfo.breaks) {
+            this.code[breakPos] = coroLoopEnd - breakPos - 1;
+        }
+        const overCoroPos = this.emit(OP.JUMP, 0);
+        this.code[toGenericPos + 1] = this.code.length - toGenericPos - 2;
         
+        /* --- 通用分支：keys() 快照（数组 / 映射 / 字符串） --- */
         // 获取键数组: __keys_N__ = keys(iterable)
         emitGetTemp(iterName);
         this.code.push(OP.CALL_BUILTIN);
@@ -4777,6 +5316,8 @@ class Compiler {
         this.emit(OP.JUMP, start - this.code.length - 2);
         const loopEnd = this.code.length;
         this.code[endPos + 1] = loopEnd - endPos - 2;
+        // 协程分支结束时跳过通用分支
+        this.code[overCoroPos + 1] = loopEnd - overCoroPos - 2;
         
         for (const breakPos of loopInfo.breaks) {
             this.code[breakPos] = loopEnd - breakPos - 1;
@@ -4784,6 +5325,7 @@ class Compiler {
     }
     
     op(op) {
+        if (_seedConstFolder && _seedConstFolder.op) return _seedConstFolder.op(op);
         const map = {
             '+': OP.ADD, '-': OP.SUB, '*': OP.MUL, '/': OP.DIV, '%': OP.MOD,
             '==': OP.EQ, '!=': OP.NE, '<': OP.LT, '<=': OP.LE, '>': OP.GT, '>=': OP.GE,
@@ -4794,11 +5336,13 @@ class Compiler {
     }
     
     isConstant(node) {
+        if (_seedConstFolder && _seedConstFolder.isConstant) return _seedConstFolder.isConstant(node);
         if (!node) return false;
         return node.type === 'number' || node.type === 'string' || node.type === 'boolean' || node.type === 'null';
     }
     
     evalConstant(node) {
+        if (_seedConstFolder && _seedConstFolder.evalConstant) return _seedConstFolder.evalConstant(node);
         if (!node) return null;
         switch (node.type) {
             case 'number':
@@ -4836,7 +5380,7 @@ class Compiler {
                     case '-': return left - right;
                     case '*': return left * right;
                     case '/': return right !== 0 ? left / right : undefined;
-                    case '%': return left % right;
+                    case '%': return right !== 0 ? left % right : undefined;
                     case '==': return left === right;
                     case '!=': return left !== right;
                     case '<': return left < right;
@@ -4851,6 +5395,7 @@ class Compiler {
     }
     
     optimizeExpr(node) {
+        if (_seedConstFolder && _seedConstFolder.optimizeExpr) return _seedConstFolder.optimizeExpr(node);
         if (!node) return node;
         
         if (node.type === 'binary' || node.type === 'Binary') {
@@ -4902,6 +5447,9 @@ class Compiler {
     }
     
     emit(op, arg, arg2, arg3, arg4) {
+        if (_seedConstFolder && _seedConstFolder.emit) {
+            return _seedConstFolder.emit(this.code, this._opStarts, op, arg, arg2, arg3, arg4);
+        }
         this._opStarts.add(this.code.length);
         this.code.push(op);
         if (arg !== undefined) this.code.push(arg);
@@ -4912,15 +5460,22 @@ class Compiler {
     }
     
     patch(pos, value) {
+        if (_seedConstFolder && _seedConstFolder.patch) return _seedConstFolder.patch(this.code, pos, value);
         this.code[pos + 1] = value;
     }
     
     const(v) {
+        if (_seedConstFolder && _seedConstFolder.const) return _seedConstFolder.const(this.consts, v);
         this.consts.push(typeof v === 'string' ? _decodeAmpCompressedString(v) : v);
         return this.consts.length - 1;
     }
     
     var(name, idx) {
+        if (_seedConstFolder && _seedConstFolder.var) {
+            const r = _seedConstFolder.var(this.vars, name, idx, this.varCount);
+            this.varCount = r.varCount;
+            return r.value;
+        }
         if (!Object.prototype.hasOwnProperty.call(this.vars, name)) {
             this.vars[name] = idx !== undefined ? idx : this.varCount++;
         }

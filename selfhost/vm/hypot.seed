@@ -1,0 +1,12 @@
+// SeedLang 实现的 hypot builtin —— VM 自举试点（Phase 4: builtins 先 SelfHost）
+// hypot(a, b) = sqrt(a*a + b*b)，两参数欧氏范数。
+// NaN 归一到 0；任一参数为 ±Infinity 时结果为 Infinity（与标准 hypot 一致，
+// 因为 sqrt(Inf) = Inf）。这里用 a*a + b*b 直接算，不做溢出保护 ——
+// 与常见实现相比在极端大数下可能溢出，作为自举试点可接受，注释标明。
+fn hypotSeed(a b) {
+  if isNaN(a) { a = 0.0 }
+  if isNaN(b) { b = 0.0 }
+  x = a + 0.0
+  y = b + 0.0
+  return sqrt(x * x + y * y)
+}

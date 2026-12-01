@@ -1,0 +1,56 @@
+// SeedLang 实现的 AST 内部变量重命名 —— Phase 4 任务 B 第七刀
+//
+// 语义基准：src/runtime/vm/compiler.js:1326-1352 的 Compiler._renameInternalVars()：
+//   数组逐元素；非对象原样返回；
+//   id 三类型命中 renameMap[name] -> 浅拷贝并改 name；
+//   其余节点浅拷贝后，额外处理三处特殊字段：
+//     forIn.keyVar / varDecl.pattern.name / function|FunctionDef.name
+//   最后按 Object.keys 原序递归所有对象型字段。
+//
+// 与 ast_substitute.seed 共用宿主注入的 isArr/isObj/keysOf 三原语：
+// CLC 无 sl_keys，且 SeedLang 的 __type__ 把数组单列，不能直接用内建判定。
+
+fn renameSeed(node, renameMap, isArr, isObj, keysOf) {
+  if isArr(node) {
+    out = []
+    for i in range(0, len(node)) {
+      push(out, renameSeed(node[i], renameMap, isArr, isObj, keysOf))
+    }
+    return out
+  }
+
+  if node == null || !isObj(node) { return node }
+
+  t = node.type
+  if t == "id" || t == "identifier" || t == "Identifier" {
+    if node.name && renameMap[node.name] {
+      return { ...node, name: renameMap[node.name] }
+    }
+  }
+
+  result = { ...node }
+
+  if result.type == "forIn" && result.keyVar && renameMap[result.keyVar] {
+    result.keyVar = renameMap[result.keyVar]
+  }
+
+  if result.type == "varDecl" && result.pattern && result.pattern.name && renameMap[result.pattern.name] {
+    result.pattern = { ...result.pattern, name: renameMap[result.pattern.name] }
+  }
+
+  if result.type == "function" || result.type == "FunctionDef" {
+    if result.name && renameMap[result.name] {
+      result.name = renameMap[result.name]
+    }
+  }
+
+  ks = keysOf(result)
+  for i in range(0, len(ks)) {
+    k = ks[i]
+    v = result[k]
+    if v != null && isObj(v) {
+      result[k] = renameSeed(v, renameMap, isArr, isObj, keysOf)
+    }
+  }
+  return result
+}

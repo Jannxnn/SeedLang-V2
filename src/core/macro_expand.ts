@@ -188,6 +188,19 @@ function exprFromMacroExpansion(
   if (transformed.length === 0) {
     return { pre: [], expr: { type: 'NullLiteral' } as ExpressionNode };
   }
+  /**
+   * **分支型宏体降级为条件表达式**（§48.8）。
+   * `macro max(a b) { if a > b { return a } return b }` 展开后是
+   * `[If(then=[Return a]), Return b]` —— 旧逻辑把 If 当 pre 语句、只取末句，
+   * CLC 顶层出现裸 return 直接编译失败；解释器则靠 ReturnSignal 侥幸对。
+   * 这里识别「每条路径都以 return 结束」的语句序列，折成 Conditional 链：
+   *   if c { return t } <rest>  →  c ? t : fold(rest)
+   * 副作用留在 pre；不满足形态（无 return / while / 赋值收尾）仍走旧路径。
+   */
+  const folded = foldReturnsToExpr(transformed);
+  if (folded) {
+    return { pre: [], expr: folded };
+  }
   const pre = transformed.slice(0, -1);
   const last = transformed[transformed.length - 1];
   const expr = lastStmtToExpr(last);
@@ -195,6 +208,31 @@ function exprFromMacroExpansion(
     throw new Error(`Macro '${call.name}' used as expression must end with a value (return, expression, or assignment)`);
   }
   return { pre, expr };
+}
+
+/** 语句序列若「所有路径均以 return 值结束」，折成单个表达式；否则 null。 */
+function foldReturnsToExpr(stmts: StatementNode[]): ExpressionNode | null {
+  if (stmts.length === 0) return null;
+  const s: any = stmts[0];
+  if (s.type === 'Return') {
+    // 首句就是 return：后续语句不可达，丢弃（与运行时 ReturnSignal 语义一致）。
+    return (s.value ?? { type: 'NullLiteral' }) as ExpressionNode;
+  }
+  if (s.type === 'If') {
+    const thenE = s.thenBranch ? foldReturnsToExpr(s.thenBranch) : null;
+    if (!thenE) return null;
+    if (s.elseBranch && s.elseBranch.length > 0) {
+      const elseE = foldReturnsToExpr(s.elseBranch);
+      if (!elseE) return null;
+      // if/else 两支都 return：其后语句不可达。
+      return { type: 'Conditional', condition: s.condition, consequent: thenE, alternate: elseE } as ExpressionNode;
+    }
+    // 只有 then 支 return：false 分支落到后续语句。
+    const restE = foldReturnsToExpr(stmts.slice(1));
+    if (!restE) return null;
+    return { type: 'Conditional', condition: s.condition, consequent: thenE, alternate: restE } as ExpressionNode;
+  }
+  return null;
 }
 
 function transformExpressionTree(expr: any, scope: MacroScope, depth: number, counter: Counter): ExprT {

@@ -1,0 +1,60 @@
+// SeedLang 实现的 VM 编译器 peephole —— Phase 4 任务 B 第三刀
+//
+// 语义基准：src/runtime/vm/compiler.js:232-275 的 Compiler._peephole()。
+// 三条规则，全部**只在指令起始位置**做替换：
+//   1) [94, li, ci, 61, 2, 91, li] -> [144, li, ci, 0, 0, 0, 0]
+//   2) [20, 64]                    -> [146, 64]
+//   3) [142, ?, ?, 118]            -> [148, ?, ?, 0]
+//
+// ⚠️ 字节码是「操作码+操作数」混排的扁平数组，操作数可能恰好等于操作码编号
+// （全局变量槽位 20 == OP.ADD）。不检查 starts 会静默改坏字节码：
+// GET_GLOBAL 20; RETURN 会被改成 GET_GLOBAL 146，VM 读越界槽位返回 undefined。
+// starts 是宿主注入的 Set，用 starts.has(i) 判断；len(set) 恒为 0，所以用 size。
+// 边界信息缺失时直接放弃优化，和 JS 版一致。
+//
+// code 是原地改写（VM 编译器随后直接读 this.code），种子函数也原地改并返回。
+
+fn peepholeSeed(code, starts) {
+  n = len(code)
+  if starts == null { return code }
+  if starts.size == 0 { return code }
+
+  for i in range(0, n - 6) {
+    if starts.has(i) {
+      if code[i] == 94 && code[i + 3] == 61 && code[i + 5] == 91 {
+        li = code[i + 1]
+        ci = code[i + 2]
+        jump = code[i + 4]
+        rli = code[i + 6]
+        if jump == 2 && li == rli {
+          code[i] = 144
+          code[i + 1] = li
+          code[i + 2] = ci
+          code[i + 3] = 0
+          code[i + 4] = 0
+          code[i + 5] = 0
+          code[i + 6] = 0
+        }
+      }
+    }
+  }
+
+  for i in range(0, n - 1) {
+    if starts.has(i) {
+      if code[i] == 20 && code[i + 1] == 64 {
+        code[i] = 146
+      }
+    }
+  }
+
+  for i in range(0, n - 3) {
+    if starts.has(i) {
+      if code[i] == 142 && code[i + 3] == 118 {
+        code[i] = 148
+        code[i + 3] = 0
+      }
+    }
+  }
+
+  return code
+}

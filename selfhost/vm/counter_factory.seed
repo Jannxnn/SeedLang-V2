@@ -1,0 +1,86 @@
+// SeedLang 实现的计数器工厂 AST 模式识别 —— Phase 4 任务 B 第十九刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的 Compiler._isCounterFactoryFuncAstNode(node)。
+// 识别形态：
+//   fn counter() {
+//     n = 0
+//     fn inc() { n = n + 1  return n }
+//     return inc
+//   }
+// 命中返回 { counterName: <外层函数名>, incName: <内层函数名> }，否则 null。
+//
+// 为什么它能自举：纯 AST 形状匹配，没有循环、没有递归、只返回数据。
+//
+// ⚠️ 这是**旧 AST 格式**：`n = 0` 在这里是 {type:'expr', expr:{type:'assign'...}}，
+// 而当前 Parser 直接产出 {type:'assign'...}。种子必须与基准同口径，
+// 不要"顺手兼容"新格式——那会改变语义。门禁用手工 AST 构造用例。
+//
+// ⚠️ isId / isNum / isArr 由宿主注入：SeedLang 的 == 编成 ===，且 node.type
+// 的大小写 alias（id/identifier/Identifier）判定在 JS 侧有多个分支；
+// 而 len(null)=0、len(obj)=键数，不能用来判数组。借宿主谓词保持口径一致。
+
+/**
+ * @param node  AST 节点（外层函数声明）
+ * @param isId  (n, name?) => bool，宿主注入；name 为 null 时只校验类型
+ * @param isNum (n, value?) => bool，宿主注入；value 为 null 时只校验类型
+ * @param isArr (x) => bool，宿主注入（Array.isArray）
+ * @return {counterName, incName} 或 null
+ */
+fn counterFactorySpecSeed(node, isId, isNum, isArr) {
+  // 函数顶层先初始化所有后续赋值的变量（分支内首次赋值会变隐式全局）。
+  s0 = null
+  s1 = null
+  s2 = null
+  i0 = null
+  i1 = null
+  a0 = null
+  a1 = null
+  add = null
+  counterVar = null
+  incName = null
+
+  if node == null { return null }
+  if node.type != "function" { return null }
+  if !isArr(node.params) { return null }
+  if len(node.params) != 0 { return null }
+  if !isArr(node.body) { return null }
+  if len(node.body) != 3 { return null }
+
+  s0 = node.body[0]
+  s1 = node.body[1]
+  s2 = node.body[2]
+
+  // s0: n = 0（expr 包 assign，right 是数字 0）
+  if s0 == null || s0.type != "expr" { return null }
+  a0 = s0.expr
+  if a0 == null || a0.type != "assign" { return null }
+  if !isId(a0.left, null) || !isNum(a0.right, 0) { return null }
+  counterVar = a0.left.name
+
+  // s1: 内层 fn inc(){ n = n + 1  return n }
+  if s1 == null || s1.type != "function" { return null }
+  if !isArr(s1.params) || len(s1.params) != 0 { return null }
+  if !isArr(s1.body) || len(s1.body) != 2 { return null }
+  i0 = s1.body[0]
+  i1 = s1.body[1]
+
+  // i0: n = n + 1
+  if i0 == null || i0.type != "expr" { return null }
+  a1 = i0.expr
+  if a1 == null || a1.type != "assign" { return null }
+  if !isId(a1.left, counterVar) { return null }
+  add = a1.right
+  if add == null || add.type != "binary" || add.op != "+" { return null }
+  if !isId(add.left, counterVar) || !isNum(add.right, 1) { return null }
+
+  // i1: return n
+  if i1 == null || i1.type != "return" { return null }
+  if !isId(i1.value, counterVar) { return null }
+
+  // s2: return inc
+  if s2 == null || s2.type != "return" { return null }
+  incName = s1.name
+  if !isId(s2.value, incName) { return null }
+
+  return { counterName: node.name, incName: incName }
+}

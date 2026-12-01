@@ -1,0 +1,165 @@
+// SeedLang 实现的经典斐波那契字节码标记 —— Phase 4 任务 B 第十七刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的 Compiler._markClassicFibFuncs()。
+// 它扫一遍常量池里的函数对象，按**字节码形状**认「经典 fib」：
+//   fn f(n) { if n <= 1 { return n } return f(n-1) + f(n-2) }
+// 认出后只写一个标记 f._isClassicFib，运行期/折叠期再据此走快速路径。
+//
+// 为什么它能自举：这是**纯字节码模式匹配**——只读 code / consts，
+// 唯一的副作用是对入参函数对象写一个布尔字段，没有 AST、没有作用域、
+// 没有变量槽位分配。是 `func()`/`expr()` 大块里第一个可以整体搬走的部分。
+//
+// 设计要点：
+//   1. OP 数值由宿主以**数组**注入（op[12] 这种），不用 map[name] 查表——
+//      本函数在热路径上被调用，且 CLC 对动态下标更稳。
+//   2. `mark(f, ok, site)` 由宿主注入：既写 f._isClassicFib，也保留原来的
+//      globalThis.__cfFail/__cfSite 调试通道。**副作用不进种子**，种子只判定。
+//   3. 判定函数返回三态：`{ok, headEnd}`。headEnd 是「头部字节读完之后的位置」，
+//      原 JS 版在 S1..S12 各站点会记录 ip，这里把最后一个头部读位置带出去，
+//      供宿主在失败时复现 __cfSite 字符串。ok 为 null 长度、负数等属"不适用"。
+
+/**
+ * 判定一个函数常量是否为经典 fib。
+ *
+ * @param code    扁平字节码数组
+ * @param consts  常量池
+ * @param f       consts 里的函数对象（只读）
+ * @param op      OP 数值数组，下标约定见 OP_IDX
+ * @param isFunc  宿主谓词：该 consts 条目是否是可分析的函数对象
+ * @return {ok, ip}  ok=是否命中；ip=结束时解释器位置（失败时即出错站点位置）
+ */
+fn markFibFuncSeed(code, consts, f, op, isFunc, isArr) {
+  // ⚠️ 函数顶层先初始化：分支/循环内首次赋值的变量不会被登记到外层 let，
+  // 会变成隐式全局变量，递归/复用时会串味（本项目反复踩过的坑）。
+  codeLen = 0
+  params = null
+  start = 0
+  end = 0
+  ip = 0
+  li = 0
+  headOp = 0
+  baseCi = 0
+  jumpOff = 0
+  decCi1 = 0
+  decCi2 = 0
+  retOp = 0
+  headEnd = 0
+  d1 = 0
+  d2 = 0
+  hasOne = false
+  hasTwo = false
+
+  codeLen = len(code)
+
+  // S1：结构长度。params 必须是 1 个，且 body 跨度够长。
+  if !isFunc(f) { return { ok: false, ip: 0 } }
+  params = f.params
+  // ⚠️ 不能用 len(params) 判数组：len 对 null 返回 0、对对象返回键数，
+  // 会把「没有 params 的函数」误判成「0 参」（正是要排除的情形）。
+  if !isArr(params) { return { ok: false, ip: 0 } }
+  start = f.start | 0
+  end = f.end | 0
+  if len(params) != 1 || start < 0 || end <= start + 18 || end > codeLen {
+    return { ok: false, ip: start }
+  }
+
+  ip = start
+  headOp = code[ip]
+  ip = ip + 1
+
+  if headOp == op[0] {
+    // 变体 B：`n < 2 -> return n` 的条件融合（144, li, ci, 零填充x4）。
+    // 与变体 A（GET_LOCAL, CONST 1, LE, JUMP_FALSE, RETURN_LOCAL）语义等价。
+    li = code[ip]
+    ip = ip + 1
+    baseCi = code[ip]
+    ip = ip + 1
+    if consts[baseCi] != 2 { return { ok: false, ip: ip } }
+    ip = ip + 4
+    // 跳过残余字节直到第一个 SELF_RECURSIVE_SUB_CONST（有界：头 12 字节内）
+    while ip < end && code[ip] != op[1] && ip <= start + 12 { ip = ip + 1 }
+    if ip > start + 12 || code[ip] != op[1] { return { ok: false, ip: ip } }
+    // ip 已停在 SELF_RECURSIVE_SUB_CONST，共享尾校验从它开始读
+  } else {
+    if headOp != op[2] { return { ok: false, ip: ip } }
+    li = code[ip]
+    ip = ip + 1
+    if code[ip] != op[3] { return { ok: false, ip: ip } }
+    ip = ip + 1
+    baseCi = code[ip]
+    ip = ip + 1
+    if consts[baseCi] != 1 { return { ok: false, ip: ip } }
+    if code[ip] != op[4] { return { ok: false, ip: ip } }
+    ip = ip + 1
+    if code[ip] != op[5] { return { ok: false, ip: ip } }
+    ip = ip + 1
+    jumpOff = code[ip]
+    ip = ip + 1
+    if jumpOff != 2 { return { ok: false, ip: ip } }
+    if code[ip] != op[6] { return { ok: false, ip: ip } }
+    ip = ip + 1
+    if code[ip] != li { return { ok: false, ip: ip } }
+    ip = ip + 1
+  }
+
+  // 到这里头部已读完；把这个位置带出去，宿主失败时用它复现 __cfSite。
+  headEnd = ip
+
+  // 共享尾：f(n-1) 与 f(n-2) 两次自递归 + ADD_RETURN + RETURN
+  if code[ip] != op[1] { return { ok: false, ip: ip } }
+  ip = ip + 1
+  if code[ip] != li { return { ok: false, ip: ip } }
+  ip = ip + 1
+  decCi1 = code[ip]
+  ip = ip + 1
+  if code[ip] != 0 { return { ok: false, ip: ip } }
+  ip = ip + 1
+  if code[ip] != op[1] { return { ok: false, ip: ip } }
+  ip = ip + 1
+  if code[ip] != li { return { ok: false, ip: ip } }
+  ip = ip + 1
+  decCi2 = code[ip]
+  ip = ip + 1
+  if code[ip] != 0 { return { ok: false, ip: ip } }
+  ip = ip + 1
+  if code[ip] != op[7] { return { ok: false, ip: ip } }
+  ip = ip + 1
+  retOp = code[ip]
+  ip = ip + 1
+  // 返回形式允许 RETURN 或 RETURN_SIMPLE；两者都合法，缺一不可。
+  if retOp != op[8] && retOp != op[9] { return { ok: false, ip: ip } }
+
+  d1 = consts[decCi1]
+  d2 = consts[decCi2]
+  hasOne = d1 == 1 || d2 == 1
+  hasTwo = d1 == 2 || d2 == 2
+  // 两个减数必须恰好是 {1, 2}：只认 (n-1, n-2) / (n-2, n-1)，不接受 (n-1, n-1)。
+  return { ok: hasOne && hasTwo, ip: ip }
+}
+
+/**
+ * 扫描整个常量池，返回每个函数常量的判定结果。
+ *
+ * 把循环放在种子里、把副作用（写 f._isClassicFib、记 __cfSite）留在宿主，
+ * 这样种子保持纯函数，门禁可以直接比对返回值。
+ *
+ * @return [{ idx, ok, ip }]
+ */
+fn scanFibFuncsSeed(code, consts, op, isFunc, isArr) {
+  out = []
+  i = 0
+  r = null
+  // CLC 证据锚点：isArr 在本函数里只被转发给 markFibFuncSeed，没有直接
+  // 调用时 CLC 会把它推成 long long，递归调用的实参/签名就不匹配。
+  // 死代码分支仍会被类型推断扫描，运行时不产生任何副作用。
+  if false { isArr(out) }
+  while i < len(consts) {
+    f = consts[i]
+    if isFunc(f) {
+      r = markFibFuncSeed(code, consts, f, op, isFunc, isArr)
+      out.push({ idx: i, ok: r.ok, ip: r.ip })
+    }
+    i = i + 1
+  }
+  return out
+}

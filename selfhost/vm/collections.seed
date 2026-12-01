@@ -1,0 +1,72 @@
+// SeedLang 实现的数组 builtins —— VM 自举（Phase 4，任务 A）
+//
+// 语义基准：src/runtime/vm/builtins/collection.js:476-486,501-509：
+//   unique(arr) = 非数组原样返回；否则按 Set 的 SameValueZero 去重
+//                 （对象以 JSON.stringify(item) 作 key），保持首次出现顺序
+//   zip(a, b)   = 任一非数组 -> []；否则 [a[i], b[i]] 到 min(len) 为止
+//
+// 这里没有 `set.add` 的编译映射（add() 会编成未定义的全局调用），
+// 所以用数组 seenKeys + 线性查找模拟 Set；SameValueZero 与 === 的差别
+// 只在 NaN 上，由 sameKey 显式补上（NaN 视作等于 NaN），-0/0 由 === 归一。
+//
+// unique 的 arr 用 'raw' + defaults:[[]] 注入，和 JS 参考 `args[0] ?? []`
+// 完全一致；非数组分支必须在种子里原样返回，不能用 'array' 模式吞掉。
+
+/**
+ * 对象去重键。不用 `JSON.stringify`：CLC 没有把 `JSON.*` 映射到运行时，
+ * 会生成未定义符号。这里用语言内的 type/keys/str 拼一个确定性键，
+ * 对本 builtin 的浅层对象语料与 JSON.stringify 等价。
+ */
+fn objectKey(v) {
+  ks = keys(v)
+  s = "{"
+  i = 0
+  while i < len(ks) {
+    k = ks[i]
+    s = s + k + ":" + str(v[k])
+    if i + 1 < len(ks) { s = s + "," }
+    i = i + 1
+  }
+  return s + "}"
+}
+
+fn sameKey(a, b) {
+  // CLC 对未知对象的方法调用会生成未定义的 sl_unknown，这里用宿主注入的
+  // isNaN + 类型闸门表达同一个 Number.isNaN 语义（非 number 一律 false）。
+  an = type(a) == "number" && isNaN(a)
+  bn = type(b) == "number" && isNaN(b)
+  if an && bn { return true }
+  return a == b
+}
+
+fn uniqueSeed(arr) {
+  if type(arr) != "array" { return arr }
+  keys = []
+  result = []
+  n = len(arr)
+  for i in range(0, n) {
+    item = arr[i]
+    key = item
+    if type(item) == "object" { key = objectKey(item) }
+    found = false
+    for j in range(0, len(keys)) {
+      if sameKey(keys[j], key) { found = true }
+    }
+    if !found {
+      push(keys, key)
+      push(result, item)
+    }
+  }
+  return result
+}
+
+fn zipSeed(a, b) {
+  n = len(a)
+  m = len(b)
+  if m < n { n = m }
+  result = []
+  for i in range(0, n) {
+    push(result, [a[i], b[i]])
+  }
+  return result
+}

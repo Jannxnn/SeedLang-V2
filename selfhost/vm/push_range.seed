@@ -1,0 +1,123 @@
+// SeedLang 实现的 push-range 循环模式匹配 —— Phase 4 任务 B 第二十二刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的 Compiler._capturePushRangeForC(node, codeStart, codeEnd)。
+// 识别形态（四种）：
+//   for (i=0; i<n; i=i+1) { a.push(i) }      -> member + 索引
+//   for (i=0; i<n; i=i+1) { a.push(7) }      -> member + 常量
+//   for (i=0; i<n; i=i+1) { push(a, i) }     -> 全局 + 索引
+//   for (i=0; i<n; i=i+1) { push(a, 7) }     -> 全局 + 常量
+// 命中返回 { arrName, idxName, start, end, pushKind, pushConst }，否则 null。
+//
+// 可达性已验证：12 次调用、12 次命中（idx 与 const 各 6 次）。
+// 用途：捕获到 _lastPushRange 后，供后续 NOP 抹除 / 闭式求和使用。
+//
+// ⚠️ 与 index_assign.seed 相同：新旧 AST 格式混用。init/update 是旧格式
+// （expr 包 assign），body 里的 call 直接是 {type:'call'}。逐处 unwrap。
+//
+// ⚠️ codeStart/codeEnd 是宿主传入的编译期位置，种子原样带回，
+// 不做任何计算——它们是「那段循环生成了哪些字节」的定位信息。
+
+/**
+ * @param node       forC 节点
+ * @param codeStart  该循环体的字节码起点（宿主传入）
+ * @param codeEnd    该循环体的字节码终点（宿主传入）
+ * @param isObj      (x) => bool，宿主注入
+ * @param isId       (n, name?) => bool，宿主注入；name 为 null 只校验类型
+ * @param isNum      (n) => bool，宿主注入
+ * @param propOf     (memberCallee) => string|null，宿主注入（property 兼容 string/id/literal 三种形态）
+ * @return 规格对象或 null
+ */
+fn capturePushRangeSeed(node, codeStart, codeEnd, isObj, isId, isNum, propOf) {
+  // 顶层初始化所有分支内赋值的变量
+  init = null
+  cond = null
+  update = null
+  body = null
+  call = null
+  callee = null
+  arrName = null
+  pushKind = null
+  pushConst = null
+  arg0 = null
+  arg1 = null
+  idx = null
+  prop = null
+
+  if !isObj(node) { return null }
+
+  init = node.init
+  if isObj(init) && init.type == "expr" { init = init.expr }
+  cond = node.condition
+  update = node.update
+  if isObj(update) && update.type == "expr" { update = update.expr }
+
+  // init / cond / update 的标准三段式
+  if !isObj(init) || init.type != "assign" { return null }
+  if !isId(init.left, null) || !isNum(init.right) { return null }
+  idx = init.left.name
+
+  if !isObj(cond) || cond.type != "binary" || cond.op != "<" { return null }
+  if !isId(cond.left, idx) || !isNum(cond.right) { return null }
+
+  if !isObj(update) || update.type != "assign" { return null }
+  if !isId(update.left, idx) || !isObj(update.right) { return null }
+  if update.right.type != "binary" || update.right.op != "+" { return null }
+  if !isId(update.right.left, idx) || !isNum(update.right.right) { return null }
+  if update.right.right.value != 1 { return null }
+
+  // body 恰好一条 expr 语句，其内层是 call
+  body = node.body
+  if !isObj(body) || len(body) != 1 { return null }
+  if body[0].type != "expr" { return null }
+  call = body[0].expr
+  if !isObj(call) || call.type != "call" { return null }
+  callee = call.callee
+  if !isObj(callee) { return null }
+
+  if (callee.type == "member" || callee.type == "Member") {
+    // a.push(x)：member 形式，恰好 1 个实参
+    if len(call.args) != 1 { return null }
+    prop = propOf(callee)
+    if prop == "push" && isId(callee.object, null) {
+      arg0 = call.args[0]
+      if isId(arg0, idx) {
+        arrName = callee.object.name
+        pushKind = "idx"
+      } else {
+        if isNum(arg0) {
+          arrName = callee.object.name
+          pushKind = "const"
+          pushConst = arg0.value
+        }
+      }
+    }
+  } else {
+    // push(a, x)：全局函数形式，恰好 2 个实参
+    if !isId(callee, "push") || len(call.args) != 2 { return null }
+    if isId(call.args[0], null) {
+      arg1 = call.args[1]
+      if isId(arg1, idx) {
+        arrName = call.args[0].name
+        pushKind = "idx"
+      } else {
+        if isNum(arg1) {
+          arrName = call.args[0].name
+          pushKind = "const"
+          pushConst = arg1.value
+        }
+      }
+    }
+  }
+
+  if arrName == null || pushKind == null { return null }
+  return {
+    arrName: arrName,
+    idxName: idx,
+    start: init.right.value,
+    end: cond.right.value,
+    codeStart: codeStart,
+    codeEnd: codeEnd,
+    pushKind: pushKind,
+    pushConst: pushConst
+  }
+}

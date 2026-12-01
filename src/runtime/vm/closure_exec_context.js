@@ -14,6 +14,7 @@ function callClosureWithExecutionContext(vm, fn, args, prepareCapturedVars, halt
     const savedFrames = vm.frames;
     const savedCapturedVars = vm.capturedVars;
     const savedSharedCaptured = vm.sharedCaptured;
+    const savedCurrentClosure = vm.currentClosure;
     const savedFrameTop = vm._frameTop;
     const frSnap = snapshotFrSlice(vm, savedFrameTop);
 
@@ -30,6 +31,7 @@ function callClosureWithExecutionContext(vm, fn, args, prepareCapturedVars, halt
         vm.stack = args.slice();
         vm.locals = [fn._localScopeArr ? fn._localScopeArr[0] : (fn._funcRef?.localScope || {})];
         vm.ip = fn._start !== undefined ? fn._start : fn.start;
+        vm.currentClosure = fn;
         vm.capturedVars = prepareCapturedVars(fn) || (fn && !fn._noCapture ? (fn._funcRef?.capturedVars || {}) : null);
 
         try {
@@ -76,6 +78,7 @@ function callClosureWithExecutionContext(vm, fn, args, prepareCapturedVars, halt
         vm._frameTop = savedFrameTop;
         vm.capturedVars = savedCapturedVars;
         vm.sharedCaptured = savedSharedCaptured;
+        vm.currentClosure = savedCurrentClosure;
     }
 
     return returnValue;

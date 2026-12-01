@@ -13,6 +13,7 @@ const { consumeExecutionBudget, consumeExecutionBudgetBatch } = require('./execu
 const { _decodeAmpCompressedString } = require('./amp');
 const { isClassicFibFuncRef: _isClassicFibFuncRef, canUseFastFib: _canUseFastFib, tryFastBuiltinUnaryCall: _tryFastBuiltinUnaryCall, hydrateBuiltinGlobals: _hydrateBuiltinGlobals, NO_FAST_BUILTIN: _NO_FAST_BUILTIN } = require('./fast_builtin_ops');
 const { resumeCoroutine: _resumeCoroutine, createCoroutineFromDef: _createCoroutineFromDef, createCoroutineFromClosure: _createCoroutineFromClosure, isFiberClosure: _isFiberClosure, createCoroutineFromMethod: _createCoroutineFromMethod } = require('../../../dist/core/coroutine.js');
+const { promiseMethod: _promiseMethod } = require('./promise_ops');
 const { MAX_FRAME_DEPTH, MAX_OPERAND_STACK_SLOTS, enforceAggregateCount, enforceAggregateMerge } = require('./frame_limits');
 
 const _EXEC_BUDGET_TIME_SLICE = 4096;
@@ -74,7 +75,9 @@ function runFromIp() {
             case OP.SUB_GLOBAL2: { const ai = this.code[this.ip++]; const bi = this.code[this.ip++]; this.stack.push(this.globals[this.vars[ai]] - this.globals[this.vars[bi]]); break; }
             case OP.INC_GLOBAL_JUMP: { const gi = this.code[this.ip++]; const ci = this.code[this.ip++]; const varName = this.vars[gi]; const v = (this.globals[varName] || 0) + (this.consts[ci] || 0); this.globals[varName] = v; const gidx = this._globalNameIdx ? this._globalNameIdx.get(varName) : undefined; if (this._globalVals && typeof gidx === 'number') this._globalVals[gidx] = v; this.ip += this.code[this.ip] + 1; break; }
             case OP.LOOP_RANGE_STEP: { const idxGi = this.code[this.ip++]; const loopGi = this.code[this.ip++]; const ci = this.code[this.ip++]; const offset = this.code[this.ip++]; const idxName = this.vars[idxGi]; const loopName = this.vars[loopGi]; if (this.globals[idxName] < this.consts[ci]) { this.globals[loopName] = this.globals[idxName]; this.globals[idxName]++; const gidx1 = this._globalNameIdx ? this._globalNameIdx.get(idxName) : undefined; const gidx2 = this._globalNameIdx ? this._globalNameIdx.get(loopName) : undefined; if (this._globalVals && typeof gidx1 === 'number') this._globalVals[gidx1] = this.globals[idxName]; if (this._globalVals && typeof gidx2 === 'number') this._globalVals[gidx2] = this.globals[loopName]; } else { this.ip += offset; } break; }
-            case OP.LOOP_LT_GLOBAL: { const ai = this.code[this.ip++]; const bi = this.code[this.ip++]; const offset = this.code[this.ip++]; if (this.globals[this.vars[ai]] < this.globals[this.vars[bi]]) { } else { this.ip += offset; } break; }
+            case OP.LOOP_LT_GLOBAL: { const ai = this.code[this.ip++]; const ci = this.code[this.ip++]; const offset = this.code[this.ip++]; if (!(this._globalVals[ai] < this.consts[ci])) this.ip += offset; break; }
+            case OP.LOOP_LT_GLOBAL2: { const ai = this.code[this.ip++]; const bi = this.code[this.ip++]; const offset = this.code[this.ip++]; if (!(this._globalVals[ai] < this._globalVals[bi])) this.ip += offset; break; }
+            case OP.LOOP_LT_LOCAL2: { const li = this.code[this.ip++]; const lj = this.code[this.ip++]; const offset = this.code[this.ip++]; if (!(this.stack[this._fp + li] < this.stack[this._fp + lj])) this.ip += offset; break; }
             case OP.LOOP_INC_GLOBAL: { const gi = this.code[this.ip++]; const ci = this.code[this.ip++]; const varName = this.vars[gi]; this.globals[varName] = (this.globals[varName] || 0) + (this.consts[ci] || 1); const gidx = this._globalNameIdx ? this._globalNameIdx.get(varName) : undefined; if (this._globalVals && typeof gidx === 'number') this._globalVals[gidx] = this.globals[varName]; break; }
             case OP.LOOP_INC_GLOBAL_SIMPLE: { const gi = this.code[this.ip++]; const varName = this.vars[gi]; this.globals[varName] = (this.globals[varName] || 0) + 1; const gidx = this._globalNameIdx ? this._globalNameIdx.get(varName) : undefined; if (this._globalVals && typeof gidx === 'number') this._globalVals[gidx] = this.globals[varName]; break; }
             case OP.NEW: { const className = this.code[this.ip++]; this.stack.push(null); break; }
@@ -567,6 +570,9 @@ function runFromIp() {
                 if (this.strict && typeof a !== 'number') {
                     throw new SeedLangError(`Cannot modulo ${typeof a} and ${typeof b}`, 'TypeError', 0, this.callStack);
                 }
+                if (b === 0) {
+                    throw new SeedLangError('Division by zero', 'RuntimeError', 0, this.callStack);
+                }
                 this.stack.push(a % b); 
                 break; 
             }
@@ -642,6 +648,15 @@ function runFromIp() {
             }
             case OP.GET: {
                 const k = this.stack.pop(), o = this.stack.pop();
+                if (typeof Promise !== 'undefined' && o instanceof Promise) {
+                    if (k === 'then' || k === 'catch') {
+                        this.stack.push((args) => _promiseMethod(this, o, k, args));
+                    } else {
+                        const pv = o[k];
+                        this.stack.push(typeof pv === 'function' ? (args) => pv.call(o, ...args) : (pv !== undefined ? pv : null));
+                    }
+                    break;
+                }
                 if (o?._type === 'coroutine' && o._values && typeof k === 'number') {
                     const v = o._values[k];
                     this.stack.push(v !== undefined ? v : null);
@@ -660,7 +675,7 @@ function runFromIp() {
                 if (o && o._type === undefined && typeof k === 'number') {
                     let v = o[k];
                     if (v === undefined) v = o[String(k)];
-                    if (typeof v === 'function') this.stack.push((args) => v.call(o, args));
+                    if (typeof v === 'function') this.stack.push((args) => v.call(o, ...args));
                     else this.stack.push(v !== undefined ? v : null);
                     break;
                 }
@@ -725,6 +740,15 @@ function runFromIp() {
             case OP.GET_CONST: {
                 const k = this.consts[this.code[this.ip++]];
                 const o = this.stack.pop();
+                if (typeof Promise !== 'undefined' && o instanceof Promise) {
+                    if (k === 'then' || k === 'catch') {
+                        this.stack.push((args) => _promiseMethod(this, o, k, args));
+                    } else {
+                        const pv = o[k];
+                        this.stack.push(typeof pv === 'function' ? (args) => pv.call(o, ...args) : (pv !== undefined ? pv : null));
+                    }
+                    break;
+                }
                 if (Array.isArray(o) && typeof k === 'number') {
                     const v = o[k];
                     this.stack.push(v !== undefined ? v : null);
@@ -738,7 +762,7 @@ function runFromIp() {
                 if (o && o._type === undefined && typeof k === 'number') {
                     let v = o[k];
                     if (v === undefined) v = o[String(k)];
-                    if (typeof v === 'function') this.stack.push((args) => v.call(o, args));
+                    if (typeof v === 'function') this.stack.push((args) => v.call(o, ...args));
                     else this.stack.push(v !== undefined ? v : null);
                     break;
                 }
@@ -1470,7 +1494,10 @@ function runFromIp() {
                 }
                 if (typeof idx === 'number') {
                     if (Array.isArray(arr) || typeof arr === 'string') {
-                        this.stack[this.stack.length - 1] = arr[idx] ?? null;
+                        /** 负索引回溯，与解释器 `effectiveIndex` 一致（见 execute_op_inline.js 同处）。 */
+                        let i = idx;
+                        if (i < 0) i += arr.length;
+                        this.stack[this.stack.length - 1] = (i >= 0 ? arr[i] : undefined) ?? null;
                         break;
                     }
                     if (arr && arr._type === undefined) {

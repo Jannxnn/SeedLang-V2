@@ -8,6 +8,7 @@ const { invokeHostMethod, createSafeInstance, instantiateClassObject, isSafeArra
 const { createRuntimeClosure, prepareCallCapturedVars, resolveCallSharedCaptured, getCallScopedCapturedMeta, resolveCallCvArr, getCallScopedCapturedNames, hasCallScopedCaptured, resolveLocalNameByIndex, refreshCapturedLocalsFromFrame } = require('./closure_ops');
 const { isDangerousObjectKey, isInternalMetaKey, decodeSeedObjectKey } = require('./object_key_safety');
 const { OBJECT_SPREAD_MARKER, _fastFibNonNegInt } = require('./shared');
+const { ensureClcNative } = require('./clc_jit');
 
 const _ARRAY_BUILTIN_METHODS = new Set(['map','filter','reduce','find','findIndex','every','some','forEach','flatMap','flat','fill','unique','count','sum','avg','minBy','maxBy','zip','deepClone','indexOf','lastIndexOf','slice','concat','sort','reverse','join','includes','push','pop','shift','unshift','splice']);
 const _STRING_BUILTIN_METHODS = new Set(['upper','lower','trim','trimStart','trimEnd','split','join','replace','substring','charAt','startsWith','endsWith','includes','repeat','padStart','padEnd','lastIndexOf','indexOf','len','strMatch','search','codePointAt','fromCharCode']);
@@ -16,7 +17,8 @@ const { consumeExecutionBudget, consumeExecutionBudgetBatch } = require('./execu
 const { _decodeAmpCompressedString } = require('./amp');
 const { isClassicFibFuncRef: _isClassicFibFuncRef, canUseFastFib: _canUseFastFib, tryFastBuiltinUnaryCall: _tryFastBuiltinUnaryCall, hydrateBuiltinGlobals: _hydrateBuiltinGlobals, NO_FAST_BUILTIN: _NO_FAST_BUILTIN } = require('./fast_builtin_ops');
 const { createCoroutineFromMethod: _createCoroutineFromMethod } = require('../../../dist/core/coroutine.js');
-const { _BUDGET_CHECK } = require('./jit_fast_path');
+const { promiseMethod: _promiseMethod } = require('./promise_ops');
+const { _BUDGET_CHECK, _makeLoopFn, _makeBakedLoopFn, _collectConstInitVals } = require('./jit_fast_path');
 const { MAX_FRAME_DEPTH, MAX_OPERAND_STACK_SLOTS } = require('./frame_limits');
 
 const _EXEC_BUDGET_TIME_SLICE = 4096;
@@ -25,13 +27,42 @@ function _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, 
         const handler = tryStack[tryStack.length - 1];
         if (handler.catchIp !== null && !handler.used) {
             handler.used = true;
-            stack[sp++] = 'division error';
+            stack[sp++] = 'Division by zero';
             return { caught: true, ip: handler.catchIp, sp };
         }
     }
     ctx._sp = sp; ctx._fp = fp; ctx.ip = ip; ctx._frameTop = frameTop;
     ctx.stack = stack; ctx.locals = vmLocals; ctx.capturedVars = vmCapturedVars; ctx.sharedCaptured = vmSharedCaptured;
     return { caught: false, ip, sp };
+}
+
+/**
+ * for-in 融合 JIT 的循环体预扫描：返回指令长度，0 表示「不支持的指令 → 放弃 JIT」。
+ *
+ * 只需要精确区分两件事：多字节指令的长度（否则会把操作数当操作码，漏看跳转），
+ * 以及哪些指令会让 `_compileGlobalLoop` 编错（调用 / 闭包 / 嵌套循环 / return）。
+ * 表里没列的指令一律返回 0，宁可回退通用分派，也不冒错编译的风险。
+ */
+function _forInBodyOpLen(op) {
+    switch (op) {
+        case 0: case 2: case 3: case 4: case 5:
+        case 20: case 21: case 22: case 23: case 24: case 25:
+        case 30: case 31: case 32: case 33: case 34: case 35:
+        case 40: case 41: case 42: case 43: case 44: case 45: case 46: case 47: case 48:
+        case 52: case 53: case 149: case 150: case 151: case 162: case 163:
+            return 1;
+        case 1: case 10: case 11: case 12: case 13: case 50: case 51:
+        case 60: case 61: case 62: case 158: case 159: case 160: case 161: case 172:
+            return 2;
+        case 72: case 97: case 98: case 99: case 102: case 103: case 105:
+        case 111: case 112: case 113: case 114: case 115: case 116: case 117: case 118: case 119:
+        case 155: case 156: case 157:
+            return 3;
+        case 104: case 134:
+            return 4;
+        default:
+            return 0;
+    }
 }
 function runFast(bc) {
     const prevSuppress = this._suppressConsoleLog;
@@ -184,8 +215,8 @@ function runFast(bc) {
         if (op === 60) { ip++; ip += code[ip] + 1; continue; }
         if (op === 62) { ip++; if (!stack[sp - 1]) ip += code[ip] + 1; else ip++; continue; }
         if (op === 20) { ip++; const b = stack[--sp]; const a = stack[sp - 1]; stack[sp - 1] = (typeof a === 'number' && typeof b === 'number') ? a + b : safeAddValues(a, b); continue; }
-        if (op === 23) { ip++; const b = stack[--sp]; const a = stack[sp - 1]; if (typeof a === 'number' && typeof b === 'number') { if (b === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; continue; } return { success: false, error: 'division error', output: this.output }; } stack[sp - 1] = a / b; continue; } const nb = normalizeNumericOperand(b); if (nb === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; continue; } return { success: false, error: 'division error', output: this.output }; } stack[sp - 1] = normalizeNumericOperand(a) / nb; continue; }
-        if (op === 24) { ip++; const b = stack[--sp]; const a = stack[sp - 1]; if (typeof a === 'number' && typeof b === 'number') { if (b === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; continue; } return { success: false, error: 'division error', output: this.output }; } stack[sp - 1] = a % b; continue; } const nb = normalizeNumericOperand(b); if (nb === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; continue; } return { success: false, error: 'division error', output: this.output }; } stack[sp - 1] = normalizeNumericOperand(a) % nb; continue; }
+        if (op === 23) { ip++; const b = stack[--sp]; const a = stack[sp - 1]; if (typeof a === 'number' && typeof b === 'number') { if (b === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; continue; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp - 1] = a / b; continue; } const nb = normalizeNumericOperand(b); if (nb === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; continue; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp - 1] = normalizeNumericOperand(a) / nb; continue; }
+        if (op === 24) { ip++; const b = stack[--sp]; const a = stack[sp - 1]; if (typeof a === 'number' && typeof b === 'number') { if (b === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; continue; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp - 1] = a % b; continue; } const nb = normalizeNumericOperand(b); if (nb === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; continue; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp - 1] = normalizeNumericOperand(a) % nb; continue; }
         if (op === 33) { ip++; const b = stack[--sp]; stack[sp - 1] = stack[sp - 1] <= b; continue; }
         if (op === 34) { ip++; const b = stack[--sp]; stack[sp - 1] = stack[sp - 1] > b; continue; }
         if (op === 35) { ip++; const b = stack[--sp]; stack[sp - 1] = stack[sp - 1] >= b; continue; }
@@ -197,7 +228,7 @@ function runFast(bc) {
         if (op === 156) { ip++; const b = stack[--sp]; const a = stack[--sp]; ip++; const gi = code[ip++]; globalVals[gi] = (typeof a === 'number' && typeof b === 'number') ? a - b : normalizeNumericOperand(a) - normalizeNumericOperand(b); continue; }
         if (op === 157) { ip++; const b = stack[--sp]; const a = stack[--sp]; ip++; const gi = code[ip++]; globalVals[gi] = (typeof a === 'number' && typeof b === 'number') ? a * b : normalizeNumericOperand(a) * normalizeNumericOperand(b); continue; }
         if (op === 149) { ip++; const val = stack[--sp]; const arr = stack[sp - 1]; if (Array.isArray(arr)) { arr.push(val); continue; } stack[sp - 1] = null; continue; }
-        if (op === 150) { ip++; const idx = stack[--sp]; const arr = stack[sp - 1]; if (typeof idx === 'number') { if (Array.isArray(arr) || typeof arr === 'string') { stack[sp - 1] = arr[idx] ?? null; continue; } if (arr && arr._type === undefined) { let v = arr[idx]; if (v === undefined) v = arr[String(idx)]; stack[sp - 1] = v ?? null; continue; } } if (isDangerousObjectKey(idx)) { stack[sp - 1] = null; continue; } if (Array.isArray(arr)) { stack[sp - 1] = arr[idx] ?? null; } else if (typeof arr === 'string' && typeof idx === 'number') { stack[sp - 1] = arr[idx] ?? null; } else if (arr && (typeof idx === 'string' || typeof idx === 'number')) { const key = typeof idx === 'number' ? String(idx) : idx; stack[sp - 1] = arr[key] ?? null; } else { stack[sp - 1] = null; } continue; }
+        if (op === 150) { ip++; const idx = stack[--sp]; const arr = stack[sp - 1]; if (typeof idx === 'number') { if (Array.isArray(arr) || typeof arr === 'string') { let _ni = idx; if (_ni < 0) _ni += arr.length; stack[sp - 1] = (_ni >= 0 ? arr[_ni] : undefined) ?? null; continue; } if (arr && arr._type === undefined) { let v = arr[idx]; if (v === undefined) v = arr[String(idx)]; stack[sp - 1] = v ?? null; continue; } } if (isDangerousObjectKey(idx)) { stack[sp - 1] = null; continue; } if (Array.isArray(arr)) { stack[sp - 1] = arr[idx] ?? null; } else if (typeof arr === 'string' && typeof idx === 'number') { stack[sp - 1] = arr[idx] ?? null; } else if (arr && (typeof idx === 'string' || typeof idx === 'number')) { const key = typeof idx === 'number' ? String(idx) : idx; stack[sp - 1] = arr[key] ?? null; } else { stack[sp - 1] = null; } continue; }
         if (op === 151) { ip++; const arr = stack[sp - 1]; if (Array.isArray(arr) || typeof arr === 'string') { stack[sp - 1] = arr.length; continue; } stack[sp - 1] = 0; continue; }
         if (op === 14) { ip++; const idx = code[ip++]; if (vmCvArr && idx < vmCvArr.length) { const box = vmCvArr[idx]; if (box && typeof box === 'object') { stack[sp++] = box.value; continue; } } if (idx === 0 && vmSingleCapturedBoxClosure === vmCurrentClosure && vmSingleCapturedBox) { stack[sp++] = vmSingleCapturedBox.value; continue; } ip -= 2; break; }
         if (op === 2) { ip++; stack[sp++] = null; continue; }
@@ -241,7 +272,14 @@ function runFast(bc) {
                     stack[sp++] = vmSingleCapturedBox.value;
                     break;
                 }
-                if (idx === 0) {
+                /**
+                 * `_cvArr` 是闭包创建时的盒子快照。函数自身有 capturedLocals 时，
+                 * 本次调用会用 prepareCallCapturedVars 准备新盒子（每次调用独立），
+                 * 这里绝不能把 vmCvArr 换回旧快照，否则外层写、内部闭包写分属两个盒子。
+                 */
+                const _curFuncRef = vmCurrentClosure?._funcRef;
+                const _hasCapLocals = !!(_curFuncRef && Array.isArray(_curFuncRef.capturedLocals) && _curFuncRef.capturedLocals.length > 0);
+                if (idx === 0 && !_hasCapLocals) {
                     const directSingleCvArr = vmCurrentClosure?._cvArr;
                     if (Array.isArray(directSingleCvArr) && directSingleCvArr.length === 1) {
                         const directSingleBox = directSingleCvArr[0];
@@ -332,7 +370,9 @@ function runFast(bc) {
                     vmSingleCapturedBox.value = value;
                     handledByDirectBox = true;
                 }
-                if (!handledByDirectBox && idx === 0) {
+                const _curFuncRef = vmCurrentClosure?._funcRef;
+                const _hasCapLocals = !!(_curFuncRef && Array.isArray(_curFuncRef.capturedLocals) && _curFuncRef.capturedLocals.length > 0);
+                if (!handledByDirectBox && idx === 0 && !_hasCapLocals) {
                     const directSingleCvArr = vmCurrentClosure?._cvArr;
                     if (Array.isArray(directSingleCvArr) && directSingleCvArr.length === 1) {
                         const directSingleBox = directSingleCvArr[0];
@@ -569,8 +609,8 @@ function runFast(bc) {
             case 22: { const b = stack[--sp]; const a = stack[sp - 1]; stack[sp - 1] = a * b; if (code[ip] === 11) { code[ip - 1] = 157; ip++; globalVals[code[ip++]] = stack[--sp]; break; } break; }
             case 156: { const b = stack[--sp]; const a = stack[--sp]; ip++; globalVals[code[ip++]] = a - b; break; }
             case 157: { const b = stack[--sp]; const a = stack[--sp]; ip++; globalVals[code[ip++]] = a * b; break; }
-            case 23: { const b = normalizeNumericOperand(stack[--sp]); if (b === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } stack[sp - 1] = normalizeNumericOperand(stack[sp - 1]) / b; break; }
-            case 24: { const b = normalizeNumericOperand(stack[--sp]); if (b === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } stack[sp - 1] = normalizeNumericOperand(stack[sp - 1]) % b; break; }
+            case 23: { const b = normalizeNumericOperand(stack[--sp]); if (b === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp - 1] = normalizeNumericOperand(stack[sp - 1]) / b; break; }
+            case 24: { const b = normalizeNumericOperand(stack[--sp]); if (b === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp - 1] = normalizeNumericOperand(stack[sp - 1]) % b; break; }
             case 25: { stack[sp - 1] = -stack[sp - 1]; break; }
             case 30: { const b = stack[--sp]; stack[sp - 1] = stack[sp - 1] === b; break; }
             case 31: { const b = stack[--sp]; stack[sp - 1] = stack[sp - 1] !== b; break; }
@@ -701,6 +741,13 @@ function runFast(bc) {
                 } else if (obj?._type === 'module') {
                     const fn = obj.exports[key];
                     stack[sp++] = typeof fn === 'function' ? (args) => fn(args) : fn ?? null;
+                } else if (typeof Promise !== 'undefined' && obj instanceof Promise) {
+                    // 原生 Promise 的 `then`/`catch`：把 SeedLang 闭包包成 JS 回调。
+                    if (key === 'then' || key === 'catch') stack[sp++] = (args) => _promiseMethod(this, obj, key, args);
+                    else {
+                        const v = obj[key];
+                        stack[sp++] = typeof v === 'function' ? (args) => v.call(obj, ...args) : (v !== undefined ? v : null);
+                    }
                 } else if (obj?._type === 'closure' && obj._selfObject) {
                     const v = obj._selfObject[key];
                     if (typeof v === 'function') {
@@ -769,6 +816,13 @@ function runFast(bc) {
                 } else if (obj?._type === 'module') {
                     const fn = obj.exports[key];
                     stack[sp++] = typeof fn === 'function' ? (args) => fn(args) : fn ?? null;
+                } else if (typeof Promise !== 'undefined' && obj instanceof Promise) {
+                    // 原生 Promise 的 `then`/`catch`：把 SeedLang 闭包包成 JS 回调。
+                    if (key === 'then' || key === 'catch') stack[sp++] = (args) => _promiseMethod(this, obj, key, args);
+                    else {
+                        const v = obj[key];
+                        stack[sp++] = typeof v === 'function' ? (args) => v.call(obj, ...args) : (v !== undefined ? v : null);
+                    }
                 } else if (obj?._type === 'closure' && obj._selfObject) {
                     const v = obj._selfObject[key];
                     if (typeof v === 'function') stack[sp++] = (args) => v.call(obj._selfObject, args);
@@ -796,6 +850,13 @@ function runFast(bc) {
             }
             case 163: {
                 const o = stack[--sp], k = stack[--sp], v = stack[--sp];
+                // 数值下标 + 纯数组快路径：数字键不可能命中 isDangerousObjectKey，
+                // Number.isInteger + 范围检查 ≡ isSafeArrayIndex——绕过两次函数调用
+                if (Number.isInteger(k) && k >= 0 && k < this._maxArrayIndex && Array.isArray(o)) {
+                    o[k] = v;
+                    stack[sp++] = v;
+                    break;
+                }
                 if (isDangerousObjectKey(k)) {
                     stack[sp++] = v;
                     break;
@@ -813,14 +874,98 @@ function runFast(bc) {
                 const offset = code[ip];
                 if (offset > 0) {
                     const jifPos = ip - 1;
-                    if (whileJitCache && fp === 0) {
-                        const whileFn = whileJitCache[jifPos];
-                        if (whileFn) { sp--; try { whileFn(globalVals, execBudget); } catch(e) { if (e.message === '__SEED_BUDGET_INSN__') { this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop; this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured; return { success: false, error: `Execution limit exceeded (${this._maxInstructions} instructions)`, output: this.output }; } if (e.message === '__SEED_BUDGET_TIME__') { this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop; this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured; return { success: false, error: `Execution timeout (${this._maxExecutionMs}ms)`, output: this.output }; } whileJitCache[jifPos] = null; break; } ip = ip + 1 + offset; break; }
-                    }
+                    // 已知的非循环跳转（编译失败的循环头）直接按普通 if 处理。
+                    // 放在 for-in 识别之前：否则非数组 for-in 会每轮都重跑识别并重复 add。
                     if (nonLoopJumps?.has(jifPos)) {
                         const off = code[ip];
                         if (!stack[--sp]) ip += off + 1; else ip++;
                         break;
+                    }
+                    // for-in 融合循环：编译器固定发射
+                    //   GET_GLOBAL idxGi; GET_GLOBAL keysGi; CALL_BUILTIN 'len' 1; LT; JUMP_FALSE
+                    // 回边是 JUMP(60)，而下面的 hasBackJump 扫描只认 128，于是这类循环
+                    // 一直被当成普通 if，永远拿不到 loop-JIT（实测 2 万元素 for-in 比
+                    // while+索引慢 3 倍）。这里直接识别头部并生成数组专用循环；生成的
+                    // 函数带 Array.isArray 守卫，命中不了就返回 false 回退通用分派。
+                    if (fp === 0) {
+                        const headStart = jifPos - 8;
+                        if (headStart >= 0 && code[headStart] === 10 && code[headStart + 2] === 10
+                            && code[headStart + 4] === 72 && code[headStart + 6] === 1
+                            && code[headStart + 7] === 32 && consts[code[headStart + 5]] === 'len') {
+                            const idxGi = code[headStart + 1];
+                            const keysGi = code[headStart + 3];
+                            const jumpTarget = ip + 1 + offset;
+                            const bodyEnd = jumpTarget - 2;
+                            if (bodyEnd >= ip + 1 && bodyEnd < code.length && code[bodyEnd] === 60
+                                && bodyEnd + 1 + code[bodyEnd + 1] + 1 === headStart) {
+                                if (!this._forInJitCache) this._forInJitCache = {};
+                                let forInFn = this._forInJitCache[jifPos];
+                                if (forInFn === undefined) {
+                                    forInFn = null;
+                                    // 循环体预扫描：只放行能安全编译的直线代码 + 体内前向分支
+                                    // （`if` / `if/else`）。`break`/`continue` 的跳转目标在体外或
+                                    // 回跳；调用 / 闭包 / 嵌套循环 / 未知指令一律放弃。
+                                    let hasExtraJump = false;
+                                    for (let sIp = ip + 1; sIp < bodyEnd;) {
+                                        const sOp = code[sIp];
+                                        if (sOp === 60 || sOp === 61 || sOp === 62) {
+                                            const jumpOff = code[sIp + 1];
+                                            if (jumpOff < 0 || sIp + 2 + jumpOff > bodyEnd) { hasExtraJump = true; break; }
+                                            sIp += 2;
+                                            continue;
+                                        }
+                                        const bodyOpLen = _forInBodyOpLen(sOp);
+                                        if (bodyOpLen === 0) { hasExtraJump = true; break; }
+                                        sIp += bodyOpLen;
+                                    }
+                                    if (!hasExtraJump) {
+                                        const bodyCompiled = this._compileGlobalLoop(code, consts, ip + 1, -1, -1);
+                                        if (bodyCompiled && bodyCompiled.bodySrc && bodyCompiled.isWhileLoop
+                                            && (!bodyCompiled.usedLocals || bodyCompiled.usedLocals.length === 0)) {
+                                            try {
+                                                const ug = new Set(bodyCompiled.usedGlobals || []);
+                                                ug.add(idxGi); ug.add(keysGi);
+                                                let fullSrc = '';
+                                                for (const gi of ug) fullSrc += `var v${gi}=g[${gi}];`;
+                                                fullSrc += `if(!Array.isArray(v${keysGi}))return false;`;
+                                                fullSrc += `var __bc=1024;while(v${idxGi}<v${keysGi}.length){${_BUDGET_CHECK}${bodyCompiled.bodySrc}}`;
+                                                for (const gi of ug) fullSrc += `g[${gi}]=v${gi};`;
+                                                fullSrc += 'return true;';
+                                                forInFn = this._safeNewFunction('g', '__b', fullSrc);
+                                            } catch (e) { forInFn = null; }
+                                        }
+                                    }
+                                    this._forInJitCache[jifPos] = forInFn;
+                                }
+                                if (forInFn) {
+                                    let forInOk = false;
+                                    try {
+                                        forInOk = forInFn(globalVals, execBudget) !== false;
+                                    } catch (e) {
+                                        if (e.message === '__SEED_BUDGET_INSN__') {
+                                            this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop;
+                                            this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured;
+                                            return { success: false, error: `Execution limit exceeded (${this._maxInstructions} instructions)`, output: this.output };
+                                        }
+                                        if (e.message === '__SEED_BUDGET_TIME__') {
+                                            this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop;
+                                            this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured;
+                                            return { success: false, error: `Execution timeout (${this._maxExecutionMs}ms)`, output: this.output };
+                                        }
+                                        this._forInJitCache[jifPos] = null;
+                                        forInOk = false;
+                                    }
+                                    if (forInOk) { sp--; ip = jumpTarget; break; }
+                                } else {
+                                    if (!nonLoopJumps) { nonLoopJumps = new Set(); this._nonLoopJumps = nonLoopJumps; }
+                                    nonLoopJumps.add(jifPos);
+                                }
+                            }
+                        }
+                    }
+                    if (whileJitCache && fp === 0) {
+                        const whileFn = whileJitCache[jifPos];
+                        if (whileFn) { sp--; try { whileFn(globalVals, execBudget); } catch(e) { if (e.message === '__SEED_BUDGET_INSN__') { this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop; this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured; return { success: false, error: `Execution limit exceeded (${this._maxInstructions} instructions)`, output: this.output }; } if (e.message === '__SEED_BUDGET_TIME__') { this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop; this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured; return { success: false, error: `Execution timeout (${this._maxExecutionMs}ms)`, output: this.output }; } whileJitCache[jifPos] = null; break; } ip = ip + 1 + offset; break; }
                     }
                     const jumpTarget = ip + 1 + offset;
                     let hasBackJump = false;
@@ -830,6 +975,10 @@ function runFast(bc) {
                             if (code[scanIp + 3] < 0) { hasBackJump = true; break; }
                             scanIp += 4;
                         } else if (scanOp === 60 || scanOp === 61 || scanOp === 62) { scanIp += 2; }
+                        // 注记（2026-11-18）：回边判定（code[scanIp+1] < 0 时 hasBackJump=true）
+                        // 已实现但**临时禁用**——启用后实测嵌套全局上限循环的循环变量绑定错乱
+                        //（"while s < 4" 的条件被绑到 j 的槽位），静默输出 NaN。
+                        // 启用前需 _compileWhileBody/_compileWhileCondition 通过 parity 门（ROADMAP VM 待办）。
                         else if (scanOp === 96 || scanOp === 95) { scanIp += 4; }
                         else if (scanOp === 0) { scanIp++; }
                         else if (scanOp >= 1 && scanOp < 10) { scanIp += 2; }
@@ -916,6 +1065,9 @@ function runFast(bc) {
                                 } catch(e) { whileFn = null; }
                             } else { whileFn = null; }
                             whileJitCache[jifPos] = whileFn;
+                            // 编译失败/放弃的循环记入 nonLoopJumps：后续迭代直接走普通跳转，
+                            // 否则每次迭代都重跑 O(body) 的回边扫描（实测 object 负载慢 2×）。
+                            if (!whileFn && nonLoopJumps) nonLoopJumps.add(jifPos);
                         }
                         if (whileFn) {
                             try {
@@ -1045,7 +1197,7 @@ function runFast(bc) {
                             if (inlineOp === 100) { stack[sp++] = cv + argVal; break; }
                             if (inlineOp === 107) { stack[sp++] = cv - argVal; break; }
                             if (inlineOp === 108) { stack[sp++] = cv * argVal; break; }
-                            if (inlineOp === 109) { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } stack[sp++] = cv / argVal; break; }
+                            if (inlineOp === 109) { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp++] = cv / argVal; break; }
                         }
                         const fnCvArr = resolveCallCvArr(fn, vmCapturedVars, vmCvArrResolveCache);
                         if (fnCvArr && fnCvArr.length === 1 && fnCvArr[0] && !vmCapturedVars && !vmSharedCaptured) {
@@ -1055,7 +1207,7 @@ function runFast(bc) {
                             if (startOp === 100) { stack[sp++] = fnCvArr[0].value + argVal; break; }
                             if (startOp === 107) { stack[sp++] = fnCvArr[0].value - argVal; break; }
                             if (startOp === 108) { stack[sp++] = fnCvArr[0].value * argVal; break; }
-                            if (startOp === 109) { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } stack[sp++] = fnCvArr[0].value / argVal; break; }
+                            if (startOp === 109) { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp++] = fnCvArr[0].value / argVal; break; }
                         }
                         if (fn._inlineFn) {
                             stack[sp++] = fn._inlineFn(stack[fnIdx + 1]);
@@ -1070,7 +1222,7 @@ function runFast(bc) {
                         if (startOp === 121 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { stack[sp++] = a0 + a1; break; }
                         if (startOp === 122 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { stack[sp++] = a0 - a1; break; }
                         if (startOp === 123 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { stack[sp++] = a0 * a1; break; }
-                        if (startOp === 124 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { if (a1 === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } stack[sp++] = a0 / a1; break; }
+                        if (startOp === 124 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { if (a1 === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp++] = a0 / a1; break; }
                     }
                     if (n === 1 && fn._noCapture && fn._isSelfRecursive && !this._executionGuardEnabled) {
                         if (fn._nativeFn === undefined) {
@@ -1083,6 +1235,21 @@ function runFast(bc) {
                             } else { fn._nativeFn = null; }
                         }
                         if (!this._executionGuardEnabled && fn._nativeFn && !(fn._returnsObjectLiteral || fn._funcRef?._returnsObjectLiteral)) { stack[sp++] = fn._nativeFn(stack[fnIdx + 1]); break; }
+                    }
+                    // 函数级 CLC-JIT 白名单 hook。未热 / guard 失败时返回 undefined，
+                    // 继续执行下面的字节码或既有 JS nativeFn 路径。
+                    if (!this._executionGuardEnabled && (this._clcJitPending || this._clcJitWasm || this._clcJitRunner) && n === 4) {
+                        ensureClcNative(this, fn);
+                    }
+                    if (!this._executionGuardEnabled && fn._clcNative && n === 4) {
+                        const clcResult = fn._clcNative(
+                            stack[fnIdx + 1], stack[fnIdx + 2],
+                            stack[fnIdx + 3], stack[fnIdx + 4]
+                        );
+                        if (clcResult !== undefined) {
+                            stack[sp++] = clcResult;
+                            break;
+                        }
                     }
                     if (!this._executionGuardEnabled && fn._noCapture && fn._nativeFn === undefined && !fn._isSelfRecursive) {
                         const src = this._compileLeafFunction(fn);
@@ -1203,6 +1370,24 @@ function runFast(bc) {
                 } else if (fn && fn._type === 'class') {
                     const instance = createSafeInstance(fn.name, fn.methods, fn.superClass, this);
                     const initMethod = fn.methods.init || fn.methods['__init__'] || fn.methods.constructor;
+                    // 简单 init 体走原生编译（与实例方法同一套编译器）：类构造负载里
+                    // 逐 op 内联 init 是主要成本。编译失败则回退下面的解释路径。
+                    if (!this._executionGuardEnabled && initMethod && initMethod.code) {
+                        const nativeInit = this._compileSimpleMethod(initMethod);
+                        if (nativeInit) {
+                            if (n === 0) nativeInit(instance);
+                            else if (n === 1) nativeInit(instance, stack[fnIdx + 1]);
+                            else if (n === 2) nativeInit(instance, stack[fnIdx + 1], stack[fnIdx + 2]);
+                            else if (n === 3) nativeInit(instance, stack[fnIdx + 1], stack[fnIdx + 2], stack[fnIdx + 3]);
+                            else {
+                                const initArgs = new Array(n);
+                                for (let ai = 0; ai < n; ai++) initArgs[ai] = stack[fnIdx + 1 + ai];
+                                nativeInit(instance, ...initArgs);
+                            }
+                            stack[sp++] = instance;
+                            break;
+                        }
+                    }
                     if (initMethod && initMethod.code) {
                         const args = [];
                         for (let i = 0; i < n; i++) args.push(stack[fnIdx + 1 + i]);
@@ -1256,6 +1441,23 @@ function runFast(bc) {
                 } else if (fn?._type === 'method') {
                     const method = fn.method;
                     const methodInstance = fn.instance;
+                    // 简单方法体走原生编译（缓存在 method 对象上）；任何不支持的结构
+                    // 编译返回 null，落到下面的解释路径。
+                    if (!this._executionGuardEnabled && methodInstance && !method.fiber && !method.isStatic) {
+                        const nativeMethod = this._compileSimpleMethod(method);
+                        if (nativeMethod) {
+                            if (n === 0) stack[sp++] = nativeMethod(methodInstance);
+                            else if (n === 1) stack[sp++] = nativeMethod(methodInstance, stack[fnIdx + 1]);
+                            else if (n === 2) stack[sp++] = nativeMethod(methodInstance, stack[fnIdx + 1], stack[fnIdx + 2]);
+                            else if (n === 3) stack[sp++] = nativeMethod(methodInstance, stack[fnIdx + 1], stack[fnIdx + 2], stack[fnIdx + 3]);
+                            else {
+                                const nativeArgs = new Array(n);
+                                for (let i = 0; i < n; i++) nativeArgs[i] = stack[fnIdx + 1 + i];
+                                stack[sp++] = nativeMethod(methodInstance, ...nativeArgs);
+                            }
+                            break;
+                        }
+                    }
                     this._lastMethodBranch = `runFast:63:${fn.methodName || 'unknown'}`;
                     if (!Array.isArray(this._methodTrace)) this._methodTrace = [];
                     let methodTraceIdx = -1;
@@ -1631,7 +1833,9 @@ function runFast(bc) {
                 const arr = stack[sp - 1];
                 if (typeof idx === 'number') {
                     if (Array.isArray(arr) || typeof arr === 'string') {
-                        stack[sp - 1] = arr[idx] ?? null;
+                        let _ni = idx;
+                        if (_ni < 0) _ni += arr.length;
+                        stack[sp - 1] = (_ni >= 0 ? arr[_ni] : undefined) ?? null;
                         break;
                     }
                     if (arr && arr._type === undefined) {
@@ -1727,6 +1931,11 @@ function runFast(bc) {
                     break;
                 }
                 const captured = {};
+                /**
+                 * 当前函数自己"被内部闭包捕获的局部量"：它们的值以盒子为准，
+                 * 不能再用栈槽（可能从未写入）覆盖盒子，否则闭包与外层又失去共享。
+                 */
+                const curCapturedLocals = vmCurrentClosure?._funcRef?.capturedLocals;
                 if (vmLocals && Array.isArray(vmLocals)) {
                     for (let i = vmLocals.length - 1; i >= 0; i--) {
                         const scope = vmLocals[i];
@@ -1737,7 +1946,9 @@ function runFast(bc) {
                                 let sharedBox = null;
                                 if (vmSharedCaptured && !Array.isArray(vmSharedCaptured) && Object.prototype.hasOwnProperty.call(vmSharedCaptured, varName)) {
                                     sharedBox = vmSharedCaptured[varName];
-                                    sharedBox.value = stack[fp + idx];
+                                    if (!(Array.isArray(curCapturedLocals) && curCapturedLocals.indexOf(varName) >= 0)) {
+                                        sharedBox.value = stack[fp + idx];
+                                    }
                                 }
                                 if (!sharedBox) {
                                     sharedBox = { value: stack[fp + idx] };
@@ -1799,6 +2010,113 @@ function runFast(bc) {
                 break;
             }
             case 70: { const pv = stack[--sp]; const ps = pv === null ? 'null' : pv === undefined ? 'null' : String(pv); if (!this.output) { this.output = []; } this.output.push(ps); break; }
+            case 72: {
+                // CALL_BUILTIN：此前缺失会让任何含内置调用的程序整体退化到 runFull
+                //（bench_array 的 withCapacity 就在循环前，实测整段循环不进 loop-JIT）。
+                const name = consts[code[ip++]];
+                const n = code[ip++];
+                if (name === 'push' && n === 2) {
+                    const v = stack[--sp];
+                    const arr = stack[--sp];
+                    if (Array.isArray(arr)) {
+                        arr[arr.length] = v;
+                        stack[sp++] = arr;
+                    } else {
+                        stack[sp++] = null;
+                    }
+                    break;
+                }
+                if (n === 1) {
+                    const a0 = stack[--sp];
+                    const fnUnary = this.builtins[name];
+                    if (fnUnary) {
+                        const fastResult = _tryFastBuiltinUnaryCall(fnUnary, a0, this.builtins);
+                        if (fastResult !== _NO_FAST_BUILTIN) {
+                            stack[sp++] = fastResult;
+                        } else {
+                            try { stack[sp++] = fnUnary([a0]); } catch(e) { return this.runFull(bc); }
+                        }
+                    } else {
+                        stack[sp++] = null;
+                    }
+                    break;
+                }
+                let args;
+                if (n === 0) args = [];
+                else if (n === 2) { const a1 = stack[--sp]; const a0 = stack[--sp]; args = [a0, a1]; }
+                else if (n === 3) { const a2 = stack[--sp]; const a1 = stack[--sp]; const a0 = stack[--sp]; args = [a0, a1, a2]; }
+                else {
+                    args = new Array(n);
+                    for (let i = n - 1; i >= 0; i--) args[i] = stack[--sp];
+                }
+                const fnBuiltin = this.builtins[name];
+                if (fnBuiltin) {
+                    try { stack[sp++] = fnBuiltin(args); } catch(e) { return this.runFull(bc); }
+                } else {
+                    stack[sp++] = null;
+                }
+                break;
+            }
+            case 75: {
+                // NEW：与 case 63 的 class 调用路径同构。此前缺失会让含 `new` 的程序
+                // 整体退化到 runFull（实测类方法负载慢 ~300×）。
+                const n75 = code[ip++];
+                const args75 = n75 > 0 ? new Array(n75) : [];
+                for (let i = n75 - 1; i >= 0; i--) args75[i] = stack[--sp];
+                const cls75 = stack[--sp];
+                if (!cls75 || cls75._type !== 'class') { stack[sp++] = null; break; }
+                const instance75 = createSafeInstance(cls75.name, cls75.methods, cls75.superClass, this);
+                const initM75 = cls75.methods.init || cls75.methods['__init__'] || cls75.methods.constructor;
+                if (!this._executionGuardEnabled && initM75 && initM75.code) {
+                    const nativeInit75 = this._compileSimpleMethod(initM75);
+                    if (nativeInit75) {
+                        nativeInit75(instance75, ...args75);
+                        stack[sp++] = instance75;
+                        break;
+                    }
+                }
+                if (initM75 && initM75.code) {
+                    const savedCode75 = this.code; const savedConsts75 = this.consts; const savedVars75 = this.vars;
+                    const savedStack75 = this.stack; const savedSp75 = sp; const savedFp75 = fp;
+                    const savedLocals75 = this.locals; const savedCaptured75 = this.capturedVars; const savedShared75 = this.sharedCaptured;
+                    const savedCurrentClass75 = this.currentClass;
+                    this.currentClass = cls75.name;
+                    this.code = initM75.code;
+                    this.consts = initM75.consts;
+                    this.vars = initM75.vars || [];
+                    this.ip = 0;
+                    this.stack = [instance75];
+                    this._fp = 0;
+                    this.locals = [initM75.localScope || {}];
+                    this.capturedVars = null;
+                    this.sharedCaptured = null;
+                    const initParams75 = initM75.params || [];
+                    for (let i = 0; i < initParams75.length; i++) this.stack.push(args75[i]);
+                    while (true) {
+                        const subOp75 = this.code[this.ip++];
+                        if (subOp75 === undefined || subOp75 === OP.HALT || !_VALID_OPCODES.has(subOp75)) break;
+                        if (subOp75 === 64 || subOp75 === 143) break;
+                        if (subOp75 === 91) { this.ip++; break; }
+                        if (subOp75 === 121 || subOp75 === 122 || subOp75 === 123 || subOp75 === 124) { this.ip += 2; break; }
+                        if (subOp75 === 100 || subOp75 === 107 || subOp75 === 108 || subOp75 === 109) { this.ip += 2; break; }
+                        this._executeOpInline(subOp75);
+                    }
+                    this.stack = savedStack75;
+                    this._fp = savedFp75;
+                    this.code = savedCode75;
+                    this.consts = savedConsts75;
+                    this.vars = savedVars75;
+                    this.currentClass = savedCurrentClass75;
+                    this.locals = savedLocals75;
+                    this.capturedVars = savedCaptured75;
+                    this.sharedCaptured = savedShared75;
+                    stack = this.stack;
+                    sp = savedSp75;
+                    vmLocals = this.locals; vmCapturedVars = this.capturedVars; vmSharedCaptured = this.sharedCaptured;
+                }
+                stack[sp++] = instance75;
+                break;
+            }
             case 101: {
                 const gi = code[ip++]; const ci = code[ip++];
                 const fn = globalVals[gi];
@@ -1813,7 +2131,7 @@ function runFast(bc) {
                     if (fn._inlineOp === 100) result = cv + argVal;
                     else if (fn._inlineOp === 107) result = cv - argVal;
                     else if (fn._inlineOp === 108) result = cv * argVal;
-                    else { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } result = cv / argVal; }
+                    else { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } result = cv / argVal; }
                     if (nextOp === 105) { ip++; globalVals[code[ip++]] = result; }
                     else { stack[sp++] = result; }
                     break;
@@ -1828,7 +2146,7 @@ function runFast(bc) {
                         if (startOp === 100) leafResult = fn._cvArr[0].value + argVal;
                         else if (startOp === 107) leafResult = fn._cvArr[0].value - argVal;
                         else if (startOp === 108) leafResult = fn._cvArr[0].value * argVal;
-                        else if (startOp === 109) { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } leafResult = fn._cvArr[0].value / argVal; }
+                        else if (startOp === 109) { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } leafResult = fn._cvArr[0].value / argVal; }
                         if (leafResult !== undefined) {
                             if (nextOp === 105) { ip++; globalVals[code[ip++]] = leafResult; }
                             else { stack[sp++] = leafResult; }
@@ -1962,7 +2280,7 @@ function runFast(bc) {
                     if (startOp === 121 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { code[ip - 4] = 138; stack[sp++] = a0 + a1; break; }
                     if (startOp === 122 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { code[ip - 4] = 139; stack[sp++] = a0 - a1; break; }
                     if (startOp === 123 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { code[ip - 4] = 140; stack[sp++] = a0 * a1; break; }
-                    if (startOp === 124 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { if (a1 === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } code[ip - 4] = 141; stack[sp++] = a0 / a1; break; }
+                    if (startOp === 124 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { if (a1 === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } code[ip - 4] = 141; stack[sp++] = a0 / a1; break; }
                 }
                 this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop;
                 this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured;
@@ -1972,7 +2290,7 @@ function runFast(bc) {
             case 138: { ip++; const ci1 = code[ip++]; const ci2 = code[ip++]; stack[sp++] = consts[ci1] + consts[ci2]; break; }
             case 139: { ip++; const ci1 = code[ip++]; const ci2 = code[ip++]; stack[sp++] = consts[ci1] - consts[ci2]; break; }
             case 140: { ip++; const ci1 = code[ip++]; const ci2 = code[ip++]; stack[sp++] = consts[ci1] * consts[ci2]; break; }
-            case 141: { ip++; const ci1 = code[ip++]; const ci2 = code[ip++]; const dv = consts[ci2]; if (dv === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } stack[sp++] = consts[ci1] / dv; break; }
+            case 141: { ip++; const ci1 = code[ip++]; const ci2 = code[ip++]; const dv = consts[ci2]; if (dv === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp++] = consts[ci1] / dv; break; }
             case 142: {
                 const li = code[ip++]; const ci = code[ip++];
                 const fn = vmCurrentClosure;
@@ -2007,7 +2325,7 @@ function runFast(bc) {
                     if (startOp === 121 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { code[ip - 4] = 138; stack[sp++] = a0 + a1; break; }
                     if (startOp === 122 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { code[ip - 4] = 139; stack[sp++] = a0 - a1; break; }
                     if (startOp === 123 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { code[ip - 4] = 140; stack[sp++] = a0 * a1; break; }
-                    if (startOp === 124 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { if (a1 === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } code[ip - 4] = 141; stack[sp++] = a0 / a1; break; }
+                    if (startOp === 124 && fnCode[fn.start + 1] === 0 && fnCode[fn.start + 2] === 1) { if (a1 === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } code[ip - 4] = 141; stack[sp++] = a0 / a1; break; }
                 }
                 if (fn && !this._executionGuardEnabled && fn._nativeFn && !(fn._returnsObjectLiteral || fn._funcRef?._returnsObjectLiteral)) { stack[sp++] = fn._nativeFn(consts[ci1], consts[ci2]); break; }
                 if (fn && fn._noCapture && fn._nativeFn === undefined) {
@@ -2174,6 +2492,7 @@ function runFast(bc) {
             case 95: {
                 const li = code[ip++]; const ci = code[ip++]; const offset = code[ip++];
                 if (!(stack[fp + li] < consts[ci])) { ip += offset; break; }
+                if (!execBudget) {
                 if (!this._localLoopJitCache) this._localLoopJitCache = {};
                 const cacheKey = ip - 4;
                 let loopFn = this._localLoopJitCache[cacheKey];
@@ -2184,7 +2503,7 @@ function runFast(bc) {
                             const ul = compiled.usedLocals;
                             let fullSrc = '';
                             for (const idx of ul) fullSrc += `var l${idx}=s[fp+${idx}];`;
-                            fullSrc += `var __bc=1024;while(l${li}<${consts[ci]}){${_BUDGET_CHECK}${compiled.bodySrc}}`;
+                            fullSrc += `while(l${li}<${consts[ci]}){${compiled.bodySrc}}`;
                             for (const idx of ul) fullSrc += `s[fp+${idx}]=l${idx};`;
                             loopFn = this._safeNewFunction(['s', 'fp', '__b'], fullSrc);
                         } catch(e) { loopFn = null; }
@@ -2210,60 +2529,52 @@ function runFast(bc) {
                     ip += offset;
                     break;
                 }
+                } // execBudget 门控闭合
                 break;
             }
             case 96: {
                 const gi = code[ip++]; const ci = code[ip++]; const offset = code[ip++];
                 if (!(globalVals[gi] < consts[ci])) { ip += offset; break; }
-                if (fp === 0) {
+                if (!execBudget && fp === 0) {
+                // 带预算调用方回退通用分派（JIT 循环体无预算检查）
                 if (!this._loopJitCache) this._loopJitCache = {};
                 const cacheKey = ip - 4;
                 let loopFn = this._loopJitCache[cacheKey];
                 if (loopFn === undefined) {
                     const compiled = this._compileGlobalLoop(code, consts, ip, gi, ci);
+                    if (compiled && String(compiled.bodySrc).includes('[object Object]')) { compiled = null; }
                     if (compiled) {
                         try {
                             const ug = compiled.usedGlobals;
                             const ua = compiled.usedArrays;
-                            const initVals = {};
-                            let scanIp = 0;
-                            while (scanIp < cacheKey) {
-                                if (code[scanIp] === 102) {
-                                    const sgi = code[scanIp + 1];
-                                    const sci = code[scanIp + 2];
-                                    initVals[sgi] = consts[sci];
-                                    scanIp += 3;
-                                } else if (code[scanIp] === 60) {
-                                    scanIp += 2;
-                                } else if (code[scanIp] >= 158 && code[scanIp] <= 161) {
-                                    scanIp += 2;
-                                } else if (code[scanIp] === 155 || code[scanIp] === 156 || code[scanIp] === 157) {
-                                    scanIp += 3;
-                                } else if (code[scanIp] === 72) {
-                                    scanIp += 3;
-                                } else {
-                                    scanIp++;
-                                }
-                            }
+                            const initVals = _collectConstInitVals(code, consts, cacheKey);
                             let fullSrc = '';
+                            const bakedPairs = [];
                             for (const idx of ug) {
                                 const iv = initVals[idx];
                                 if (iv !== undefined) {
                                     if (typeof iv === 'string') fullSrc += `var v${idx}="${iv}";`;
                                     else fullSrc += `var v${idx}=${iv};`;
+                                    if (typeof iv === 'number' || typeof iv === 'string') bakedPairs.push([idx, iv]);
                                 } else {
                                     fullSrc += `var v${idx}=g[${idx}];`;
                                 }
                             }
                             if (ua.length > 0) {
-                                fullSrc += `var _n=${consts[ci]};`;
-                                for (const a of ua) fullSrc += `if(!Array.isArray(${a}))${a}=new Array(_n);else if(${a}.length<_n)${a}.length=_n;`;
+                                // push 门控（与下方 case 96 的 bodyUsesPush96、jit_fast_path 的
+                                // _precompileLoops 门控一致）：循环体用 push 增长数组时禁止
+                                // 预分配，否则 push 追加到空洞之后，前 limit 个槽全空。
+                                const bodyUsesPush = compiled.bodySrc && compiled.bodySrc.includes('.push(');
+                                if (!bodyUsesPush) {
+                                    fullSrc += `var _n=${consts[ci]};`;
+                                    for (const a of ua) fullSrc += `if(!Array.isArray(${a}))${a}=new Array(_n);else if(${a}.length<_n)${a}.length=_n;`;
+                                }
                             }
                             fullSrc += 'var __bc=1024;';
                             const loopInc = compiled.loopInc || 1;
                             const loopLimit = consts[ci];
                             const loopVarName = `v${gi}`;
-                            let loopSrc = _BUDGET_CHECK + compiled.bodySrc;
+                            let loopSrc = compiled.bodySrc;
                             if (!compiled.isWhileLoop) {
                                 const loopVarIncRe = new RegExp('\\b' + loopVarName + '\\+\\+;', 'g');
                                 const loopVarAddIncRe = new RegExp('\\b' + loopVarName + '\\+=' + loopInc + ';', 'g');
@@ -2349,7 +2660,7 @@ function runFast(bc) {
                             fullSrc += `g[${gi}]=v${gi};`;
                             fullSrc = this._optimizeJitVSrc(fullSrc, 2);
                             
-                            loopFn = this._safeNewFunction('g', '__b', fullSrc);
+                            loopFn = _makeBakedLoopFn(this, ['g', '__b'], fullSrc, bakedPairs);
                         } catch(e) { loopFn = null; }
                     } else { loopFn = null; }
                     this._loopJitCache[cacheKey] = loopFn;
@@ -2436,7 +2747,7 @@ function runFast(bc) {
                 const capturedName = Array.isArray(capturedNames) && cvIdx >= 0 && cvIdx < capturedNames.length ? capturedNames[cvIdx] : vars[cvIdx];
                 const cv = vmCvArr && cvIdx < vmCvArr.length ? vmCvArr[cvIdx].value : (vmCapturedVars ? (vmCapturedVars[capturedName]?.value ?? vmCapturedVars[capturedName]) : null);
                 const divisor = stack[fp + lcIdx];
-                if (divisor === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; }
+                if (divisor === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; }
                 const v = cv / divisor;
                 if (frameTop > 0) { const ft = --frameTop; const fst = frSimple[ft]; if (fst === 2) { const base3 = ft * 3; ip = sfSelf[base3]; fp = sfSelf[base3 + 1]; sp = sfSelf[base3 + 2]; } else if (fst === 1) { ip = sf[ft * 5]; fp = sf[ft * 5 + 1]; sp = sf[ft * 5 + 2]; vmLocals = sf[ft * 5 + 3]; vmCurrentClosure = sf[ft * 5 + 4]; vmCapturedVars = null; vmSharedCaptured = null; vmCvArr = null; } else { ip = fr.ips[ft]; fp = fr.fps[ft]; sp = fr.sps[ft]; vmLocals = fr.locals[ft]; vmCvArr = fr.cvArrs[ft]; vmCurrentClosure = fr.closures[ft]; const savedCv = fr.capturedVars[ft]; vmCapturedVars = savedCv; vmSharedCaptured = savedCv ? fr.sharedCaptured[ft] : null; const savedCode = fr.codes[ft]; if (savedCode) { this.code = savedCode; const fc = fr.consts[ft]; this.consts = fc; code = savedCode; consts = fc; vars = fr.vars[ft]; } } }
                 stack[sp++] = v;
@@ -2451,7 +2762,7 @@ function runFast(bc) {
             case 111: { const gi = code[ip++]; const ci = code[ip++]; stack[sp++] = globalVals[gi] * consts[ci]; break; }
             case 112: { const gi = code[ip++]; const ci = code[ip++]; stack[sp++] = globalVals[gi] + consts[ci]; break; }
             case 113: { const gi = code[ip++]; const ci = code[ip++]; stack[sp++] = globalVals[gi] - consts[ci]; break; }
-            case 114: { const ai = code[ip++]; const bi = code[ip++]; const dv = globalVals[bi]; if (dv === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } stack[sp++] = globalVals[ai] / dv; break; }
+            case 114: { const ai = code[ip++]; const bi = code[ip++]; const dv = globalVals[bi]; if (dv === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } stack[sp++] = globalVals[ai] / dv; break; }
             case 115: { const ai = code[ip++]; const bi = code[ip++]; stack[sp++] = globalVals[ai] * globalVals[bi]; break; }
             case 116: { const ai = code[ip++]; const bi = code[ip++]; stack[sp++] = safeAddValues(globalVals[ai], globalVals[bi]); break; }
             case 117: { const ai = code[ip++]; const bi = code[ip++]; stack[sp++] = globalVals[ai] - globalVals[bi]; break; }
@@ -2495,7 +2806,7 @@ function runFast(bc) {
             case 121: { const a = code[ip++], b = code[ip++]; const v = safeAddValues(stack[fp + a], stack[fp + b]); if (frameTop > 0) { const ft = --frameTop; const fst = frSimple[ft]; if (fst === 2) { const base3 = ft * 3; ip = sfSelf[base3]; fp = sfSelf[base3 + 1]; sp = sfSelf[base3 + 2]; } else if (fst === 1) { ip = sf[ft * 5]; fp = sf[ft * 5 + 1]; sp = sf[ft * 5 + 2]; vmLocals = sf[ft * 5 + 3]; vmCurrentClosure = sf[ft * 5 + 4]; vmCapturedVars = null; vmSharedCaptured = null; vmCvArr = null; } else { ip = fr.ips[ft]; fp = fr.fps[ft]; sp = fr.sps[ft]; vmLocals = fr.locals[ft]; vmCvArr = fr.cvArrs[ft]; vmCurrentClosure = fr.closures[ft]; const savedCv = fr.capturedVars[ft]; vmCapturedVars = savedCv; vmSharedCaptured = savedCv ? fr.sharedCaptured[ft] : null; const savedCode = fr.codes[ft]; if (savedCode) { this.code = savedCode; const fc = fr.consts[ft]; this.consts = fc; code = savedCode; consts = fc; vars = fr.vars[ft]; } } } else { ip++; } stack[sp++] = v; break; }
             case 122: { const a = code[ip++], b = code[ip++]; const v = stack[fp + a] - stack[fp + b]; if (frameTop > 0) { const ft = --frameTop; const fst = frSimple[ft]; if (fst === 2) { const base3 = ft * 3; ip = sfSelf[base3]; fp = sfSelf[base3 + 1]; sp = sfSelf[base3 + 2]; } else if (fst === 1) { ip = sf[ft * 5]; fp = sf[ft * 5 + 1]; sp = sf[ft * 5 + 2]; vmLocals = sf[ft * 5 + 3]; vmCurrentClosure = sf[ft * 5 + 4]; vmCapturedVars = null; vmSharedCaptured = null; vmCvArr = null; } else { ip = fr.ips[ft]; fp = fr.fps[ft]; sp = fr.sps[ft]; vmLocals = fr.locals[ft]; vmCvArr = fr.cvArrs[ft]; vmCurrentClosure = fr.closures[ft]; const savedCv = fr.capturedVars[ft]; vmCapturedVars = savedCv; vmSharedCaptured = savedCv ? fr.sharedCaptured[ft] : null; const savedCode = fr.codes[ft]; if (savedCode) { this.code = savedCode; const fc = fr.consts[ft]; this.consts = fc; code = savedCode; consts = fc; vars = fr.vars[ft]; } } } else { ip++; } stack[sp++] = v; break; }
             case 123: { const a = code[ip++], b = code[ip++]; const v = stack[fp + a] * stack[fp + b]; if (frameTop > 0) { const ft = --frameTop; const fst = frSimple[ft]; if (fst === 2) { const base3 = ft * 3; ip = sfSelf[base3]; fp = sfSelf[base3 + 1]; sp = sfSelf[base3 + 2]; } else if (fst === 1) { ip = sf[ft * 5]; fp = sf[ft * 5 + 1]; sp = sf[ft * 5 + 2]; vmLocals = sf[ft * 5 + 3]; vmCurrentClosure = sf[ft * 5 + 4]; vmCapturedVars = null; vmSharedCaptured = null; vmCvArr = null; } else { ip = fr.ips[ft]; fp = fr.fps[ft]; sp = fr.sps[ft]; vmLocals = fr.locals[ft]; vmCvArr = fr.cvArrs[ft]; vmCurrentClosure = fr.closures[ft]; const savedCv = fr.capturedVars[ft]; vmCapturedVars = savedCv; vmSharedCaptured = savedCv ? fr.sharedCaptured[ft] : null; const savedCode = fr.codes[ft]; if (savedCode) { this.code = savedCode; const fc = fr.consts[ft]; this.consts = fc; code = savedCode; consts = fc; vars = fr.vars[ft]; } } } else { ip++; } stack[sp++] = v; break; }
-            case 124: { const a = code[ip++], b = code[ip++]; const dv = stack[fp + b]; if (dv === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } const v = stack[fp + a] / dv; if (frameTop > 0) { const ft = --frameTop; const fst = frSimple[ft]; if (fst === 2) { const base3 = ft * 3; ip = sfSelf[base3]; fp = sfSelf[base3 + 1]; sp = sfSelf[base3 + 2]; } else if (fst === 1) { ip = sf[ft * 5]; fp = sf[ft * 5 + 1]; sp = sf[ft * 5 + 2]; vmLocals = sf[ft * 5 + 3]; vmCurrentClosure = sf[ft * 5 + 4]; vmCapturedVars = null; vmSharedCaptured = null; vmCvArr = null; } else { ip = fr.ips[ft]; fp = fr.fps[ft]; sp = fr.sps[ft]; vmLocals = fr.locals[ft]; vmCvArr = fr.cvArrs[ft]; vmCurrentClosure = fr.closures[ft]; const savedCv = fr.capturedVars[ft]; vmCapturedVars = savedCv; vmSharedCaptured = savedCv ? fr.sharedCaptured[ft] : null; const savedCode = fr.codes[ft]; if (savedCode) { this.code = savedCode; const fc = fr.consts[ft]; this.consts = fc; code = savedCode; consts = fc; vars = fr.vars[ft]; } } } else { ip++; } stack[sp++] = v; break; }
+            case 124: { const a = code[ip++], b = code[ip++]; const dv = stack[fp + b]; if (dv === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } const v = stack[fp + a] / dv; if (frameTop > 0) { const ft = --frameTop; const fst = frSimple[ft]; if (fst === 2) { const base3 = ft * 3; ip = sfSelf[base3]; fp = sfSelf[base3 + 1]; sp = sfSelf[base3 + 2]; } else if (fst === 1) { ip = sf[ft * 5]; fp = sf[ft * 5 + 1]; sp = sf[ft * 5 + 2]; vmLocals = sf[ft * 5 + 3]; vmCurrentClosure = sf[ft * 5 + 4]; vmCapturedVars = null; vmSharedCaptured = null; vmCvArr = null; } else { ip = fr.ips[ft]; fp = fr.fps[ft]; sp = fr.sps[ft]; vmLocals = fr.locals[ft]; vmCvArr = fr.cvArrs[ft]; vmCurrentClosure = fr.closures[ft]; const savedCv = fr.capturedVars[ft]; vmCapturedVars = savedCv; vmSharedCaptured = savedCv ? fr.sharedCaptured[ft] : null; const savedCode = fr.codes[ft]; if (savedCode) { this.code = savedCode; const fc = fr.consts[ft]; this.consts = fc; code = savedCode; consts = fc; vars = fr.vars[ft]; } } } else { ip++; } stack[sp++] = v; break; }
             case 128: { const gi = code[ip++]; const ci = code[ip++]; globalVals[gi] += consts[ci]; ip += code[ip] + 1; break; }
             case 126: {
                 const gi = code[ip++]; const ci = code[ip++];
@@ -2507,7 +2818,7 @@ function runFast(bc) {
                     if (fn._inlineOp === 100) result = cv + argVal;
                     else if (fn._inlineOp === 107) result = cv - argVal;
                     else if (fn._inlineOp === 108) result = cv * argVal;
-                    else { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } result = cv / argVal; }
+                    else { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } result = cv / argVal; }
                     stack[sp++] = result;
                     break;
                 }
@@ -2525,7 +2836,7 @@ function runFast(bc) {
                     if (fn._inlineOp === 100) result = cv + argVal;
                     else if (fn._inlineOp === 107) result = cv - argVal;
                     else if (fn._inlineOp === 108) result = cv * argVal;
-                    else { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'division error', output: this.output }; } result = cv / argVal; }
+                    else { if (argVal === 0) { const r = _throwDivError(inTry, tryStack, stack, sp, ip, fp, frameTop, vmLocals, vmCapturedVars, vmSharedCaptured, this); if (r.caught) { ip = r.ip; sp = r.sp; break; } return { success: false, error: 'Division by zero', output: this.output }; } result = cv / argVal; }
                     globalVals[rgi] = result;
                     break;
                 }
@@ -2542,17 +2853,27 @@ function runFast(bc) {
                 let loopFn96 = this._loopJitCache[cacheKey96];
                 if (loopFn96 === undefined) {
                     const compiled96 = this._compileGlobalLoop(code, consts, ip, gi96, ci96);
+                    if (compiled96 && String(compiled96.bodySrc).includes('[object Object]')) { compiled96 = null; }
                     if (compiled96) {
                         try {
                             const ug96 = compiled96.usedGlobals; const ua96 = compiled96.usedArrays;
-                            const initVals96 = {}; let scanIp96 = 0;
-                            while (scanIp96 < cacheKey96) { if (code[scanIp96] === 102) { initVals96[code[scanIp96 + 1]] = consts[code[scanIp96 + 2]]; scanIp96 += 3; } else if (code[scanIp96] === 60) { scanIp96 += 2; } else if (code[scanIp96] >= 158 && code[scanIp96] <= 161) { scanIp96 += 2; } else if (code[scanIp96] === 155 || code[scanIp96] === 156 || code[scanIp96] === 157) { scanIp96 += 3; } else if (code[scanIp96] === 72) { scanIp96 += 3; } else { scanIp96++; } }
+                            const initVals96 = _collectConstInitVals(code, consts, cacheKey96);
                             let fullSrc96 = '';
-                            for (const idx96 of ug96) { const iv96 = initVals96[idx96]; if (iv96 !== undefined) { if (typeof iv96 === 'string') fullSrc96 += `var v${idx96}="${iv96}";`; else fullSrc96 += `var v${idx96}=${iv96};`; } else { fullSrc96 += `var v${idx96}=g[${idx96}];`; } }
+                            const bakedPairs96 = [];
+                            for (const idx96 of ug96) {
+                                const iv96 = initVals96[idx96];
+                                if (iv96 !== undefined) {
+                                    if (typeof iv96 === 'string') fullSrc96 += `var v${idx96}="${iv96}";`;
+                                    else fullSrc96 += `var v${idx96}=${iv96};`;
+                                    if (typeof iv96 === 'number' || typeof iv96 === 'string') bakedPairs96.push([idx96, iv96]);
+                                } else {
+                                    fullSrc96 += `var v${idx96}=g[${idx96}];`;
+                                }
+                            }
                             if (ua96.length > 0) { const bodyUsesPush96 = compiled96.bodySrc && compiled96.bodySrc.includes('.push('); if (!bodyUsesPush96) { fullSrc96 += `var _n=${consts[ci96]};`; for (const a96 of ua96) fullSrc96 += `if(${a96}.length===0)${a96}=new Array(_n);else if(${a96}.length<_n)${a96}.length=_n;`; } }
                             fullSrc96 += 'var __bc=1024;';
                             const loopInc96 = compiled96.loopInc || 1; const loopLimit96 = consts[ci96]; const loopVarName96 = `v${gi96}`;
-                            let loopSrc96 = _BUDGET_CHECK + compiled96.bodySrc;
+                            let loopSrc96 = compiled96.bodySrc;
                             if (!compiled96.isWhileLoop) { loopSrc96 = loopSrc96.replace(new RegExp('\\b' + loopVarName96 + '\\+\\+;', 'g'), ''); loopSrc96 = loopSrc96.replace(new RegExp('\\b' + loopVarName96 + '\\+=' + loopInc96 + ';', 'g'), ''); }
                             const indexAssignMatch96 = /^\s*((?:v\d+))\[(v\d+)\]=\2;\s*$/.exec(loopSrc96);
                             if (!compiled96.isWhileLoop && loopInc96 === 1 && typeof loopLimit96 === 'number' &&
@@ -2571,7 +2892,7 @@ function runFast(bc) {
                             for (const idx96 of ug96) { if (idx96 !== gi96) fullSrc96 += `g[${idx96}]=v${idx96};`; }
                             fullSrc96 += `g[${gi96}]=v${gi96};`;
                             fullSrc96 = this._optimizeJitVSrc(fullSrc96, 1);
-                            loopFn96 = this._safeNewFunction('g', '__b', fullSrc96);
+                            loopFn96 = _makeBakedLoopFn(this, ['g', '__b'], fullSrc96, bakedPairs96);
                         } catch(e) { loopFn96 = null; }
                     } else { loopFn96 = null; }
                     this._loopJitCache[cacheKey96] = loopFn96;
@@ -2596,6 +2917,58 @@ function runFast(bc) {
                     if (!loopFn96) break;
                     ip += offset96; break;
                 }
+                }
+                break;
+            }
+            case 164: {
+                // LOOP_LT_GLOBAL2：`全局 < 全局变量上限` 的融合循环头（4 字节：op, gi, gj, offset）。
+                // consume-only：循环函数由 _precompileLoops 在运行前编译并缓存于
+                // _loopJitCache[头位置]，未命中则落入通用分派（正确，仅慢）。
+                const gi164 = code[ip++]; const gj164 = code[ip++]; const offset164 = code[ip++];
+                if (!(globalVals[gi164] < globalVals[gj164])) { ip += offset164; break; }
+                if (!execBudget && fp === 0 && this._loopJitCache) {
+                    // 带预算调用方回退通用分派（JIT 循环体无预算检查）
+                    const cacheKey164 = ip - 4;
+                    const loopFn164 = this._loopJitCache[cacheKey164];
+                    if (loopFn164) {
+                        try {
+                            // 预编译函数签名为 (g, s, fp, __b)：局部槽读写需要 s/fp
+                            loopFn164(globalVals, stack, fp, bc);
+                        } catch(e) {
+                            if (e.message === '__SEED_BUDGET_INSN__') {
+                                this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop;
+                                this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured;
+                                return { success: false, error: `Execution limit exceeded (${this._maxInstructions} instructions)`, output: this.output };
+                            }
+                            if (e.message === '__SEED_BUDGET_TIME__') {
+                                this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop;
+                                this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured;
+                                return { success: false, error: `Execution timeout (${this._maxExecutionMs}ms)`, output: this.output };
+                            }
+                            this._loopJitCache[cacheKey164] = null;
+                            break;
+                        }
+                        ip += offset164; break;
+                    }
+                }
+                break;
+            }
+            case 165: {
+                // LOOP_LT_LOCAL2：`局部 < 局部变量上限` 的融合循环头（4 字节：op, li, lj, offset）。
+                const li165 = code[ip++]; const lj165 = code[ip++]; const offset165 = code[ip++];
+                if (!(stack[fp + li165] < stack[fp + lj165])) { ip += offset165; break; }
+                if (!execBudget && fp === 0 && this._loopJitCache) {
+                    const cacheKey165 = ip - 4;
+                    const loopFn165 = this._loopJitCache[cacheKey165];
+                    if (loopFn165) {
+                        try {
+                            loopFn165(globalVals, stack, fp, bc);
+                        } catch (e) {
+                            this._loopJitCache[cacheKey165] = null;
+                            break;
+                        }
+                        ip += offset165; break;
+                    }
                 }
                 break;
             }

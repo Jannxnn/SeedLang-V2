@@ -1,12 +1,21 @@
 // SeedLang Agent 运行时：基于 Interpreter 扩展的智能体运行环境，支持任务管理、记忆系统、工具调用、API 对接等
 
 import { Interpreter, SeedValue } from '../core/interpreter';
+import { CAP_UNHANDLED, CAPABILITIES, CapabilityHandler } from '../core/capabilities';
+import { runChatLoop } from '../core/agent_chat';
+import type { AgentChatOptions, AgentChatResult, AgentToolDefinition } from '../core/agent_chat';
 import { parse } from '../core/parser';
 
 export interface AgentConfig {
   name: string;
   role?: string;
   goal?: string;
+}
+
+export interface AgentRuntimeOptions extends Partial<AgentConfig> {
+  /** 关闭 print 到 console 的镜像，测试用它保持输出干净 */
+  mirrorPrintToConsole?: boolean;
+  sourcePath?: string;
 }
 
 export interface Task {
@@ -25,14 +34,132 @@ export class AgentRuntime extends Interpreter {
   private memory: Map<string, SeedValue> = new Map();
   private tools: Map<string, Function> = new Map();
 
-  constructor(config?: Partial<AgentConfig>) {
-    super();
+  constructor(options: AgentRuntimeOptions = {}) {
+    super({
+      mirrorPrintToConsole: options.mirrorPrintToConsole,
+      sourcePath: options.sourcePath
+    });
     this.config = {
-      name: config?.name || 'SeedAgent',
-      role: config?.role || 'AI Assistant',
-      goal: config?.goal || 'Help users accomplish tasks efficiently'
+      name: options.name || 'SeedAgent',
+      role: options.role || 'AI Assistant',
+      goal: options.goal || 'Help users accomplish tasks efficiently'
     };
     this.setupAgentAPIs();
+    this.setupCapabilityDefaults();
+  }
+
+  /**
+   * 默认能力实现：保持 AgentRuntime 原有行为，但全部经过 handler 栈，
+   * 因此宿主 push 一个同名 handler 就能整体替换（mock / 沙箱 / 审计）。
+   */
+  private setupCapabilityDefaults(): void {
+    this.capabilityRegistry.push((name, args) => {
+      switch (name) {
+        case CAPABILITIES.fsRead:
+          return this.defaultReadFile(String(args[0]));
+        case CAPABILITIES.fsWrite:
+          return this.defaultWriteFile(String(args[0]), String(args[1]));
+        case CAPABILITIES.processExec:
+          return this.defaultExecuteCommand(String(args[0]));
+        case CAPABILITIES.netHttp:
+          return this.defaultCallAPI(String(args[0]));
+        default:
+          return CAP_UNHANDLED;
+      }
+    });
+  }
+
+  private defaultReadFile(filePath: string): string {
+    console.log(`[File Read] ${filePath}`);
+    const fs = require('fs');
+    try {
+      return fs.readFileSync(filePath, 'utf-8');
+    } catch (e) {
+      throw new Error(`Failed to read file: ${filePath}`);
+    }
+  }
+
+  private defaultWriteFile(filePath: string, content: string): boolean {
+    const resolved = require('path').resolve(filePath);
+    const cwd = process.cwd();
+    if (!resolved.startsWith(cwd + require('path').sep) && resolved !== cwd) {
+      console.log(`[File Write BLOCKED] ${filePath} (outside working directory)`);
+      return false;
+    }
+    console.log(`[File Write] ${filePath}`);
+    const fs = require('fs');
+    fs.writeFileSync(resolved, content, 'utf-8');
+    return true;
+  }
+
+  private defaultWriteFileBytes(filePath: string, bytes: Buffer): boolean {
+    const resolved = require('path').resolve(filePath);
+    const cwd = process.cwd();
+    if (!resolved.startsWith(cwd + require('path').sep) && resolved !== cwd) {
+      console.log(`[File Write BLOCKED] ${filePath} (outside working directory)`);
+      return false;
+    }
+    console.log(`[File Write ${bytes.length} bytes] ${filePath}`);
+    require('fs').writeFileSync(resolved, bytes);
+    return true;
+  }
+
+  private defaultExecuteCommand(command: string): Record<string, unknown> {    const allowedCommands = /^(ls|dir|cat|type|echo|pwd|cd|whoami|date|uname|hostname|wc|head|tail|grep|find|sort|uniq|diff|curl|ping|node|python3?|java|gcc|g\+\+|rustc|cargo|npm|npx|yarn|pnpm|git|gh|docker)\b/i;
+    if (!allowedCommands.test(command.trim())) {
+      console.log(`[Execute Command BLOCKED] ${command}`);
+      return { error: 'Command not in allowlist. Only common dev tools are permitted.', code: -1 };
+    }
+    console.log(`[Execute Command] ${command}`);
+    const { execSync } = require('child_process');
+    try {
+      const output = execSync(command, { encoding: 'utf-8', timeout: 30000 });
+      return { stdout: output, code: 0 };
+    } catch (e: any) {
+      return { stderr: e.stderr || '', code: e.status || 1 };
+    }
+  }
+
+  private defaultCallAPI(url: string): Record<string, unknown> {
+    console.log(`[API Call] GET ${url}`);
+    return { url, status: 200 };
+  }
+
+  /** 执行能力；能力必须同步返回，未处理时抛错。 */
+  private callCapability(name: string, args: unknown[]): SeedValue {
+    return this.jsToSeed(this.capabilityRegistry.performOrThrow(name, args));
+  }
+
+  /**
+   * 注册一个能力处理器。返回卸载函数。
+   *
+   * Agent 场景下把所有工具调用写成 `cap("tool.search", ...)`，
+   * 运行时替换 handler 就能在真实调用 / mock / 只读沙箱之间切换。
+   */
+  useCapabilities(handler: CapabilityHandler): () => void {
+    return this.capabilityRegistry.push(handler);
+  }
+
+  /** 为单个能力名注册实现；其他名字自动落到更低层的 handler。 */
+  setCapability(name: string, impl: (...args: unknown[]) => unknown): () => void {
+    return this.capabilityRegistry.push((requested, args) =>
+      requested === name ? impl(...args) : CAP_UNHANDLED
+    );
+  }
+
+  /**
+   * 多轮工具调用闭环：请求 → 执行 tool_calls → 追加 tool 消息 → 再请求，
+   * 直到模型给出最终回答或达到 maxRounds。
+   *
+   * 工具实现走 `tool.<name>` 能力路由（`setCapability(CAPABILITIES.tool('x'), ...)`），
+   * LLM 请求复用 llmChat 的双路径（capability mock / 内置 HTTP）。
+   */
+  chatWithTools(
+    url: string,
+    messages: Array<Record<string, unknown>>,
+    tools?: AgentToolDefinition[],
+    options?: AgentChatOptions
+  ): Promise<AgentChatResult> {
+    return runChatLoop(this.capabilityRegistry, url, messages, tools, options);
   }
 
   private setupAgentAPIs(): void {
@@ -63,6 +190,27 @@ export class AgentRuntime extends Interpreter {
         const thoughtStr = this.stringify(thought);
         console.log(`[Think] ${thoughtStr}`);
         return { type: 'string', value: thoughtStr };
+      }
+    });
+
+    // agent.chat(url, messages, tools?, options?) → Promise<AgentChatResult>
+    // 与 JS 侧 chatWithTools 同一条闭环；种子代码用 await 取最终回答。
+    agentMethods.set('chat', {
+      type: 'function',
+      value: (url: SeedValue, messages: SeedValue, tools?: SeedValue, options?: SeedValue) => {
+        const urlStr = this.stringify(url);
+        const messagesJs = this.seedToJs(messages);
+        const toolsJs = tools ? this.seedToJs(tools) : null;
+        const optionsJs = options ? this.seedToJs(options) : null;
+        const promise = this.chatWithTools(
+          urlStr,
+          Array.isArray(messagesJs) ? (messagesJs as Array<Record<string, unknown>>) : [],
+          Array.isArray(toolsJs) ? (toolsJs as AgentToolDefinition[]) : undefined,
+          optionsJs && typeof optionsJs === 'object'
+            ? (optionsJs as AgentChatOptions)
+            : undefined
+        ).then(result => this.jsToSeed(result));
+        return { type: 'promise', value: promise };
       }
     });
 
@@ -110,8 +258,23 @@ export class AgentRuntime extends Interpreter {
 
     agentMethods.set('useTool', {
       type: 'function',
-      value: (toolName: SeedValue, _params?: SeedValue) => {
+      value: (toolName: SeedValue, params?: SeedValue) => {
         const name = this.stringify(toolName);
+        const jsParams = params?.properties
+          ? Object.fromEntries(
+              [...params.properties.entries()].map(([key, value]) => [key, this.seedToJs(value)])
+            )
+          : {};
+
+        // 与全局 useTool 同一套能力路由：宿主可整体替换工具实现
+        const handled = this.capabilityRegistry.perform(CAPABILITIES.tool(name), [jsParams]);
+        if (handled !== CAP_UNHANDLED) {
+          if (handled instanceof Promise) {
+            throw new Error(`Tool capability "${name}" must return synchronously`);
+          }
+          return this.jsToSeed({ success: true, data: handled });
+        }
+
         console.log(`[Tool Use] ${name}`);
         return { type: 'object', value: null, properties: new Map([
           ['success', { type: 'boolean', value: true }],
@@ -306,8 +469,23 @@ export class AgentRuntime extends Interpreter {
       type: 'function',
       value: async (toolName: SeedValue, params?: SeedValue) => {
         const name = this.stringify(toolName);
-        const tool = this.tools.get(name);
+        const jsParams = params?.properties
+          ? Object.fromEntries(
+              [...params.properties.entries()].map(([key, value]) => [key, this.seedToJs(value)])
+            )
+          : {};
 
+        // 优先走能力栈：宿主可用 cap 拦截所有工具调用
+        const handled = this.capabilityRegistry.perform(CAPABILITIES.tool(name), [jsParams]);
+        if (handled !== CAP_UNHANDLED) {
+          if (handled instanceof Promise) {
+            throw new Error(`Tool capability "${name}" must return synchronously`);
+          }
+          return this.jsToSeed({ success: true, data: handled });
+        }
+
+        // 兼容旧的 registerTool 注册表
+        const tool = this.tools.get(name);
         if (!tool) {
           throw new Error(`Tool not found: ${name}`);
         }
@@ -337,76 +515,49 @@ export class AgentRuntime extends Interpreter {
 
     this.globals.define('callAPI', {
       type: 'function',
-      value: async (endpoint: SeedValue) => {
-        const url = this.stringify(endpoint);
-        console.log(`[API Call] GET ${url}`);
-        return { type: 'object', value: null, properties: new Map([
-          ['url', { type: 'string', value: url }],
-          ['status', { type: 'number', value: 200 }]
-        ])};
-      }
+      value: (endpoint: SeedValue) =>
+        this.callCapability(CAPABILITIES.netHttp, [this.stringify(endpoint)])
     });
 
     this.globals.define('readFile', {
       type: 'function',
-      value: async (path: SeedValue) => {
-        const filePath = this.stringify(path);
-        console.log(`[File Read] ${filePath}`);
-        const fs = require('fs').promises;
-        try {
-          const content = await fs.readFile(filePath, 'utf-8');
-          return { type: 'string', value: content };
-        } catch (e) {
-          throw new Error(`Failed to read file: ${filePath}`);
-        }
-      }
+      value: (path: SeedValue) => this.callCapability(CAPABILITIES.fsRead, [this.stringify(path)])
     });
 
     this.globals.define('writeFile', {
       type: 'function',
-      value: async (path: SeedValue, content: SeedValue) => {
-        const filePath = this.stringify(path);
-        const fileContent = this.stringify(content);
-        const resolved = require('path').resolve(filePath);
-        const cwd = process.cwd();
-        if (!resolved.startsWith(cwd + require('path').sep) && resolved !== cwd) {
-          console.log(`[File Write BLOCKED] ${filePath} (outside working directory)`);
-          return { type: 'boolean', value: false };
+      value: (path: SeedValue, content: SeedValue) =>
+        this.callCapability(CAPABILITIES.fsWrite, [this.stringify(path), this.stringify(content)])
+    });
+
+    this.globals.define('readFileBytes', {
+      type: 'function',
+      value: (path: SeedValue) => {
+        const buf: Buffer = require('fs').readFileSync(this.stringify(path));
+        const out: SeedValue[] = new Array(buf.length);
+        for (let i = 0; i < buf.length; i++) {
+          out[i] = { type: 'number', value: buf[i] };
         }
-        console.log(`[File Write] ${filePath}`);
-        const fs = require('fs').promises;
-        await fs.writeFile(resolved, fileContent, 'utf-8');
-        return { type: 'boolean', value: true };
+        return { type: 'array', value: out };
+      }
+    });
+
+    this.globals.define('writeFileBytes', {
+      type: 'function',
+      value: (path: SeedValue, bytes: SeedValue) => {
+        const arr = (bytes.type === 'array' ? bytes.value : []) as SeedValue[];
+        const buf = Buffer.allocUnsafe(arr.length);
+        for (let i = 0; i < arr.length; i++) {
+          buf[i] = Number(arr[i].value) & 0xff;
+        }
+        return { type: 'boolean', value: this.defaultWriteFileBytes(this.stringify(path), buf) };
       }
     });
 
     this.globals.define('executeCommand', {
       type: 'function',
-      value: async (command: SeedValue) => {
-        const cmd = this.stringify(command);
-        const allowedCommands = /^(ls|dir|cat|type|echo|pwd|cd|whoami|date|uname|hostname|wc|head|tail|grep|find|sort|uniq|diff|curl|ping|node|python3?|java|gcc|g\+\+|rustc|cargo|npm|npx|yarn|pnpm|git|gh|docker)\b/i;
-        if (!allowedCommands.test(cmd.trim())) {
-          console.log(`[Execute Command BLOCKED] ${cmd}`);
-          return { type: 'object', value: null, properties: new Map([
-            ['error', { type: 'string', value: 'Command not in allowlist. Only common dev tools are permitted.' }],
-            ['code', { type: 'number', value: -1 }]
-          ])};
-        }
-        console.log(`[Execute Command] ${cmd}`);
-        const { execSync } = require('child_process');
-        try {
-          const output = execSync(cmd, { encoding: 'utf-8', timeout: 30000 });
-          return { type: 'object', value: null, properties: new Map([
-            ['stdout', { type: 'string', value: output }],
-            ['code', { type: 'number', value: 0 }]
-          ])};
-        } catch (e: any) {
-          return { type: 'object', value: null, properties: new Map([
-            ['stderr', { type: 'string', value: e.stderr || '' }],
-            ['code', { type: 'number', value: e.status || 1 }]
-          ])};
-        }
-      }
+      value: (command: SeedValue) =>
+        this.callCapability(CAPABILITIES.processExec, [this.stringify(command)])
     });
 
     this.globals.define('logActivity', {

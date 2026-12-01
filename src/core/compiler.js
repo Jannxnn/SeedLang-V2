@@ -6,17 +6,10 @@
 
 let Lexer, Parser;
 try {
-    Lexer = require('../../dist/core/lexer.js').Lexer;
-    Parser = require('../../dist/core/parser.js').Parser;
-} catch (e) {
-    Lexer = class Lexer {
-        constructor(code) { this.code = code; }
-        tokenize() { return []; }
-    };
-    Parser = class Parser {
-        constructor(tokens) { this.tokens = tokens; }
-        parse() { return { type: 'Program', statements: [] }; }
-    };
+    ({ Lexer } = require('../../dist/core/lexer.js'));
+    ({ Parser } = require('../../dist/core/parser.js'));
+} catch (error) {
+    throw new Error('SeedLang JS compiler requires dist/core/lexer.js and dist/core/parser.js. Run "npm run build" first.', { cause: error });
 }
 
 class JSCompiler {

@@ -3,8 +3,143 @@
 const { OP } = require('./opcodes');
 const { HARDENED_ARRAY_MARK, hardenArrayObject } = require('./runtime_safety');
 const { OBJECT_SPREAD_MARKER } = require('./shared');
+const { _classCtorFor } = require('./instance_ops');
+
+/** loop-JIT 只有在除数是确定非零的常量时才发射 `/` / `%`，否则回退字节码路径检查零除数。 */
+function _fastDivisorSafe(b) {
+    return !!(b && b.type === 'const' && typeof b.val === 'number' && b.val !== 0);
+}
 
 const _BUDGET_CHECK = `if(__b){if(--__bc<=0){__bc=1024;if(__b.remaining<0)throw new Error('__SEED_BUDGET_INSN__');__b.remaining-=1024;if(__b.deadline>0&&(__b.timeSlice-=1024)<=0){__b.timeSlice=4096;if(Date.now()>__b.deadline)throw new Error('__SEED_BUDGET_TIME__');}}}`;
+
+/**
+ * JIT 循环里的「非内联调用」助手：`__call(fn, a0, a1, …)`。
+ *
+ * 循环体里的 `Box(i)` 在编译期解析不到具体值（全局槽在 precompile 时还是 undefined），
+ * 旧发射是 `v0(v1)`——对 class 值不可调用，运行时抛错后整条循环退回通用分派
+ * （实测类构造循环 0/1 命中 loop-JIT）。这里给一个运行时分派：
+ *   - class → 走 instantiateClassObject（已含原生 init 快路径）
+ *   - JS 函数值 → 按 VM 约定 `fn(argsArray)`
+ *   - 其他 → 抛错，调用方把该循环 JIT 置 null 并退回通用分派（语义不变）
+ *
+ * 实参按位置直传（不再由调用点 `[a, b]` 组装数组）：构造密集循环里
+ * 每次迭代少一次数组分配，实测 ctor 负载的 GC 占比明显下降。
+ */
+function _loopCallHandler(vm) {
+    if (vm._loopCallHandler) return vm._loopCallHandler;
+    const handler = function (fn) {
+        const n = arguments.length;
+        if (fn && fn._type === 'class') {
+            // 按 class 缓存的构造器：免去每实例的 proto WeakMap / init 表查找
+            const ctor = (fn._ctor !== undefined && fn._ctorVm === vm) ? fn._ctor : _classCtorFor(vm, fn);
+            switch (n) {
+                case 1: return ctor();
+                case 2: return ctor(arguments[1]);
+                case 3: return ctor(arguments[1], arguments[2]);
+                case 4: return ctor(arguments[1], arguments[2], arguments[3]);
+                default: {
+                    const rest = new Array(n - 1);
+                    for (let i = 1; i < n; i++) rest[i - 1] = arguments[i];
+                    return ctor.apply(null, rest);
+                }
+            }
+        }
+        if (typeof fn === 'function') {
+            if (n === 1) return fn([]);
+            if (n === 2) return fn([arguments[1]]);
+            if (n === 3) return fn([arguments[1], arguments[2]]);
+            const args = new Array(n - 1);
+            for (let i = 1; i < n; i++) args[i - 1] = arguments[i];
+            return fn(args);
+        }
+        throw new Error('__SEED_JIT_NOT_CALLABLE__');
+    };
+    vm._loopCallHandler = handler;
+    return handler;
+}
+
+/** 创建 loop-JIT 函数：注入 `__call` 助手，其余参数与旧调用约定一致。 */
+function _makeLoopFn(vm, argNames, fullSrc) {
+    const maker = vm._safeNewFunction('__call', 'return function(' + argNames.join(',') + '){' + fullSrc + '}');
+    if (typeof maker !== 'function') return null;
+    return maker(_loopCallHandler(vm));
+}
+
+/**
+ * 收集循环前「字面量赋值」的全局初值：`CONST ci; [NOP]; SET_GLOBAL gi`（以及
+ * `CONST_SET_GLOBAL`）。只收数字/字符串；调用方会配合运行时守卫使用。
+ *
+ * 背景：`nIn = 16` 编译成 CONST+NOP+SET_GLOBAL（不是 CONST_SET_GLOBAL），
+ * 旧扫描只认后者，于是循环 JIT 里所有上限都是 `var v0=g[0]`——V8 无法把
+ * `j*v0+k` 做常量强度削减。烘焙成字面量后 MLP 主循环实测 4.1ms → 2.2ms。
+ */
+function _collectConstInitVals(code, consts, uptoIp, out = {}) {
+    let sip = 0;
+    while (sip < uptoIp) {
+        const op = code[sip];
+        if (op === 102) {
+            out[code[sip + 1]] = consts[code[sip + 2]];
+            sip += 3;
+            continue;
+        }
+        if (op === 1) {
+            const ci = code[sip + 1];
+            let next = sip + 2;
+            if (code[next] === 0) next++;
+            if (code[next] === 11 && next + 2 <= uptoIp) {
+                const value = consts[ci];
+                if (typeof value === 'number' || typeof value === 'string') {
+                    out[code[next + 1]] = value;
+                }
+                sip = next + 2;
+            } else {
+                sip += 2;
+            }
+            continue;
+        }
+        if (op === 11 || op === 60 || (op >= 158 && op <= 161)) { sip += 2; continue; }
+        if (op === 155 || op === 156 || op === 157 || op === 72) { sip += 3; continue; }
+        if (op === 164) { sip += 4; continue; }
+        sip++;
+    }
+    return out;
+}
+
+/**
+ * 「常量烘焙 + 运行时守卫」的 loop 函数。
+ *
+ * `fullSrc` 里已经按 `var vN=<字面量>;` 烘焙了常量；这里再编译一份
+ * `var vN=g[N];` 的通用版本。调用时先比较当前全局值：全部命中走烘焙版
+ * （V8 可常量传播/强度削减），任一不符走通用版——**静态判断失误也不会算错**。
+ * 守卫只在每次进入循环时执行一次，不在迭代内。
+ */
+function _makeBakedLoopFn(vm, argNames, fullSrc, bakedPairs) {
+    const bakedFn = _makeLoopFn(vm, argNames, fullSrc);
+    if (!bakedFn || !bakedPairs || bakedPairs.length === 0) return bakedFn;
+    const checks = [];
+    let genericSrc = fullSrc;
+    for (const [gi, value] of bakedPairs) {
+        const litText = typeof value === 'string' ? `"${value}"` : String(value);
+        const from = `var v${gi}=${litText};`;
+        if (!genericSrc.includes(from)) return bakedFn;
+        genericSrc = genericSrc.replace(from, `var v${gi}=g[${gi}];`);
+        checks.push(`g[${gi}]===${typeof value === 'string' ? JSON.stringify(value) : String(value)}`);
+    }
+    const genericFn = _makeLoopFn(vm, argNames, genericSrc);
+    if (!genericFn) return bakedFn;
+    const params = argNames.join(',');
+    try {
+        const maker = vm._safeNewFunction(
+            '__baked',
+            '__generic',
+            `return function(${params}){if(${checks.join('&&')})return __baked(${params});return __generic(${params});}`
+        );
+        const wrapped = maker ? maker(bakedFn, genericFn) : null;
+        return wrapped || bakedFn;
+    } catch (e) {
+        return bakedFn;
+    }
+}
 
 function _precompileLoops(vm, bc) {
     const code = bc.code;
@@ -52,56 +187,71 @@ function _precompileLoops(vm, bc) {
             sip += 3;
         } else if (code[sip] === 72) {
             sip += 3;
+        } else if (code[sip] === 164) {
+            sip += 4; // LOOP_LT_GLOBAL2：op, gi, gj, offset
         } else {
             sip++;
         }
     }
     for (let ip = 0; ip < len; ip++) {
-        if (code[ip] !== 96) continue;
+        const isGvLimit = code[ip] === 164; // LOOP_LT_GLOBAL2：上限为全局变量
+        const isLocalLimit = code[ip] === 165; // LOOP_LT_LOCAL2：上限为局部变量
+        if (code[ip] !== 96 && !isGvLimit && !isLocalLimit) continue;
         const cacheKey = ip;
         if (vm._loopJitCache[cacheKey] !== undefined) continue;
-        const gi = code[ip + 1];
-        const ci = code[ip + 2];
-        const compiled = vm._compileGlobalLoop(code, consts, ip + 4, gi, ci);
+        const giOrLi = code[ip + 1];
+        const secondOperand = code[ip + 2];
+        const gjLimit = isGvLimit ? secondOperand : -1;
+        const ljLimit = isLocalLimit ? secondOperand : -1;
+        // 全局上限：loopCondCi=-1、loopCondGj=上限槽；局部上限：loopCondCi=-1、loopCondGj=上限局部槽
+        // 96：第 3 个操作数是上限常量槽；164/165：上限是变量，常量槽传 -1
+        const ciOrNone = isGvLimit || isLocalLimit ? -1 : secondOperand;
+        const limitSlot = isGvLimit ? gjLimit : (isLocalLimit ? ljLimit : -1);
+        let compiled = vm._compileGlobalLoop(code, consts, ip + 4, giOrLi, ciOrNone, limitSlot);
+        if (compiled && String(compiled.bodySrc).includes('[object Object]')) { compiled = null; } // leaf 标记泄漏进表达式 → 放弃
+        if (compiled && isLocalLimit) compiled = null; // 局部循环交给通用分派（缓存消费方按 (g,__b) 调用）
+        if (compiled && compiled.usedLocals && compiled.usedLocals.length > 0) compiled = null; // 依赖 s/fp 的循环不预编译
         if (compiled) {
             try {
                 const ug = compiled.usedGlobals;
+                const ulLocals = compiled.usedLocals || [];
                 const ua = compiled.usedArrays;
-                const initVals = {};
-                let sip = 0;
-                while (sip < ip) {
-                    if (code[sip] === 102) {
-                        initVals[code[sip + 1]] = consts[code[sip + 2]];
-                        sip += 3;
-                    } else if (code[sip] === 60) {
-                        sip += 2;
-                    } else if (code[sip] >= 158 && code[sip] <= 161) {
-                        sip += 2;
-                    } else if (code[sip] === 155 || code[sip] === 156 || code[sip] === 157) {
-                        sip += 3;
-                    } else if (code[sip] === 72) {
-                        sip += 3;
-                    } else { sip++; }
-                }
+                if (isGvLimit && !ug.includes(gjLimit)) ug.push(gjLimit); // 条件活读上限，需初始化与回写
+                const initVals = _collectConstInitVals(code, consts, ip);
                 let fullSrc = '';
+                const bakedPairs = [];
                 for (const idx of ug) {
                     const iv = initVals[idx];
                     if (iv !== undefined) {
                         if (typeof iv === 'string') fullSrc += `var v${idx}="${iv}";`;
                         else fullSrc += `var v${idx}=${iv};`;
+                        if (typeof iv === 'number' || typeof iv === 'string') bakedPairs.push([idx, iv]);
                     } else {
                         fullSrc += `var v${idx}=g[${idx}];`;
                     }
                 }
-                if (ua.length > 0) {
-                    fullSrc += `var _n=${consts[ci]};`;
-                    for (const a of ua) fullSrc += `if(!Array.isArray(${a}))${a}=new Array(_n);else if(${a}.length<_n)${a}.length=_n;`;
+                for (const li of ulLocals) fullSrc += `var l${li}=s[fp+${li}];`;
+                if (ua.length > 0 && !isGvLimit && !isLocalLimit) {
+                    // push 门控（与 run_fast case 96 的 bodyUsesPush96 一致）：
+                    // 循环体用 push 增长数组时禁止预分配——先把数组扩到 limit
+                    // 会让后续 push 追加到 limit 之后，前 limit 个槽全是空洞。
+                    const bodyUsesPush = compiled.bodySrc && compiled.bodySrc.includes('.push(');
+                    if (!bodyUsesPush) {
+                        fullSrc += `var _n=${consts[ciOrNone]};`;
+                        for (const a of ua) fullSrc += `if(!Array.isArray(${a}))${a}=new Array(_n);else if(${a}.length<_n)${a}.length=_n;`;
+                    }
                 }
-                fullSrc += 'var __bc=1024;';
+
                 const loopInc = compiled.loopInc || 1;
-                const loopLimit = consts[ci];
-                const loopVarName = `v${gi}`;
-                let loopSrc = _BUDGET_CHECK + compiled.bodySrc;
+                const loopLimit = (isGvLimit || isLocalLimit) ? null : consts[ciOrNone];
+                const loopVarName = isLocalLimit ? `l${giOrLi}` : `v${giOrLi}`;
+                // 全局上限：JIT 源里的条件为活读 `v{gi} < v{gj}`（体中修改上限的语义保持）
+                const limitExpr = isGvLimit ? `v${gjLimit}` : (isLocalLimit ? `l${ljLimit}` : loopLimit);
+                // 预算检查不再进 JIT 循环体（实测每迭代 ~4ns × 循环次数）：
+                // 带预算的调用方（executionGuard 开）回退通用分派逐 op 计数，
+                // 无预算调用方（CLI 默认）拿裸循环。语义反而更正确：
+                // 此前 5M 次迭代只计 1 条指令，逃逸了指令预算。
+                let loopSrc = compiled.bodySrc;
                 if (!compiled.isWhileLoop) {
                     const loopVarIncRe = new RegExp('\\b' + loopVarName + '\\+\\+;', 'g');
                     const loopVarAddIncRe = new RegExp('\\b' + loopVarName + '\\+=' + loopInc + ';', 'g');
@@ -168,17 +318,19 @@ function _precompileLoops(vm, bc) {
                     }
                 } else {
                     if (compiled.isWhileLoop) {
-                        fullSrc += `while(v${gi}<${consts[ci]}){${loopSrc}}`;
+                        fullSrc += `while(${loopVarName}<${limitExpr}){${loopSrc}}`;
                     } else {
-                        fullSrc += `for(;v${gi}<${consts[ci]};v${gi}+=${compiled.loopInc || 1}){${loopSrc}}`;
+                        fullSrc += `for(;${loopVarName}<${limitExpr};${loopVarName}+=${compiled.loopInc || 1}){${loopSrc}}`;
                     }
                 }
                 for (const idx of ug) {
-                    if (idx !== gi) fullSrc += `g[${idx}]=v${idx};`;
+                    if (idx !== giOrLi) fullSrc += `g[${idx}]=v${idx};`;
                 }
-                fullSrc += `g[${gi}]=v${gi};`;
+                // 局部计数的循环没有全局计数器可回写
+                if (!isLocalLimit) fullSrc += `g[${giOrLi}]=v${giOrLi};`;
+                for (const li of ulLocals) fullSrc += `s[fp+${li}]=l${li};`;
                 fullSrc = _optimizeJitVSrc(vm, fullSrc, 2);
-                vm._loopJitCache[cacheKey] = vm._safeNewFunction('g', '__b', fullSrc);
+                vm._loopJitCache[cacheKey] = _makeBakedLoopFn(vm, ['g', 's', 'fp', '__b'], fullSrc, bakedPairs);
             } catch(e) { vm._loopJitCache[cacheKey] = null; }
         } else { vm._loopJitCache[cacheKey] = null; }
     }
@@ -258,7 +410,18 @@ function _optimizeJitVSrc(vm, src, mode = 2) {
     const hit = cache.get(key);
     if (hit !== undefined) return hit;
     let out = src;
-    if (out.includes('+=1;')) out = out.replace(/v(\d+)\+=1;/g, 'v$1++;');
+    /**
+     * 这里**只保留对任意 JS 值都成立的改写**。
+     *
+     * 曾经还有这些「代数恒等式」：`v+=1`→`v++`、`v*0`→`0`、`v+0`→`v`、
+     * `0+v`→`v`、`v*1`→`v`、`1*v`→`v`——它们在数值上成立，但 SeedLang 是
+     * 动态类型：
+     *   - `s = "a"; s = s + 1` → `s++` → **NaN**（解释器是 "a1"）
+     *   - `s + 0` → "a"（解释器 "a0"）、`0 + s` → "a"（解释器 "0a"）
+     *   - `s * 1` → 字符串 "3"（解释器是数字 3，type() 不同）
+     * 这些是**静默算错**，已全部删除；V8 自己会对数值循环做同样的化简。
+     * `x*0` 也不再折叠：`"a"*0` 是 NaN，替换成字面量 0 会改变结果。
+     */
     if (out.includes('*')) {
         out = out.replace(/\((v\d+x*)\*\1\)-\1/g, '$1*($1-1)');
         out = out.replace(/\((v\d+x*)\*\1\)\+\1/g, '$1*($1+1)');
@@ -270,15 +433,6 @@ function _optimizeJitVSrc(vm, src, mode = 2) {
             out = out.replace(/(v\d+)\+=\(?(v\d+x*)\*(v\d+x*)\)?;(var\s+v\d+x*=[^;]+;)\1\+=\(?\2\*(v\d+x*)\)?;(var\s+v\d+x*=[^;]+;)\1\+=\(?\2\*(v\d+x*)\)?;(var\s+v\d+x*=[^;]+;)\1\+=\(?\2\*(v\d+x*)\)?;/g, (m,a,f,t1,d1,t2,d2,t3,d3,t4)=>`${d1}${d2}${d3}${a}+=${f}*(${t1}+${t2}+${t3}+${t4});`);
             out = out.replace(/(v\d+)\+=\(?(v\d+x*)\*(v\d+x*)\)?;(var\s+v\d+x*=[^;]+;)\1\+=\(?\2\*(v\d+x*)\)?;/g, (m,a,f,t1,d1,t2)=>`${d1}${a}+=${f}*(${t1}+${t2});`);
         }
-    }
-    if (out.includes('*0') || out.includes('* 0')) out = out.replace(/v(\d+)\*\s*0\b/g, '0');
-    if (out.includes('+0') || out.includes('+ 0') || out.includes('0+')) {
-        out = out.replace(/v(\d+)\+\s*0\b/g, 'v$1');
-        out = out.replace(/\b0\s*\+\s*(v\d+)/g, '$1');
-    }
-    if (out.includes('*1') || out.includes('* 1') || out.includes('1*')) {
-        out = out.replace(/v(\d+)\*\s*1(?![\d.])/g, 'v$1');
-        out = out.replace(/\b1\s*\*\s*(v\d+)/g, '$1');
     }
     if (out.includes('=(') && out.includes('+')) out = out.replace(/(v\d+)=\(\1\+([^)]+)\)/g, '$1+=$2');
     if (mode >= 2) {
@@ -531,7 +685,8 @@ function _buildJitFastPath(vm, bc) {
         } else if (op === 23) {
             const b = stack[--stackDepth];
             const a = stack[--stackDepth];
-            stack[stackDepth++] = { type: 'div', a, b };
+            if (_fastDivisorSafe(b)) stack[stackDepth++] = { type: 'div', a, b };
+            else canBuild = false;
             ip += 1;
         } else if (op === 53) {
             const obj = stack[--stackDepth];
@@ -937,7 +1092,8 @@ function _buildJitFastPath(vm, bc) {
         } else if (op === 24) {
             const b = stack[--stackDepth];
             const a = stack[--stackDepth];
-            stack[stackDepth++] = { type: 'mod', a, b };
+            if (_fastDivisorSafe(b)) stack[stackDepth++] = { type: 'mod', a, b };
+            else canBuild = false;
             ip += 1;
         } else if (op === 40) {
             const b = stack[--stackDepth];
@@ -1295,6 +1451,9 @@ module.exports = {
     _optimizeJitVSrc,
     _optimizeJitASrc,
     _buildJitFastPath,
+    _makeLoopFn,
+    _makeBakedLoopFn,
+    _collectConstInitVals,
     _BUDGET_CHECK,
     wireJitFastPath
 };

@@ -116,6 +116,8 @@ const OP = {
     LT_LOCAL_CONST: 94,
     LOOP_LT: 95,
     LOOP_LT_GLOBAL: 96,
+    LOOP_LT_GLOBAL2: 164,  // 循环条件 `全局 < 全局变量上限`（4 字节：op, gi, gj, offset）
+    LOOP_LT_LOCAL2: 165,   // 循环条件 `局部 < 局部变量上限`（4 字节：op, li, lj, offset）
     INC_GLOBAL: 97,
     ADD_GLOBAL_SET: 98,
     ADD_CAPTURED_LOCAL: 99,

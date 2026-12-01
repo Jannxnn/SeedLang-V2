@@ -1,0 +1,88 @@
+// SeedLang 实现的经典 Fibonacci 识别 —— Phase 4 任务 B 第十四刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的两个纯函数：
+//   _isClassicFibAstNode(node) -> boolean
+//   _canElideClassicFibFunction(astBody, idx, node) -> boolean
+//
+// 前者是严格 AST 结构匹配：
+//   fn name(p) { if p <= 1 { return p } return name(p - a) + name(p - b) }
+//   其中 (a,b) 必须是 (1,2) 或 (2,1)。
+// 后者 = 前者 + 「从 idx+1 起的所有语句里，name 只以常量单参调用出现」。
+// 调用形状判定复用已自举的 _isOnlyConstCallableUsage，由宿主以函数参数注入。
+//
+// 注入：isArr / isObj / isIdType
+// ⚠️ 分支内首次赋值的变量必须在函数顶层初始化，否则不会登记到外层 let。
+
+fn isClassicFibAstNodeSeed(node, isArr, isObj, isIdType) {
+  // CLC 证据锚点：isObj 在本函数里没有实际使用，会被推成 long long，
+  // 而调用方（有直接调用证据）推成 SlClosure，实参类型就不匹配。
+  if false { isObj(node) }
+  p = null
+  body = null
+  i0 = null
+  r1 = null
+  if node == null || node.type != "function" { return false }
+  if !node.name || !isArr(node.params) || len(node.params) != 1 { return false }
+  p = node.params[0]
+  body = node.body
+  if !isArr(body) || len(body) != 2 { return false }
+  i0 = body[0]
+  r1 = body[1]
+  if i0 == null || i0.type != "if" || !isArr(i0.then) || len(i0.then) != 1 { return false }
+
+  c = i0.condition
+  if c == null || c.type != "binary" || c.op != "<=" { return false }
+  if c.left == null || !isIdType(c.left.type) || c.left.name != p { return false }
+  if c.right == null || c.right.type != "number" || c.right.value != 1 { return false }
+
+  tr = i0.then[0]
+  if tr == null || tr.type != "return" { return false }
+  if tr.value == null || !isIdType(tr.value.type) || tr.value.name != p { return false }
+
+  if r1 == null || r1.type != "return" { return false }
+  if r1.value == null || r1.value.type != "binary" || r1.value.op != "+" { return false }
+  l = r1.value.left
+  r = r1.value.right
+  if l == null || r == null || l.type != "call" || r.type != "call" { return false }
+  if l.callee == null || !isIdType(l.callee.type) || l.callee.name != node.name { return false }
+  if r.callee == null || !isIdType(r.callee.type) || r.callee.name != node.name { return false }
+  if !isArr(l.args) || len(l.args) != 1 { return false }
+  if !isArr(r.args) || len(r.args) != 1 { return false }
+
+  a1 = l.args[0]
+  a2 = r.args[0]
+  if a1 == null || a1.type != "binary" || a1.op != "-" { return false }
+  if a1.left == null || !isIdType(a1.left.type) || a1.left.name != p { return false }
+  if a1.right == null || a1.right.type != "number" { return false }
+  if a2 == null || a2.type != "binary" || a2.op != "-" { return false }
+  if a2.left == null || !isIdType(a2.left.type) || a2.left.name != p { return false }
+  if a2.right == null || a2.right.type != "number" { return false }
+
+  d1 = a1.right.value
+  d2 = a2.right.value
+  if d1 == 1 && d2 == 2 { return true }
+  if d1 == 2 && d2 == 1 { return true }
+  return false
+}
+
+// 循环内不 return（SeedLang 的 for 体是辅助函数），用 ok 标志累加。
+fn canElideClassicFibFunctionSeed(astBody, idx, node, isArr, isObj, isIdType, isOnlyConstUsage) {
+  ok = true
+  // CLC 证据锚点：这三个形参在本函数里只被转发给 isClassicFibAstNodeSeed。
+  // 没有直接调用时 CLC 推成 long long，实参/签名类型不匹配（死代码分支无副作用）。
+  if false {
+    isArr(node)
+    isObj(node)
+    isIdType(node)
+  }
+  if !isClassicFibAstNodeSeed(node, isArr, isObj, isIdType) { return false }
+  name = node.name
+  if astBody != null {
+    for i in range(idx + 1, len(astBody)) {
+      if ok {
+        if !isOnlyConstUsage(astBody[i], name) { ok = false }
+      }
+    }
+  }
+  return ok
+}

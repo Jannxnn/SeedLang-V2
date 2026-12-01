@@ -169,7 +169,7 @@ class Parser {
             if (isIdStart(code[i])) {
                 let id = '';
                 while (i < code.length && isIdChar(code[i])) id += code[i++];
-                const kw = ['fn', 'if', 'else', 'while', 'for', 'return', 'true', 'false', 'null', 'and', 'or', 'not', 'in', 'import', 'as', 'let', 'var', 'const', 'try', 'catch', 'finally', 'throw', 'async', 'await', 'class', 'extends', 'new', 'super', 'break', 'continue', 'match', 'coro', 'yield', 'macro', 'proc_macro', 'static', 'switch', 'case', 'default'];
+                const kw = ['fn', 'if', 'else', 'while', 'for', 'return', 'true', 'false', 'null', 'and', 'or', 'not', 'in', 'import', 'as', 'let', 'var', 'const', 'try', 'catch', 'finally', 'throw', 'async', 'await', 'class', 'extends', 'new', 'super', 'break', 'continue', 'match', 'coro', 'yield', 'macro', 'proc_macro', 'static', 'switch', 'case', 'default', 'extern', 'struct', 'union', 'enum', 'c_import', 'c_link'];
                 t.push({ type: kw.includes(id) ? 'kw' : 'id', value: id, line: tokenLine });
                 continue;
             }
@@ -199,6 +199,11 @@ class Parser {
 
     stmt() {
         const line = this.currentLine();
+        for (const cNativeKw of ['extern', 'struct', 'union', 'enum', 'c_import', 'c_link']) {
+            if (this.at('kw', cNativeKw)) {
+                throw new Error(`${cNativeKw} 仅 CLC 支持（请使用 --compile-c）`);
+            }
+        }
         if (this.at('kw', 'fn')) return this.func();
         if (this.at('kw', 'coro')) return this.coroStmt();
         if (this.at('kw', 'macro')) return this.macroStmt();

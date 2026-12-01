@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+﻿#!/usr/bin/env node
 
 import { spawnSync } from 'child_process';
 import * as fs from 'fs';
@@ -22,6 +22,27 @@ import { emitCuda, ClcCudaError } from './clc_cuda';
 export { getClcUnsupportedBoundary };
 import { compileToJS, findMemoizableFunctions } from './cli/js_compiler';
 import { appendSourceMappingUrl, buildSeedCompileSourceMap } from './cli/seed_source_map';
+import {
+  createCNativeContext,
+  collectCNative,
+  cTypeOf as cNativeTypeOf,
+  isCNativeTypeNode,
+  nativeDeclarations,
+  emitNativeFunction,
+  CNativeError,
+  type CNativeContext,
+} from './cli/c_native';
+
+/**
+ * 数组方法名：这些名字出现在 `a.push(x)` 之类调用里，不能当成映射字段名。
+ * （R1 修复用；cExprCall 已单独处理方法调用，这里只是保守排除。）
+ */
+const CLC_ARRAY_METHOD_NAMES = new Set([
+  'push', 'pop', 'shift', 'unshift', 'map', 'filter', 'reduce', 'sort', 'reverse',
+  'slice', 'concat', 'join', 'indexOf', 'lastIndexOf', 'includes', 'find', 'findIndex',
+  'every', 'some', 'flat', 'fill', 'sum', 'avg', 'len', 'length', 'entries', 'forEach',
+  'toString',
+]);
 
 /**
  * **数字字面量在 CLC 里必须按 `double` 处理吗**（2026-11-24）。
@@ -531,18 +552,46 @@ function flushClosureCtxFixups(trigger: string): string {
   return '\n' + hit.map((fx) => fx.code).join('\n');
 }
 
-function acaeI32ShadowVars(bodyCode: string, arrayVarNames?: Set<string>, isNonScalar?: (n: string) => boolean): string {
+function acaeI32ShadowVars(bodyCode: string, arrayVarNames?: Set<string>, isNonScalar?: (n: string) => boolean,
+                           globalNames?: Set<string>): string {
+  /**
+   * **循环体内声明的变量不能做外层影子**（2026-11-30）。
+   *
+   * 循环体里嵌套了 `for x in arr` 时，内层会生成 `long long sl_x = …`；
+   * 原来的赋值正则把它也当成"被赋值"（`sl_x =` 出现在声明里），于是外层在
+   * 循环入口发 `int _si_x = (int)sl_x;` —— 此时 `sl_x` 还没声明，
+   * gcc 报 `'sl_x' undeclared`。嵌套 `for x in arr` 在 `while` 里必现
+   * （顶层 for-in 因为不套 while 所以看不出来）。
+   *
+   * 判据用**声明形态**而不是作用域分析：出现在循环体里的声明一定是内层作用域，
+   * 外层影子对它没有意义。
+   */
+  const declaredInBody = new Set<string>();
+  const declRe = /\b(?:long\s+long|int|double|float|char\s*\*|SlValue|Sl\w+\*)\s+sl_(\w+)\b/g;
+  let dm: RegExpExecArray | null;
+  while ((dm = declRe.exec(bodyCode)) !== null) declaredInBody.add(dm[1]);
   const assigned = new Set<string>();
   const accumulator = new Set<string>();
   const assignRe = /\bsl_(\w+)\s*(=|\+\+|--|\+=|-=)/g;
   let m;
   while ((m = assignRe.exec(bodyCode)) !== null) {
     const name = m[1];
+    if (declaredInBody.has(name)) continue;
     // Statement-expr temps from Win32 fast setPixel: sl__px / sl__py / sl__pc (regex group is _px/_py/_pc).
     if (/^_(px|py|pc)$/.test(name)) continue;
     if (/^(frame|particleCount|W|H|BGSTEP|MAXF|FIXED_PARTICLE_N|STOP_AT_FRAMES|PIXEL_HUD|diag|smoothFps|lastPerfMs|nowMs|dtm|inst)$/.test(name)) continue;
     if (arrayVarNames && arrayVarNames.has(name)) continue;
     if (isNonScalar && isNonScalar(name)) continue;
+    /**
+     * **全局变量绝不能影子化**（2026-11-28）。
+     *
+     * `int _si_x = (int)sl_x` 只在"这个 x 是本循环私有的计数器"时成立。顶层变量
+     * （`VI` 这类）会同时被**函数体**以 `sl_x` 名字读写（`vert()` 里
+     * `VI = VI + 12`），一旦循环内改走 `_si_x`，两边就是两个变量：
+     * 循环读到 0、函数累加在别处 —— 表现为「几何生成了但数量是 0」，
+     * 而解释器/VM 里它一直是同一个全局。这是三端不一致，必须在这里拦掉。
+     */
+    if (globalNames && globalNames.has(name)) continue;
     assigned.add(name);
     if (m[2] === '+=' || m[2] === '-=') {
       accumulator.add(name);
@@ -570,6 +619,7 @@ function acaeI32ShadowVars(bodyCode: string, arrayVarNames?: Set<string>, isNonS
   let im: RegExpExecArray | null;
   while ((im = idxRe.exec(bodyCode)) !== null) {
     const name = im[1];
+    if (declaredInBody.has(name)) continue;
     if (/^_(px|py|pc)$/.test(name)) continue;
     if (/^(frame|W|H|BGSTEP|MAXF|FIXED_PARTICLE_N|STOP_AT_FRAMES|PIXEL_HUD|diag|smoothFps|lastPerfMs|nowMs|dtm|inst)$/.test(name)) continue;
     if (arrayVarNames && arrayVarNames.has(name)) continue;
@@ -644,6 +694,20 @@ function clcWhileBodyContainsNestedLoop(stmts: any[]): boolean {
  * .c，所以 import 在编译期解析：**相对源文件目录优先、cwd 兜底**（2026-11-16 与
  * 解释器统一），自动补 `.seed`，`seen` 做循环 import 检测与重复去重（同一模块只内联一次）。
  */
+/**
+ * **CLC 支持的内置命名模块**：`import math` / `import math as m`。
+ *
+ * CLC 是编译期内联，没有命名空间这一层；`math` 的成员（`sqrt` / `pow` / `sin` …）
+ * 在 CLC 里本来就是全局内置函数（见 `runtimeFuncNames`）。所以：
+ *   - `import math as m` → 由 `rewriteImportAliases` 把 `m.sqrt(x)` 重写成 `sqrt(x)`；
+ *   - `import math`（无别名）→ 模块名本身进别名集合，`math.sqrt(x)` 同样去前缀；
+ *   - Import 语句本身在 `expandImports` 里直接丢弃（不生成任何 C 代码）。
+ *
+ * 只列**确有等价内置**的模块：`http` / `parallel` / `gpu` 等 CLC 没有实现，
+ * 继续报 `module not found`，避免静默放过后生成一个未声明的调用。
+ */
+const CLC_BUILTIN_MODULES = new Set(['math']);
+
 function resolveImportPath(basePath: string | undefined, raw: string): string {
   let rel = raw;
   if (!rel.endsWith('.seed')) rel += '.seed';
@@ -677,6 +741,8 @@ export function expandImports(
       if (seen.has(resolved)) continue;
       seen.add(resolved);
       if (!fs.existsSync(resolved)) {
+        // 内置命名模块：编译期无命名空间层，直接消掉语句（别名重写在调用方完成）
+        if (CLC_BUILTIN_MODULES.has(stmt.module)) continue;
         throw new Error(`Import error: module not found: ${resolved}`);
       }
       const modProgram = parse(fs.readFileSync(resolved, 'utf-8'));
@@ -707,8 +773,13 @@ function collectImportAliases(node: any, into: Set<string>): void {
     for (const n of node) collectImportAliases(n, into);
     return;
   }
-  if (node.type === 'Import' && typeof node.alias === 'string' && node.alias) {
-    into.add(node.alias);
+  if (node.type === 'Import') {
+    if (typeof node.alias === 'string' && node.alias) {
+      into.add(node.alias);
+    } else if (typeof node.module === 'string' && CLC_BUILTIN_MODULES.has(node.module)) {
+      // 无别名的内置模块：`import math` 之后 `math.sqrt(x)` 也要去掉前缀
+      into.add(node.module);
+    }
   }
   for (const k of Object.keys(node)) {
     if (k === 'type' || k === 'line' || k === 'loc' || k === 'range') continue;
@@ -716,6 +787,15 @@ function collectImportAliases(node: any, into: Set<string>): void {
     if (v && typeof v === 'object') collectImportAliases(v, into);
   }
 }
+
+/**
+ * 内置模块的**常量成员** → 字面量。
+ *
+ * CLC 没有 `PI` / `E` 常量：`print(PI)` 会生成 `sl_PI` 并报未声明（实测）。
+ * 与其为一个常量去动运行时头文件，不如在别名重写阶段把 `math.pi` 折成
+ * 数字字面量 —— 编译期常量，零运行时成本，也不引入新的全局名。
+ */
+const CLC_MODULE_CONSTANTS: Record<string, number> = { pi: Math.PI, e: Math.E };
 
 function rewriteImportAliases(node: any, aliases: Set<string>): any {
   if (Array.isArray(node)) {
@@ -726,6 +806,9 @@ function rewriteImportAliases(node: any, aliases: Set<string>): any {
   if (node.type === 'Member' && !node.computed
       && node.object?.type === 'Identifier' && aliases.has(node.object.name)) {
     const prop = typeof node.property === 'string' ? node.property : (node.property?.name || '');
+    if (prop && Object.prototype.hasOwnProperty.call(CLC_MODULE_CONSTANTS, prop)) {
+      return { type: 'NumberLiteral', value: CLC_MODULE_CONSTANTS[prop], line: node.line } as any;
+    }
     if (prop) return { type: 'Identifier', name: prop, line: node.line } as any;
   }
   for (const k of Object.keys(node)) {
@@ -786,6 +869,19 @@ export function compileToC(source: string, options: any = {}): string {
    * 放在 `expandImports` 之后：被 import 进来的宏也要能展开。
    */
   program.statements = expandMacrosInProgram(program).statements;
+  /**
+   * **C 原生互操作声明收集**（2026-12-02）。
+   *
+   * 必须早于任何 `exprType` 调用：`cTypeFromTypeNode` 与原生函数签名都依赖
+   * 这张表，而 `exprType` 内部会读 `cNative`（TDZ 约束）。既有语料没有这些
+   * 节点时，`cNative` 为空，生成 C 逐字节不变。
+   */
+  const cNative: CNativeContext = createCNativeContext();
+  collectCNative(program.statements as any, cNative);
+  if (cNative.errors.length > 0) {
+    throw new ClcCompileError(cNative.errors.slice(0, 8));
+  }
+  (options as any).cLinkLibs = cNative.linkLibs.slice();
   /**
    * 与解释器 / VM 共享的上下文校验。`yield` 交给 CLC 自己的能力边界扫描
    * （它需要给出 `SL_NEED_CORO` 与协程写法提示），这里只拦 return / break / continue。
@@ -861,6 +957,87 @@ export function compileToC(source: string, options: any = {}): string {
     if (s && s.type === 'FunctionDef' && s.name && bodyHasYield(s.body)) coroFns.add(s.name);
   }
   /**
+   * **协程 `yield` 的静态类型**（`for v in gen()` 解箱循环变量的依据）。
+   *
+   * CLC 的 `for-in over coro` 每轮拿到的是 `SlValue`（`sl_coro_resume`），
+   * 循环变量必须落成某个具体 C 类型。此前统一生成
+   * `long long sl_v = sl_to_int(_cvv);` —— 于是 `yield "x"` **静默**变 0、
+   * `yield 1.5` 静默截成 1（实测：解释器/VM 输出 `x y 1.5 2.5`，CLC 输出
+   * `0 0 1 2`）。静默错值比编译报错更难发现。
+   *
+   * 推断分两级：字面量直接看语法（`TextLiteral` → `char*`、带小数的
+   * `NumberLiteral` → `double`）；非字面量（`yield lines[i]` / `yield buf`）
+   * 要等 `funcLocalVarTypes` 填好之后才能用 `exprType`，所以做成**惰性**求值，
+   * 首次用到该协程时再算并缓存。
+   */
+  const coroYieldTypes = new Map<string, string>();
+  const coroNodes = new Map<string, any>();
+  for (const s0 of (program.statements as any[])) {
+    const s: any = s0 && s0.type === 'Action' ? s0.target : s0;
+    if (s && s.type === 'FunctionDef' && s.name && coroFns.has(s.name)) coroNodes.set(s.name, s);
+  }
+  const YIELD_RANK_NAME: Record<number, string> = { 5: 'SlArray*', 4: 'SlMap*', 3: 'char*', 2: 'double', 1: 'long long' };
+  function coroYieldTypeOf(name: string): string {
+    if (coroYieldTypes.has(name)) return coroYieldTypes.get(name)!;
+    const fn = coroNodes.get(name);
+    let best = 0;
+    const rankLiteral = (n: any): number => {
+      if (!n || typeof n !== 'object') return 0;
+      if (n.type === 'TextLiteral') return 3;
+      if (n.type === 'NumberLiteral') {
+        const v = Number(n.value);
+        return Number.isFinite(v) && !Number.isInteger(v) ? 2 : 1;
+      }
+      if (n.type === 'BooleanLiteral') return 1;
+      if (n.type === 'ObjectLiteral' || n.type === 'Object') return 4;
+      if (n.type === 'ArrayLiteral' || n.type === 'Array') return 5;
+      return 0;
+    };
+    if (fn) {
+      const savedFn = currentFuncName;
+      /* `exprType` 依赖 `currentFuncName` 指向该协程，才能看到它自己的局部类型表。 */
+      currentFuncName = name;
+      try {
+        const walk = (n: any): void => {
+          if (!n || typeof n !== 'object' || best >= 5) return;
+          if (Array.isArray(n)) { for (const item of n) walk(item); return; }
+          const t = n.type;
+          if (t === 'Yield' || t === 'YieldExpression' || t === 'YieldStmt') {
+            const v = n.value !== undefined ? n.value : n.argument;
+            let r = rankLiteral(v);
+            if (r === 0 && v) {
+              let et = '';
+              try { et = exprType(v); } catch { et = ''; }
+              /* 只认明确答案：`exprType` 对无证据的表达式会给默认 `long long`，
+                 把它当真会把"不知道"伪装成"整数"（map 值曾被判成整数）。 */
+              if (et === 'char*') r = 3;
+              else if (et === 'double') r = 2;
+              else if (et === 'SlMap*') r = 4;
+              else if (et === 'SlArray*') r = 5;
+              else if (et === 'long long') r = 1;
+            }
+            best = Math.max(best, r);
+            return;
+          }
+          /* 嵌套函数体里的 yield 属于别的协程，不参与本函数推断。 */
+          if (t === 'FunctionDef' || t === 'CoroutineDef' || t === 'AsyncFunctionDef'
+              || t === 'FunctionExpression' || t === 'ArrowFunction' || t === 'Closure') return;
+          for (const k of Object.keys(n)) {
+            if (k === 'type' || k === 'line' || k === 'loc' || k === 'range') continue;
+            const v = n[k];
+            if (v && typeof v === 'object') walk(v);
+          }
+        };
+        walk(fn.body);
+      } finally {
+        currentFuncName = savedFn;
+      }
+    }
+    const out = YIELD_RANK_NAME[best] || '';
+    coroYieldTypes.set(name, out);
+    return out;
+  }
+  /**
    * **嵌套 `fn name(...) {...}` 脱糖为闭包变量赋值 `name = fn(...) {...}`。**
    *
    * 实现与语义说明见 `src/cli/clc_desugar.ts`。LSP 诊断复用同一个函数扫同一份
@@ -926,8 +1103,7 @@ export function compileToC(source: string, options: any = {}): string {
    * 不存在的类名（实测 scn_tuple_set：`Set.union` 里的 `other.items` 因此退化成
    * `sl_map_get(sl_other, "items", …)`）。
    */
-  function clsFromCName(cName: string): string | undefined {
-    if (classDefs.has(cName) && clsCName(cName) === `Sl${cName}`) return cName;
+  function clsFromCName(cName: string): string | undefined {    if (classDefs.has(cName) && clsCName(cName) === `Sl${cName}`) return cName;
     for (const cn of classDefs.keys()) {
       if (clsCName(cn) === cName) return cn;
     }
@@ -1286,6 +1462,39 @@ export function compileToC(source: string, options: any = {}): string {
    * 遇到函数/类定义就停，避免与函数内那条 pass 重复登记。
    */
   function scanTopLevelMemberChains(): void {
+    /**
+     * **类实例链豁免**（seed-three 前置探针 Q1/Q2）：
+     *   a = Node(1.5)
+     *   q = a.next.x
+     * 原先把 `a.next` 登记成 `SlMap*`（为动态映射链准备的兜底）。该提示在
+     * exprType 里排在 instanceVars / 类字段路径**之前**，类实例字段的真类型
+     * （struct 指针，如 `SlNode*`）永远到不了生成侧 —— `a.next.x` 生成
+     * `sl_map_get(sl_a->next, "x", …)`，SlNode* 实参塞给 SlMap* 形参
+     * → gcc 不兼容指针。字段若真是映射，exprType 会经类属性表给出 SlMap*，
+     * 映射语义不受影响；所以 base 命中类实例就跳过登记。
+     *
+     * 本函数跑在类注册（analyzeClassDef）之前，classDefs 还是空的，
+     * 所以在扫描前先对顶层语句做一遍轻量预收集：
+     *   - 类名 / 字段名 / extends 链（供判断，当前只按 base 命中豁免）；
+     *   - `X = Class(...)` 顶层初始化 → base 名。
+     */
+    const scanClassSuper = new Map<string, string | undefined>();
+    const scanTopClassInits = new Map<string, string>();
+    for (const st0 of program.statements) {
+      if (st0.type === 'ClassDef' || st0.type === 'Class') {
+        const cd0 = st0 as any;
+        if (cd0.name) scanClassSuper.set(cd0.name, cd0.superClass);
+        continue;
+      }
+      /** 顶层赋值语句是 Action 包装（target=Assignment），与 cStmt 的解包一致。 */
+      const stA = st0.type === 'Action' ? (st0 as any).target : st0;
+      const stv0 = (stA as any)?.value || (stA as any)?.right;
+      if ((stA?.type === 'Assignment' || stA?.type === 'Assign')
+          && stA.target?.type === 'Identifier' && stv0?.type === 'Call'
+          && typeof stv0.callee?.name === 'string' && scanClassSuper.has(stv0.callee.name)) {
+        scanTopClassInits.set(stA.target.name, stv0.callee.name);
+      }
+    }
     const visit = (n: any): void => {
       if (!n || typeof n !== 'object') return;
       if (n.type === 'FunctionDef' || n.type === 'ClassDef' || n.type === 'Class') return;
@@ -1293,7 +1502,9 @@ export function compileToC(source: string, options: any = {}): string {
         const key = memberChainKey(n.object);
         const base = memberChainBase(n.object);
         // 顶层扫描里 base 本来就是全局名，不需要 !topLocals.has(base) 那道护栏
-        if (key && base && !fieldTypeHints.has(key)) fieldTypeHints.set(key, 'SlMap*');
+        if (key && base && !fieldTypeHints.has(key) && !scanTopClassInits.has(base)) {
+          fieldTypeHints.set(key, 'SlMap*');
+        }
       }
       for (const k of Object.keys(n)) {
         if (k === 'type' || k === 'line' || k === 'loc' || k === 'range') continue;
@@ -1402,6 +1613,30 @@ export function compileToC(source: string, options: any = {}): string {
     return '';
   };
   /**
+   * `<instance>.<field>` 形态的字段名（`thisFieldNameOf` 的实例版，seed-three F4）。
+   * 基名是类实例（C 类型为类指针 `SlXxx*`）时返回字段名，供 classFieldElemTypes /
+   * classFieldMapValueTypes 按字段名查找——`mh.mat[0]` 此前查不到元素类型，
+   * 生成整数访问器 `sl_arr_get()`，浮点字段数组读取被截断。
+   * 键粒度与 thisFieldNameOf 相同（按字段名，跨类同名共享）。
+   */
+  const instanceFieldNameOf = (obj: any): string => {
+    if (obj?.type === 'Member' && !obj.computed && obj.object?.type === 'Identifier'
+        && obj.object.name !== 'this' && obj.object.name !== 'win32' && obj.object.name !== 'gpu') {
+      const bn = obj.object.name;
+      let ot = '';
+      try {
+        ot = varType(bn) || (typeof exprType === 'function' ? exprType(obj.object) : '');
+      } catch {
+        ot = '';
+      }
+      if (ot.startsWith('Sl') && ot.endsWith('*')
+          && ot !== 'SlArray*' && ot !== 'SlMap*' && ot !== 'SlValue') {
+        return typeof obj.property === 'string' ? obj.property : (obj.property?.name || '');
+      }
+    }
+    return '';
+  };
+  /**
    * `returnFieldsOf` 的缓存。
    *
    * **必须在这里（compileToC 顶部附近）声明**：`exprType` 在符号分析阶段
@@ -1440,6 +1675,8 @@ export function compileToC(source: string, options: any = {}): string {
      * 实测 `print(items[0])` 解释器得 `7-Zip`、CLC 原生得垃圾整数（指针低位）。
      */
     listDir: 'char*',
+    /* 二进制数据管线：`readF32(path)` 读 float32 文件，元素按 double 存放。 */
+    readF32: 'double',
     /**
      * `setToArray(s)` → `sl_set_toArray` 返回**装箱**元素的 `SlArray*`。
      * 种子里集合装的都是名字/关键字（字符串），元素类型按 `char*`。
@@ -1458,6 +1695,15 @@ export function compileToC(source: string, options: any = {}): string {
   };
   const funcParamTypes = new Map<string, string[]>();
   const funcReturnTypes = new Map<string, string>();
+  /**
+   * **函数是否返回某个顶层变量的别名**（2026-11-28）。
+   *
+   * SeedLang 的函数内赋值写穿全局（`x=1; fn f(){x=2}` → 全局 x 变 2），所以
+   * `fn cc() { counts = {}  return counts }` 返回的**就是全局 `sl_counts` 这个对象**。
+   * 调用点 `m2 = cc()` 把它绑到 `sl_m2` 时若不加 retain，两个变量共用一份引用计数，
+   * 出口各释放一次 → 双重释放（scn_string_advanced 0xC0000374）。
+   */
+  const funcReturnsGlobalAlias = new Map<string, string>();
   /**
    * **混合返回值被统一成 `char*` 的函数**（第七十九轮）。
    *
@@ -1521,6 +1767,29 @@ export function compileToC(source: string, options: any = {}): string {
   const funcParamNumericElemSuppress = new Map<string, Set<string>>();
   const classDefs = new Map<string, { properties: Map<string, string>; methods: Map<string, { params: string[]; returnType: string; isStatic?: boolean }>; superClass?: string }>();
   const instanceVars = new Map<string, string>();
+  /**
+   * **沿声明链解析接收者的类**（seed-three F3r）：`o.p.setX` 的接收者 `o.p`
+   * —— 逐环下钻：base 是 Identifier 查 instanceVars；环是类字段时查该类
+   * 属性表，字段类型是类实例指针就继续。完全按声明链走，不经过
+   * exprType 的启发式优先级链（字段名提示会把链中环污染成 SlMap*）。
+   */
+  function chainRecvClass(recv: any): string {
+    if (!recv) return '';
+    if (recv.type === 'Identifier') return instanceVars.get(recv.name) || '';
+    if (recv.type === 'Member' && !recv.computed) {
+      const baseCls = chainRecvClass(recv.object);
+      if (!baseCls) return '';
+      const bc = classDefs.get(baseCls);
+      if (!bc) return '';
+      const fld = typeof recv.property === 'string' ? recv.property : (recv.property?.name || '');
+      const ft = fld ? bc.properties.get(fld) : undefined;
+      if (ft && ft.startsWith('Sl') && ft.endsWith('*')
+          && ft !== 'SlArray*' && ft !== 'SlMap*' && ft !== 'SlSet*' && ft !== 'SlValue') {
+        return clsFromCName(ft) || '';
+      }
+    }
+    return '';
+  }
   const macroDefs = new Map<string, { params: string[]; hasReturn: boolean }>();
   const runtimeFuncNames = new Set(['abs','sqrt','floor','ceil','round','pow','min','max','sin','cos','tan','log','exp','clamp','asin','acos','atan','atan2','log2','log10','random','sort','reverse','indexOf','includes','join','sum','avg','upper','lower','trim','replace','substring','split','charAt','startsWith','endsWith','repeat','toString','str','num','int','float','toFloat','parseInt','parseFloat','type','typeof','keys','values','has','time','PI','E','range','rangeRev','find','findIndex','every','some','forEach','flat','fill','strIndexOf','strIncludes','strLen','concat','unique','slice','pop','shift','push','reserve','withCapacity','len','map','filter','reduce','print','printf','mapSet','mapGet','mapHas','mapDelete','mapKeys','mapValues','mapEntries','mapSize','mapClear','mapForEach','setAdd','setHas','setDelete','setSize','setToArray','setClear','setForEach','isString','isNumber','isMap','isArray']);
   const userFuncRenames = new Map<string, string>();
@@ -3745,7 +4014,27 @@ export function compileToC(source: string, options: any = {}): string {
     const ot = exprType(objNode);
     /* 动态值（`SlValue`）的字段读取：取映射成员。 */
     if (ot === 'SlValue') return `(${raw}).mval`;
+    /**
+     * **形参的声明类型也要参与判定**：`node` 是函数形参时，`exprType(node)`
+     * 可能被字段名证据推成 `SlMap*` / `char*`，但函数签名已经落成 `SlArray*`；
+     * 此时 `node.type` 仍生成裸 `sl_map_get(sl_node, ...)`，gcc 报
+     * incompatible pointer type（原生 AST 探针 ast_contains.seed 实测）。
+     * 数组没有非方法字段语义，按映射读取是唯一正确解释。
+     * 必须放在 `ot === 'SlMap*'` 之前：两份推断不一致时，声明才是生成的依据。
+     */
+    const objVarT = objNode?.type === 'Identifier' ? varType(objNode.name) : '';
+    if (objVarT === 'SlArray*' && propName && !CLC_ARRAY_METHOD_NAMES.has(propName)) {
+      return `(SlMap*)${raw}`;
+    }
     if (ot === 'SlMap*') return raw;
+    /**
+     * **R1 同源**：静态字段名访问时，对象即使被推成 SlArray* 也是映射
+     * （`node.type` / `t = node.type`）。不加强转会让 `sl_map_get` 拿到
+     * `SlArray*`，gcc 报 incompatible pointer type（ast_locals / ast_yield）。
+     */
+    if (ot === 'SlArray*' && propName && !CLC_ARRAY_METHOD_NAMES.has(propName)) {
+      return `(SlMap*)${raw}`;
+    }
     const objName = objNode?.type === 'Identifier' ? objNode.name : '';
     const hint = objName && propName ? fieldTypeHints.get(`${objName}_${propName}`) : undefined;
     // for-in 的迭代对象字段：字段本身是数组，说明它一定来自某个对象（=映射）的字段
@@ -3882,6 +4171,17 @@ export function compileToC(source: string, options: any = {}): string {
     let cur = n;
     while (cur && typeof cur === 'object' && cur.type === 'Member' && !cur.computed) cur = cur.object;
     return cur?.type === 'Identifier' ? (cur.name || '') : '';
+  }
+
+  /**
+   * `pop` / `shift` 取出的就是元素本身：元素是**指针类型**时必须按元素类型返回，
+   * 否则 `pop(字符串数组)` 会把 `char*` 当 `long long` 打印（实测输出 13 位数字）。
+   * 数值元素保持 `long long`（运行时 `sl_arr_get_raw` 对 F64 做整数转换，是既有语义）。
+   */
+  function containerElemTypeOf(arrExpr: any): string {
+    if (!arrExpr || arrExpr.type !== 'Identifier') return 'long long';
+    const et = arrayElemTypeOf(arrExpr.name);
+    return (et === 'char*' || et === 'SlArray*' || et === 'SlMap*') ? et : 'long long';
   }
 
   function exprType(expr: any): string {
@@ -4117,11 +4417,23 @@ export function compileToC(source: string, options: any = {}): string {
            * `this.<f>[k]`：类字段容器的元素/值类型（第六十四轮）。
            */
           if (expr.object?.type === 'Member' && !expr.object.computed) {
-            const f = thisFieldNameOf(expr.object);
+            const f = thisFieldNameOf(expr.object) || instanceFieldNameOf(expr.object);
             const ce = f ? classFieldElemTypes.get(f) : undefined;
             const cv = f ? classFieldMapValueTypes.get(f) : undefined;
             if (ce) return ce;
             if (cv) return cv;
+          }
+          /**
+           * `gr.g[0][0]`（内层访问）：字段是二维数组时内层元素类型继承
+           * classFieldElemElemTypes（seed-three Q6）。外层 `gr.g[0]` 已由上面的
+           * 类字段元素类型分支给出 SlArray*，这里只管内层那一环。
+           */
+          if (expr.object?.type === 'Member' && expr.object.computed) {
+            const fld2 = instanceFieldNameOf(expr.object.object) || thisFieldNameOf(expr.object.object);
+            if (fld2 && classFieldElemTypes.get(fld2) === 'SlArray*'
+                && classFieldElemElemTypes.has(fld2)) {
+              return classFieldElemElemTypes.get(fld2)!;
+            }
           }
           // 字符串下标：`s[i]` 的元素是单字符字符串（与 cExpr 的 charAt 生成对齐）。
           if (exprType(expr.object) === 'char*') return 'char*';
@@ -4137,6 +4449,23 @@ export function compileToC(source: string, options: any = {}): string {
           || (expr.object?.type === 'Member' ? memberChainKey(expr.object) : '')
           || '';
         const propName = typeof expr.property === 'string' ? expr.property : (expr.property?.name || '');
+        /**
+         * **链式 struct 字段访问的类型流转**（seed-three 前置探针 Q1/Q2）：
+         * `a.next.x` 的对象 `a.next` 是 Member，objName 走 memberChainKey
+         * （`a.next`）拿不到 instanceVars，一路落到映射兜底成 char 指针 / long long
+         * → `sl_q1 = sl_a->next->x` 声明成 long long，浮点在赋值处截断。
+         * 对象链的静态类型是类实例指针时，字段类型直接查该类属性表
+         * （多级链由 exprType(expr.object) 递归完成）。
+         */
+        if (expr.object?.type === 'Member' && propName) {
+          const otChain = exprType(expr.object);
+          if (otChain.startsWith('Sl') && otChain.endsWith('*')
+              && otChain !== 'SlArray*' && otChain !== 'SlMap*' && otChain !== 'SlValue') {
+            const chainCls = classDefs.get(clsFromCName(otChain) || '');
+            if (chainCls && chainCls.properties.has(propName)) return chainCls.properties.get(propName)!;
+            if (chainCls && chainCls.methods.has(propName)) return 'long long';
+          }
+        }
         /**
          * **静态字段**（`Singleton.instance`）：降级成的全局变量类型由
          * `staticFieldTypes` 给出（`= this` 的赋值 ⇒ 类指针）。
@@ -4335,6 +4664,14 @@ export function compileToC(source: string, options: any = {}): string {
          */
         const lt = exprType(expr.left);
         const rt = exprType(expr.right);
+        /* `[x] * N` 产出的是数组（见 cExpr 里的 ArrayLiteral 重复特判）。
+           少了这条，`POSTX = [0.0] * 4` 会把 POSTX 推成 long long，
+           赋值 SlArray* 时报 "integer from pointer without a cast"。 */
+        if (expr.operator === '*') {
+          const lArr = expr.left && expr.left.type === 'ArrayLiteral';
+          const rArr = expr.right && expr.right.type === 'ArrayLiteral';
+          if (lArr !== rArr && (lArr || rArr)) return 'SlArray*';
+        }
         /**
          * **动态值优先于字符串/数组判断**（与 `cExpr` 的生成顺序一致）。
          *
@@ -4371,8 +4708,28 @@ export function compileToC(source: string, options: any = {}): string {
       case 'FunctionCall': {
         const calleeObj = expr.callee;
         const name = calleeObj?.name || (typeof calleeObj === 'string' ? calleeObj : 'unknown');
+        if (cNative.externFns.has(name)) {
+          throw new ClcCompileError([`extern 函数 ${name} 只能在原生函数内调用（形参/返回值需标注 C 原生类型）`]);
+        }
+        const nativeFn = cNative.nativeFns.get(name);
+        if (nativeFn) {
+          const ct = nativeFn.returnType ? cNativeTypeOf(nativeFn.returnType, cNative) : null;
+          if (!ct || ct === 'void') return 'void';
+          if (ct === 'float' || ct === 'double') return 'double';
+          if (ct.endsWith('*')) return 'void*';
+          return 'long long';
+        }
         /* 协程工厂调用返回**协程句柄**（运行时 SlValue）。 */
         if (coroFns.has(name)) return 'SlValue';
+        /**
+         * **类构造调用返回类实例指针**（seed-three F6）：
+         * `Vec3(0.0 0.0 0.0)` / `Mesh(g m)` —— 此前 exprType 对构造调用落
+         * long long，`this.position = Vec3(...)` 的字段类型停在 long long，
+         * `blk.position.set(...)` 整条链降级成 map 读写
+         * （sl_map_set(SlVec3*, …) → gcc 不兼容指针）。cExpr 侧的构造生成
+         * `sl_${name}_new(...)` 本来就返回类指针，这里对齐。
+         */
+        if (classDefs.has(name)) return `${clsCName(name)}*`;
         /* 异步函数调用返回 Promise（运行时 SlValue）。 */
         if (asyncFns.has(name)) return 'SlValue';
         if (calleeObj?.type === 'Member') {
@@ -4474,6 +4831,16 @@ export function compileToC(source: string, options: any = {}): string {
           };
           if (Object.prototype.hasOwnProperty.call(mapMethods, methodProp)) return mapMethods[methodProp];
           if (Object.prototype.hasOwnProperty.call(stringMethods, methodProp)) return stringMethods[methodProp];
+          /**
+           * `pop` / `shift` / `find` 的返回类型取决于**元素类型**：字符串数组必须
+           * 返回 `char*`，否则调用点按 `long long` 打印/赋值（指针整数）。
+           * 必须放在 `arrayMethods` 表**之前**，否则表里的 `long long` 抢先生效。
+           */
+          if (methodProp === 'pop' || methodProp === 'shift') {
+            const et = containerElemTypeOf(calleeObj.object);
+            if (et === 'char*' || et === 'SlArray*' || et === 'SlMap*') return et;
+          }
+          if (methodProp === 'find' && containerElemTypeOf(calleeObj.object) === 'char*') return 'char*';
           if (Object.prototype.hasOwnProperty.call(arrayMethods, methodProp)) return arrayMethods[methodProp];
           /**
            * `win32.*` 内建的返回类型。
@@ -4622,21 +4989,39 @@ export function compileToC(source: string, options: any = {}): string {
         /* 设备常驻张量（OpenCL 训练闭环）：handle 是小整数，CE 返回标量 loss。 */
         if (name === 'gpuTensorTo') return 'SlArray*';
         if (name === 'gpuTensorCE') return 'double';
-        if (name === 'gpuTensorReady' || name === 'gpuTensorError' || name === 'gpuTensorFrom' || name === 'gpuTensorFree' ||
-            name === 'gpuTensorCEOff' || name === 'gpuTensorGather' ||
+        if (name === 'gpuTensorReady' || name === 'gpuTensorError' || name === 'gpuTensorStats' || name === 'gpuTensorFrom' || name === 'gpuTensorFree' ||
+            name === 'gpuTensorCEOff' || name === 'gpuTensorGather' || name === 'gpuTensorGatherIdx' || name === 'gpuTensorZeros' ||
+            name === 'gpuTensorAlloc' ||
             name === 'gpuTensorIm2Col' || name === 'gpuTensorCol2Im' ||
+            name === 'gpuTensorConv' || name === 'gpuTensorConvBwdW' ||
+            name === 'gpuTensorWinoWeight' || name === 'gpuTensorWinoIn' || name === 'gpuTensorWinoConv' ||
+            name === 'gpuTensorWinoDy' || name === 'gpuTensorWinoDw' || name === 'gpuTensorWinoDx' ||
             name === 'gpuTensorMaxpool' || name === 'gpuTensorMaxpoolBwd' ||
+            name === 'gpuTensorMaxpoolEx' || name === 'gpuTensorMaxpoolBwdEx' ||
             name === 'gpuTensorAvgpool' || name === 'gpuTensorAvgpoolBwd' ||
             name === 'gpuTensorDwConv' || name === 'gpuTensorDwConvBwdX' || name === 'gpuTensorDwConvBwdW' ||
             name === 'gpuTensorBlockTo' || name === 'gpuTensorBlockFrom' ||
             name === 'gpuTensorConvGroup' || name === 'gpuTensorConvGroupBwdW' || name === 'gpuTensorConvGroupBwdX' ||
             name === 'gpuTensorPermute' ||
             name === 'gpuTensorMatmul' || name === 'gpuTensorMatmulTN' || name === 'gpuTensorMatmulNT' ||
+            name === 'gpuTensorMatmulB' ||
             name === 'gpuTensorAddBias' || name === 'gpuTensorRelu' || name === 'gpuTensorReluBwd' ||
-            name === 'gpuTensorSumRows' || name === 'gpuTensorAdamW') return 'long long';
+            name === 'gpuTensorReluBwdBias' ||
+            name === 'gpuTensorSigmoid' || name === 'gpuTensorSigmoidBwd' ||
+            name === 'gpuTensorTanh' || name === 'gpuTensorTanhBwd' ||
+            name === 'gpuTensorMulInto' ||
+            name === 'gpuTensorScatterAdd' ||
+            name === 'gpuTensorSumRows' || name === 'gpuTensorAdamW' ||
+            name === 'gpuTensorAdd' || name === 'gpuTensorSub' || name === 'gpuTensorMul' ||
+            name === 'gpuTensorScale' || name === 'gpuTensorExp' || name === 'gpuTensorRowSum' ||
+            name === 'gpuTensorSoftmax' || name === 'gpuTensorSoftmaxBwd' ||
+            name === 'gpuTensorLayernorm' || name === 'gpuTensorLayernormBwd' ||
+            name === 'gpuTensorTranspose' || name === 'gpuTensorMulCols' || name === 'gpuTensorAddCols' ||
+            name === 'gpuTensorRope' ||
+            name === 'gpuTensorTransposeB' || name === 'gpuTensorAddMask' ||
+            name === 'gpuTensorSumBatch' || name === 'gpuTensorRepBatch') return 'long long';
         if (name === 'matDet') return 'double';
-        if (name === 'pop') return 'long long';
-        if (name === 'shift') return 'long long';
+        if (name === 'pop' || name === 'shift') return containerElemTypeOf((expr.arguments || expr.args || [])[0]);
         if (name === 'reverse') return 'SlArray*';
         if (name === 'sort') return 'SlArray*';
         if (name === 'indexOf') return 'long long';
@@ -4645,7 +5030,10 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'slice') return 'SlArray*';
         if (name === 'concat') return 'SlArray*';
         if (name === 'unique') return 'SlArray*';
-        if (name === 'find') return 'long long';
+        if (name === 'find') {
+          /* 字符串数组的 find 返回 char*（否则打印成指针整数），其余保持 long long。 */
+          return containerElemTypeOf((expr.arguments || expr.args || [])[0]) === 'char*' ? 'char*' : 'long long';
+        }
         if (name === 'findIndex') return 'long long';
         if (name === 'every') return 'long long';
         if (name === 'some') return 'long long';
@@ -4698,6 +5086,11 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'merge' && !userFuncNames.has('merge')) return 'SlMap*';
         if (name === 'sleep') return 'long long';
         if (name === 'readFile') return 'char*';
+        /* readFileBytes 返回 SlArray*（元素为装箱字节）。缺了这条，
+           `bytes = readFileBytes(p)` 退成 long long，`len(bytes)` /
+           `push(BODIES bytes)` 全部按整数处理（build_deck 原生输出 0 bytes）。 */
+        if (name === 'readFileBytes') return 'SlArray*';
+        if (name === 'readF32') return 'SlArray*';
         if (name === 'writeFile') return 'long long';
         if (name === 'fileExists' || name === 'exists') return 'long long';
         if (name === 'mkdir') return 'long long';
@@ -4799,7 +5192,11 @@ export function compileToC(source: string, options: any = {}): string {
       case 'UnaryExpr':
       case 'Unary':
         if (expr.operator === 'not' || expr.operator === '!') return 'bool';
-        if (expr.operator === '~') return 'long long';
+        if (expr.operator === '~') {
+          /* 动态值按 tag 取反，运行时返回 SlValue（sl_v_bitNot）。 */
+          if (exprType(expr.operand) === 'SlValue') return 'SlValue';
+          return 'long long';
+        }
         if (expr.operator === '-') {
           const ot = exprType(expr.operand);
           /* 非数值（字符串/容器/类指针）取负在解释器里是 NaN，落地成 double。 */
@@ -5009,6 +5406,17 @@ export function compileToC(source: string, options: any = {}): string {
    */
   const fieldDynamicAnywhere = new Set<string>();
   let fieldNumericAnywhereScanned = false;
+
+  /**
+   * **函数体内给顶层变量赋类实例 ⇒ 全局声明升级为该类指针**（seed-three Q8/F5）。
+   *
+   * `r0 = o`（regAdd 里）的顶层 `r0 = null` 只给得出 `long long`：
+   * 声明成 `long long sl_r0`，写入时指针被折成整数，读取时按 `(SlMap*)` 强转
+   * —— struct 实例被当映射访问（野指针读）。
+   * 表在这里**早声明**（varType 在分析期就会被调用，晚了会踩 TDZ），
+   * 扫描本体在形参类型定点迭代收敛后执行（见 scanGlobalStructAssigns）。
+   */
+  const globalStructAssignTypes = new Map<string, string>();
 
   /** 递归收集 this.<field> = <identifier> 形态里的 identifier 名 */
   function collectMemberAssignedParams(node: any): void {
@@ -5464,6 +5872,13 @@ export function compileToC(source: string, options: any = {}): string {
      * 规则都能覆盖。
      */
     const numericUse = new Set<string>();
+    const stringMethodUse = new Set<string>();
+    // 这些方法只接受字符串接收者；没有调用点证据时，也能安全修正未标注形参。
+    // indexOf/includes/lastIndexOf 同时支持数组，故意不纳入。
+    const STRING_RECEIVER_METHODS = new Set([
+      'upper', 'lower', 'trim', 'trimStart', 'trimEnd', 'replace', 'substring',
+      'split', 'charAt', 'startsWith', 'endsWith', 'repeat', 'padStart', 'padEnd',
+    ]);
     const NUMERIC_OPS = new Set(['-', '*', '/', '%', '**', '&', '|', '^', '<<', '>>',
       '<', '>', '<=', '>=']);
     const COMPOUND_NUMERIC_OPS = new Set(['-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=']);
@@ -5481,6 +5896,10 @@ export function compileToC(source: string, options: any = {}): string {
     };
     for (const s of stmts) {
       walkAst(s, (n: any) => {
+        if (n.type === 'Call' && n.callee?.type === 'Member' && !n.callee.computed
+            && STRING_RECEIVER_METHODS.has(n.callee.property) && isParam(n.callee.object)) {
+          stringMethodUse.add(n.callee.object.name);
+        }
         const op = String(n.operator ?? n.op ?? '');
         if (n.type === 'BinaryOp' && (NUMERIC_OPS.has(op) || op === '+')) {
           for (const side of ['left', 'right'] as const) {
@@ -5501,6 +5920,11 @@ export function compileToC(source: string, options: any = {}): string {
         }
       });
     }
+    // 字符串方法提供 receiver 类型证据，但算术/位运算等数值用法优先。
+    for (const name of stringMethodUse) {
+      if (!numericUse.has(name) && isInt(name)) setType(name, 'char*');
+    }
+
     /**
      * `this.<field> = <param>` 里字段是否被数值使用。
      *
@@ -5660,6 +6084,7 @@ export function compileToC(source: string, options: any = {}): string {
 
   function analyzeFunctionTypes(stmt: any) {
     if (stmt.type !== 'FunctionDef') return;
+    if (cNative.nativeFns.has(stmt.name)) return;
     const name = stmt.name;
     const params = stmt.params || [];
     const localInts = new Set<string>();
@@ -5958,11 +6383,23 @@ export function compileToC(source: string, options: any = {}): string {
            * （第六十四轮，见 `classFieldElemTypes` / `classFieldMapValueTypes`）。
            */
           if (expr.object?.type === 'Member' && !expr.object.computed) {
-            const f = thisFieldNameOf(expr.object);
+            const f = thisFieldNameOf(expr.object) || instanceFieldNameOf(expr.object);
             const ce = f ? classFieldElemTypes.get(f) : undefined;
             const cv = f ? classFieldMapValueTypes.get(f) : undefined;
             if (ce) return ce;
             if (cv) return cv;
+          }
+          /**
+           * `gr.g[0][0]`（内层访问）：字段是二维数组时内层元素类型继承
+           * classFieldElemElemTypes（seed-three Q6）。外层 `gr.g[0]` 已由上面的
+           * 类字段元素类型分支给出 SlArray*，这里只管内层那一环。
+           */
+          if (expr.object?.type === 'Member' && expr.object.computed) {
+            const fld2 = instanceFieldNameOf(expr.object.object) || thisFieldNameOf(expr.object.object);
+            if (fld2 && classFieldElemTypes.get(fld2) === 'SlArray*'
+                && classFieldElemElemTypes.has(fld2)) {
+              return classFieldElemElemTypes.get(fld2)!;
+            }
           }
           // 顶层容器的元素类型只有全局 exprType 看得到（见上面 Identifier 分支的说明）
           if (expr.object?.type === 'Identifier' && isTopLevelCapturedName(oname)) {
@@ -6072,8 +6509,19 @@ export function compileToC(source: string, options: any = {}): string {
           const sm = classDefs.get(calleeObj.object.name)!.methods.get(sProp);
           if (sm) return sm.returnType;
         }
+        if (calleeObj?.type === 'Member' && localExprType(calleeObj.object) === 'char*') {
+          const prop = typeof calleeObj.property === 'string' ? calleeObj.property : (calleeObj.property?.name || '');
+          const stringReturns: Record<string, string> = {
+            upper: 'char*', lower: 'char*', trim: 'char*', trimStart: 'char*', trimEnd: 'char*',
+            replace: 'char*', substring: 'char*', split: 'SlArray*', charAt: 'char*',
+            startsWith: 'long long', endsWith: 'long long', repeat: 'char*',
+            indexOf: 'long long', includes: 'long long', lastIndexOf: 'long long',
+            padStart: 'char*', padEnd: 'char*',
+          };
+          if (Object.prototype.hasOwnProperty.call(stringReturns, prop)) return stringReturns[prop];
+        }
         if (cname === 'len') return 'long long';
-        if (cname === 'charAt' || cname === 'substring' || cname === 'upper' || cname === 'lower' || cname === 'trim' || cname === 'replace' || cname === 'repeat' || cname === 'str' || cname === 'toString' || cname === 'strIndexOf' || cname === 'strIncludes' || cname === 'strLen') return 'char*';
+        if (cname === 'charAt' || cname === 'substring' || cname === 'upper' || cname === 'lower' || cname === 'trim' || cname === 'trimStart' || cname === 'trimEnd' || cname === 'replace' || cname === 'repeat' || cname === 'str' || cname === 'toString' || cname === 'strIndexOf' || cname === 'strIncludes' || cname === 'strLen') return 'char*';
         if (cname === 'split' || cname === 'filter' || cname === 'flat' || cname === 'fill' || cname === 'range' || cname === 'rangeRev' || cname === 'withCapacity') return 'SlArray*';
         /**
          * **`keys` / `values` 返回数组**（第四十六轮，与 exprType 的 2347 行对齐）。
@@ -6111,18 +6559,37 @@ export function compileToC(source: string, options: any = {}): string {
         if (cname === 'gpuUpload' || cname === 'gpuMatmulR' || cname === 'gpuFree') return 'long long';
         if (cname === 'gpuTensorTo') return 'SlArray*';
         if (cname === 'gpuTensorCE') return 'double';
-        if (cname === 'gpuTensorReady' || cname === 'gpuTensorError' || cname === 'gpuTensorFrom' || cname === 'gpuTensorFree' ||
-            cname === 'gpuTensorCEOff' || cname === 'gpuTensorGather' ||
+        if (cname === 'gpuTensorReady' || cname === 'gpuTensorError' || cname === 'gpuTensorStats' || cname === 'gpuTensorFrom' || cname === 'gpuTensorFree' ||
+            cname === 'gpuTensorCEOff' || cname === 'gpuTensorGather' || cname === 'gpuTensorGatherIdx' || cname === 'gpuTensorZeros' ||
+            cname === 'gpuTensorAlloc' ||
             cname === 'gpuTensorIm2Col' || cname === 'gpuTensorCol2Im' ||
+            cname === 'gpuTensorConv' || cname === 'gpuTensorConvBwdW' ||
+            cname === 'gpuTensorWinoWeight' || cname === 'gpuTensorWinoIn' || cname === 'gpuTensorWinoConv' ||
+            cname === 'gpuTensorWinoDy' || cname === 'gpuTensorWinoDw' || cname === 'gpuTensorWinoDx' ||
             cname === 'gpuTensorMaxpool' || cname === 'gpuTensorMaxpoolBwd' ||
+            cname === 'gpuTensorMaxpoolEx' || cname === 'gpuTensorMaxpoolBwdEx' ||
             cname === 'gpuTensorAvgpool' || cname === 'gpuTensorAvgpoolBwd' ||
             cname === 'gpuTensorDwConv' || cname === 'gpuTensorDwConvBwdX' || cname === 'gpuTensorDwConvBwdW' ||
             cname === 'gpuTensorBlockTo' || cname === 'gpuTensorBlockFrom' ||
             cname === 'gpuTensorConvGroup' || cname === 'gpuTensorConvGroupBwdW' || cname === 'gpuTensorConvGroupBwdX' ||
             cname === 'gpuTensorPermute' ||
             cname === 'gpuTensorMatmul' || cname === 'gpuTensorMatmulTN' || cname === 'gpuTensorMatmulNT' ||
+            cname === 'gpuTensorMatmulB' ||
             cname === 'gpuTensorAddBias' || cname === 'gpuTensorRelu' || cname === 'gpuTensorReluBwd' ||
-            cname === 'gpuTensorSumRows' || cname === 'gpuTensorAdamW') return 'long long';
+            cname === 'gpuTensorReluBwdBias' ||
+            cname === 'gpuTensorSigmoid' || cname === 'gpuTensorSigmoidBwd' ||
+            cname === 'gpuTensorTanh' || cname === 'gpuTensorTanhBwd' ||
+            cname === 'gpuTensorMulInto' ||
+            cname === 'gpuTensorScatterAdd' ||
+            cname === 'gpuTensorSumRows' || cname === 'gpuTensorAdamW' ||
+            cname === 'gpuTensorAdd' || cname === 'gpuTensorSub' || cname === 'gpuTensorMul' ||
+            cname === 'gpuTensorScale' || cname === 'gpuTensorExp' || cname === 'gpuTensorRowSum' ||
+            cname === 'gpuTensorSoftmax' || cname === 'gpuTensorSoftmaxBwd' ||
+            cname === 'gpuTensorLayernorm' || cname === 'gpuTensorLayernormBwd' ||
+            cname === 'gpuTensorTranspose' || cname === 'gpuTensorMulCols' || cname === 'gpuTensorAddCols' ||
+            cname === 'gpuTensorRope' ||
+            cname === 'gpuTensorTransposeB' || cname === 'gpuTensorAddMask' ||
+            cname === 'gpuTensorSumBatch' || cname === 'gpuTensorRepBatch') return 'long long';
         if (cname === 'matDet') return 'double';
         if (cname === 'reduce' || cname === 'sum') return 'long long';
         if (cname === 'avg') return 'double';
@@ -7549,7 +8016,18 @@ export function compileToC(source: string, options: any = {}): string {
       if (n.type === 'Member' && !n.computed && n.object?.type === 'Member' && !n.object.computed) {
         const key = memberChainKey(n.object);
         const base = memberChainBase(n.object);
-        if (key && base && !topLocals.has(base) && !fieldTypeHints.has(key)) fieldTypeHints.set(key, 'SlMap*');
+        /**
+         * 类实例 base 同样豁免（与 scanTopLevelMemberChains 同一缺陷，函数体内
+         * `g = a.next.x` 的 `a.next` 也会被钉成 SlMap*）。此 pass 跑在类注册之后，
+         * 直接查 instanceVars / 顶层初始化是否为类构造调用。
+         */
+        const baseInit = base ? topInitExprs.get(base) : undefined;
+        const baseIsClassInst = !!base && (instanceVars.has(base)
+          || (baseInit?.type === 'Call' && typeof baseInit.callee?.name === 'string'
+              && classDefs.has(baseInit.callee.name)));
+        if (key && base && !topLocals.has(base) && !fieldTypeHints.has(key) && !baseIsClassInst) {
+          fieldTypeHints.set(key, 'SlMap*');
+        }
       }
       if (n.type === 'BinaryExpr' || n.type === 'Binary' || n.type === 'BinaryOp') {
         const op = String(n.operator ?? '');
@@ -7738,6 +8216,31 @@ export function compileToC(source: string, options: any = {}): string {
           }
         };
         scanProp(stmt.body);
+        /**
+         * **反方向：`mapGet(...)` 的结果被成员访问 ⇒ 它是映射，不是整数。**
+         *
+         * 典型自举写法（`clc_cli_full.seed` 的 C-native 段）：
+         *   sdef = mapGet(gCNStructs name)
+         *   if sdef.fields … / push(sdef.fields f)
+         * 按默认 `long long` 生成 `sl_to_int(sl_map_get(...))`（map 恒得 0），
+         * 随后 `sdef.fields` 再 `(SlMap*)0` 解引用 —— 路径 C 直接 0xC0000005。
+         * 成员访问本身就说明值不是字符串/整数，这里升成完整的 `SlValue`。
+         */
+        const scanMemberUse = (n: any): void => {
+          if (!n || typeof n !== 'object') return;
+          if (n.type === 'FunctionDef' || n.type === 'ClassDef' || n.type === 'Class') return;
+          if (n.type === 'Member' && !n.computed && n.object?.type === 'Identifier'
+              && mapGetVars.has(n.object.name)) {
+            setType(n.object.name, 'SlValue');
+          }
+          for (const k of Object.keys(n)) {
+            if (k === 'type' || k === 'line' || k === 'loc' || k === 'range') continue;
+            const ch = n[k];
+            if (Array.isArray(ch)) ch.forEach(scanMemberUse);
+            else if (ch && typeof ch === 'object') scanMemberUse(ch);
+          }
+        };
+        scanMemberUse(stmt.body);
       }
     }
 
@@ -7835,6 +8338,20 @@ export function compileToC(source: string, options: any = {}): string {
               setType(t.name, et);
               /** `localVarTypes` 在 6374-6382 已经根据集合定稿，这里同步覆盖。 */
               localVarTypes.set(t.name, et);
+            } else if ((localVarTypes.get(v.object.name) === 'char*' || exprType(v.object) === 'char*')
+                       && (curT === undefined || curT === 'long long')) {
+              /**
+               * **字符串下标**（2026-11-28，三端一致性）：`let _cv = _cb[_ci]`，
+               * `_cb` 是字符串时结果是一个字符的 `char*`。原先这里只认数组元素，
+               * `_cv` 落 `long long`；赋值处却按 codegen 的判据生成
+               * `sl_str_charAt(...)`（char*）→ 指针被塞进整数 → 运行期访问违例
+               * （examples/seed_pptx：解释器正常，CLC 产物 0xC0000005）。
+               *
+               * 判据用**对象名在本函数局部表里的类型**，不调 `exprType`
+               * （那正是时机不可靠的来源）。
+               */
+              setType(t.name, 'char*');
+              localVarTypes.set(t.name, 'char*');
             }
           }
         }
@@ -7873,9 +8390,6 @@ export function compileToC(source: string, options: any = {}): string {
       };
       stmt.body.forEach(markAwaitAssign);
     }
-    funcLocalVarTypes.set(name, localVarTypes);
-    funcLocalArrayElemTypes.set(name, new Map(localArrayElementTypes));
-
     let returnType = 'long long';
     for (const s of stmt.body) {
       if ((s.type === 'Return' || s.type === 'ReturnStatement') && s.value) {
@@ -7883,6 +8397,52 @@ export function compileToC(source: string, options: any = {}): string {
         if (et !== 'long long') { returnType = et; break; }
       }
     }
+
+    /**
+     * **返回类型冲突检测：`char*` 与容器混用 ⇒ 降级 `SlValue`**（2026-11-29）。
+     *
+     * 上面那段只取**第一个**非 `long long` 的 `return` 类型。`examples/seed_pptx` 的
+     * `asBytes(_ax)` 是典型翻车形态：
+     *
+     * ```seed
+     * fn asBytes(_ax) {
+     *   if type(_ax) == "string" { return utf8Bytes(_ax) }   // SlArray*
+     *   return _ax                                           // char*
+     * }
+     * ```
+     *
+     * 顶层只看到 `return _ax` ⇒ 返回类型 `char*`，于是容器分支被强行
+     * `return (char*)(sl_utf8Bytes(...))`；调用点 `push(datas b)` 按字符串装箱
+     * `SL_BOX_STR(strdup(sl_b))`，而读端按 `.aval` 解箱 —— 拿到一个字符串指针的
+     * `aval` 字段（垃圾）当数组下标，运行期 0xC0000005。
+     *
+     * 这类"同一个函数既交容器又交字符串"的语义只有动态值能表达，降级 `SlValue`
+     * 后 `sl_v_*` 与 boxed 路径都能正确处理。仅处理这一种冲突组合，
+     * 不动其它已有结论。
+     */
+    if (returnType === 'char*') {
+      const isCont = (t: string): boolean => t === 'SlArray*' || t === 'SlMap*' || t === 'SlSet*';
+      let hasCont = false;
+      const scanCont = (n: any): void => {
+        if (hasCont || !n || typeof n !== 'object') return;
+        if (Array.isArray(n)) { n.forEach(scanCont); return; }
+        if (n.type === 'Function' || n.type === 'Arrow' || n.type === 'ArrowFunction' || n.type === 'FunctionDef') return;
+        if ((n.type === 'Return' || n.type === 'ReturnStatement') && n.value) {
+          if (isCont(localExprType(n.value))) hasCont = true;
+          return;
+        }
+        for (const k of Object.keys(n)) {
+          if (k === 'type' || k === 'line' || k === 'loc' || k === 'range') continue;
+          const v = (n as any)[k];
+          if (v && typeof v === 'object') scanCont(v);
+        }
+      };
+      stmt.body.forEach(scanCont);
+      if (hasCont) returnType = 'SlValue';
+    }
+    funcLocalVarTypes.set(name, localVarTypes);
+    funcLocalArrayElemTypes.set(name, new Map(localArrayElementTypes));
+
     /**
      * **顶层扫描看不到的 `return` —— 递归兜底。**
      *
@@ -8000,6 +8560,14 @@ export function compileToC(source: string, options: any = {}): string {
       }
     }
     funcReturnTypes.set(name, returnType);
+    /* 记录"return 的是顶层变量"——调用点据此补 retain（见 funcReturnsGlobalAlias 注释）。 */
+    for (const s of stmt.body) {
+      if ((s.type === 'Return' || s.type === 'ReturnStatement') && s.value) {
+        const e: any = s.value;
+        if (e.type === 'Identifier' && trueTopVars.has(e.name)) { funcReturnsGlobalAlias.set(name, e.name); break; }
+        if (e.type === 'Identifier' && funcLocalVarTypes.get(name)?.has(e.name) === false) { /* 非顶层，忽略 */ }
+      }
+    }
     if (returnType === 'SlArray*') {
       for (const s of stmt.body) {
         if ((s.type === 'Return' || s.type === 'ReturnStatement') && s.value) {
@@ -8322,6 +8890,7 @@ export function compileToC(source: string, options: any = {}): string {
     const fnParams = new Map<string, string[]>();
     for (const s of stmts) {
       if (s.type === 'FunctionDef' && s.name) {
+        if (cNative.nativeFns.has(s.name)) continue;
         fnParams.set(s.name, (s.params || []).map((p: any) => (typeof p === 'string' ? p : p.name)));
       }
     }
@@ -8377,6 +8946,43 @@ export function compileToC(source: string, options: any = {}): string {
       // `charAt(...)` / `substring(...)` 之类本身返回 char*
       const t = exprType(expr);
       return t && t !== 'long long' ? t : null;
+    }
+
+    /** 形参被明确要求 char* 的内置（codePointAt / charAt 等）直接读取 —— 静态 char* 的真实用法。 */
+    function paramHasCharBuiltinUse(fnName: string, pname: string): boolean {
+      const stmt = program.statements.find(
+        (s: any) => s.type === 'FunctionDef' && s.name === fnName,
+      ) as any;
+      if (!stmt) return false;
+      let hit = false;
+      const charBuiltins = new Set(['codePointAt', 'charAt', 'substring', 'strlen', 'strToInt']);
+      walkAst(stmt.body, (n: any) => {
+        if (hit) return;
+        if ((n.type === 'Call' || n.type === 'FunctionCall') && n.callee?.type === 'Identifier'
+            && charBuiltins.has(n.callee.name)) {
+          const a = (n.arguments || n.args || [])[0];
+          if (a?.type === 'Identifier' && a.name === pname) hit = true;
+        }
+      });
+      return hit;
+    }
+
+    /** 形参在函数体里被 `type(x)` / `typeof(x)` 判别过 —— 动态类型的明确信号。 */
+    function paramUsesTypeDiscriminant(fnName: string, pname: string): boolean {
+      const stmt = program.statements.find(
+        (s: any) => s.type === 'FunctionDef' && s.name === fnName,
+      ) as any;
+      if (!stmt) return false;
+      let hit = false;
+      walkAst(stmt.body, (n: any) => {
+        if (hit) return;
+        if ((n.type === 'Call' || n.type === 'FunctionCall') && n.callee?.type === 'Identifier'
+            && (n.callee.name === 'type' || n.callee.name === 'typeof')) {
+          const a = (n.arguments || n.args || [])[0];
+          if (a?.type === 'Identifier' && a.name === pname) hit = true;
+        }
+      });
+      return hit;
     }
 
     let calls: Array<{ fn: string; params: string[]; args: any[]; caller: string }> = [];
@@ -8526,7 +9132,17 @@ export function compileToC(source: string, options: any = {}): string {
          */
         if (conflicted.get(fn)!.has(i)) {
           const ev = evidence.get(fn)![i];
-          if (ev.has('char*') && ev.size > 1) ts[i] = 'SlValue';
+          if (ev.has('char*') && ev.size > 1) {
+            /**
+             * `char*` + `SlValue` 的两路冲突不需要把形参升成 SlValue：静态
+             * char* 结论是函数体的真实用法（如 `utf8Bytes` 里的 `codePointAt`），
+             * 动态实参在调用点由 `unboxFromSlValue` 解箱即可。升成 SlValue 反而
+             * 让函数体把 SlValue 直接喂给只认 char* 的内置，生成 C 编译不过。
+             */
+            const onlyDyn = ev.size === 2 && (ev.has('SlValue') || ev.has('SlArray*')) && ts[i] === 'char*';
+            const charBuiltin = ts[i] === 'char*' && paramHasCharBuiltinUse(fn, ps[i]);
+            if (!onlyDyn && !charBuiltin) ts[i] = 'SlValue';
+          }
           continue;
         }
         if (!t) continue;
@@ -8551,6 +9167,16 @@ export function compileToC(source: string, options: any = {}): string {
              */
             || (t === 'char*' && ts[i] === 'SlArray*')) {
           ts[i] = t;
+        } else if ((t === 'SlArray*' || t === 'SlValue') && ts[i] === 'char*'
+                   && paramUsesTypeDiscriminant(fn, ps[i])) {
+          /**
+           * **动态值形参**：函数体用 `type(x)` 判别类型（说明它本就接受多种
+           * 类型），却被函数体推断钉成 `char*`。调用点给出容器时若维持 char*，
+           * 会把容器指针强转成字符串，并连锁污染下游（实测 `asBytes(bb)` 的
+           * bb 是字节数组 ⇒ `utf8Bytes` 的形参被误推成 SlValue，生成 C 编译失败）。
+           * 这类形参只能由 SlValue 表达，降级后字符串/容器两路都能正确装箱。
+           */
+          ts[i] = 'SlValue';
         }
       }
     }
@@ -8654,6 +9280,35 @@ export function compileToC(source: string, options: any = {}): string {
 
   function inferArrayElemTypesFromPush(stmts: any[]) {
     /**
+     * 顶层函数名 -> 形参名（按声明顺序）。
+     *
+     * 用于把"当前函数里的这个标识符"与全局按名表区分开：`arrayElementTypes`
+     * 是**按名字全程序共享**的，`fn zeros() { let a = [] … }` 会让别处的
+     * `ARR[i] = a` 把 ARR 的元素类型误记成 `SlArray*`（实测生成 `.aval` 解箱，
+     * 数值被当指针）。拿到形参名后，这类 RHS 直接按形参自己的类型落地。
+     */
+    const fnParamNames = new Map<string, string[]>();
+    for (const s of stmts) {
+      if (s.type === 'FunctionDef' && s.name) {
+        fnParamNames.set(s.name, (s.params || []).map((p: any) => (typeof p === 'string' ? p : p.name)));
+      }
+    }
+    /** 当前函数作用域内（局部量或形参）该标识符的类型；查不到返回 undefined。 */
+    const scopedTypeOf = (valExpr: any, currentFn?: string): string | undefined => {
+      if (!currentFn || valExpr?.type !== 'Identifier') return undefined;
+      const lt = funcLocalVarTypes.get(currentFn)?.get(valExpr.name);
+      if (lt) return lt;
+      const ps = fnParamNames.get(currentFn);
+      if (ps) {
+        const idx = ps.indexOf(valExpr.name);
+        if (idx >= 0) {
+          const ts = funcParamTypes.get(currentFn);
+          return (ts && ts[idx]) || 'long long';
+        }
+      }
+      return undefined;
+    };
+    /**
      * 登记/细化元素类型。
      *
      * 允许把"无信息的默认值 `long long`"细化为具体类型：本函数会被**调用两次**
@@ -8669,6 +9324,20 @@ export function compileToC(source: string, options: any = {}): string {
       const cur = arrayElementTypes.get(arrName);
       if (cur === undefined || (cur === 'long long' && valType !== 'long long')) {
         arrayElementTypes.set(arrName, valType);
+        return;
+      }
+      /**
+       * **同一数组 push 了容器和字符串 ⇒ 异构数组，元素升级为 SlValue**（11-29）。
+       * `build_deck` 的 `BODIES` 混装字符串部件与 `readFileBytes` 的字节数组，
+       * 旧 `refine` 只记第一次 push 的 `SlArray*`：`bodies[i]` 按数组取 `.aval`，
+       * 字符串元素被当成 SlArray* 读，len 拿到字符串前 4 字节（实测 539111470）
+       * → CRC 阶段 0xC0000005。静态类型无法二选一，只能按动态值走。
+       */
+      if (cur !== valType && cur !== 'SlValue' && valType !== 'SlValue') {
+        const isCont = (t: string) => t === 'SlArray*' || t === 'SlMap*' || t === 'SlSet*';
+        if ((isCont(cur) && valType === 'char*') || (cur === 'char*' && isCont(valType))) {
+          arrayElementTypes.set(arrName, 'SlValue');
+        }
       }
     };
     /**
@@ -8693,7 +9362,7 @@ export function compileToC(source: string, options: any = {}): string {
         const localT = funcLocalVarTypes.get(currentFn)?.get(valExpr.name);
         if (localT) return localT;
       }
-      return exprType(valExpr);
+      return scopedTypeOf(valExpr, currentFn) || exprType(valExpr);
     };
     function visit(node: any, currentFn?: string) {
       if (!node || typeof node !== 'object') return;
@@ -8730,7 +9399,8 @@ export function compileToC(source: string, options: any = {}): string {
         const v = node.value || node.right;
         if (t?.type === 'Member' && t.computed && t.object?.type === 'Identifier') {
           const arrName = t.object.name;
-          if (v) refine(arrName, exprType(v));
+          // 当前函数作用域内的 RHS（局部量/形参）优先，避免被同名全局数组污染
+          if (v) refine(arrName, scopedTypeOf(v, currentFn) || exprType(v));
         }
         if (t?.type === 'Identifier' && v) {
           const targetName = t.name;
@@ -8832,6 +9502,23 @@ export function compileToC(source: string, options: any = {}): string {
         return 'long long';
       }
 
+      /**
+       * **形参标注是纯库文件里唯一的类型来源**（`init(m: Material)`）。
+       *
+       * 字段类型常规路径靠构造调用点的实参反推；库文件（`import "seedthree"`）
+       * 自己没有任何调用点，`this.m` 就停在 long long，`this.m.colorCode()`
+       * 生成 `sl_unknown()` —— gcc 报 implicit declaration。解析器现在把标注
+       * 按**下标对齐**保留下来（以前是读掉丢弃），这里落到形参表；
+       * 字段由末尾的「形参 → 字段」回填拿到同一类型。
+       */
+      const declaredMethodParamTypes = (method as any).paramTypes || [];
+      if (declaredMethodParamTypes.length > 0) {
+        mParams.forEach((p: string, i: number) => {
+          const ct = cTypeFromTypeNode(declaredMethodParamTypes[i]);
+          if (ct) mSetType(p, ct);
+        });
+      }
+
       /** 方法体内表达式的"已定类型"（只认廉价形态，避免 exprType 的性能开销）。 */
       function mValType(v: any): string {
         if (!v) return 'long long';
@@ -8840,7 +9527,13 @@ export function compileToC(source: string, options: any = {}): string {
         if (vt === 'ArrayLiteral') return 'SlArray*';
         if (vt === 'ObjectLiteral' || vt === 'Object') return 'SlMap*';
         if (vt === 'NumberLiteral' || vt === 'Number') {
-          return String(v.value ?? '').includes('.') ? 'double' : 'long long';
+          /**
+           * **浮点判定要看 raw 文本**（seed-three probe6）：`String(0.0)` 在 JS 里
+           * 是 `"0"`——小数点丢了，`s = 0.0` 被当成整数，方法局部声明成
+           * `long long`，`s += this.v`（double）在累加处截断。顶层路径用的
+           * `numberLiteralIsDouble` 查 `raw`，这里对齐同一判据。
+           */
+          return numberLiteralIsDouble(v) ? 'double' : 'long long';
         }
         if (vt === 'Identifier' && v.name) return mGetType(v.name);
         if (vt === 'BooleanLiteral' || vt === 'Boolean'
@@ -9246,6 +9939,34 @@ export function compileToC(source: string, options: any = {}): string {
 
       funcParamTypes.set(methodFuncName, paramTypes);
       funcLocalVarTypes.set(methodFuncName, methodLocalVarTypes);
+
+      /**
+       * **方法局部类型的单调细化**（seed-three probe6/L1）。
+       *
+       * 上面的收集 pass 是**单遍**的：`s = 0.0`（double）随后 `s = s + this.v`
+       * —— 第二个赋值走 exprType 时本函数局部表还没写入（9576 才 set），
+       * `s` 落 long long **覆盖**了前面的 double，局部声明成 `long long`，
+       * `s += sl_arr_get_dbl(...)` 在累加处静默截断。
+       * 顶层函数有 4 轮定点迭代兜着，方法没有 —— 这里表已可见，做一遍
+       * **只升不降**的重扫：exprType 给出 double 时把 long long 局部升级
+       * （不降级，不推翻数组/字符串等更具体结论）。
+       */
+      {
+        walkAst(method.body, (n: any) => {
+          if (n.type !== 'Assignment' && n.type !== 'Assign') return;
+          const t0 = n.target || n.left;
+          const v0 = n.value || n.right;
+          if (t0?.type !== 'Identifier' || !t0.name || mParams.includes(t0.name)) return;
+          if (methodLocalVarTypes.get(t0.name) !== 'long long') return;
+          const et0 = v0 ? exprType(v0) : '';
+          if (et0 === 'double') {
+            methodLocalVarTypes.set(t0.name, 'double');
+            localFloats2.add(t0.name);
+            localInts2.delete(t0.name);
+          }
+        });
+        funcLocalVarTypes.set(methodFuncName, methodLocalVarTypes);
+      }
 
       /**
        * **方法返回类型要用方法自己的符号表来判**。
@@ -9684,6 +10405,51 @@ export function compileToC(source: string, options: any = {}): string {
       }
     }
   }
+
+  /**
+   * **`this.<f> = <数组字面量>` ⇒ 字段元素类型登记**（seed-three Q6/Q7/P5）。
+   *
+   * 构造器里的 `this.h = [0.5 1.5 2.5]` / `this.g = [[1.5 2.5] [3.5 4.5]]`
+   * 没有任何登记点：写入侧生成 `sl_arr_set_dbl` 是对的（setMat 探针），
+   * 读取侧却查不到元素类型 → `sl_arr_get()`（整数访问器）→ 浮点截断。
+   * 这里对类方法体内的字段数组字面量统一登记（含二维内层）。
+   * 键粒度沿用 classFieldElemTypes 的「按字段名」。
+   */
+  function scanClassFieldArrayLiterals(): void {
+    walkAst(program, (n: any) => {
+      if (n.type !== 'Assignment' && n.type !== 'Assign') return;
+      const t = n.target || n.left;
+      const v = n.value || n.right;
+      if (!t || t.type !== 'Member' || t.computed) return;
+      if (t.object?.type !== 'Identifier' || t.object.name !== 'this') return;
+      const fld = typeof t.property === 'string' ? t.property : (t.property?.name || '');
+      if (!fld || !v) return;
+      if (v.type === 'ArrayLiteral') {
+        const els = v.elements || [];
+        if (els.length === 0) return;
+        const el0T = exprType(els[0]);
+        if (!el0T || el0T === 'long long') return;
+        if (!classFieldElemTypes.has(fld)) classFieldElemTypes.set(fld, el0T);
+        if (el0T === 'SlArray*' && els[0].type === 'ArrayLiteral') {
+          const innerEls = els[0].elements || [];
+          if (innerEls.length > 0) {
+            const inT = exprType(innerEls[0]);
+            if (inT && inT !== 'long long' && !classFieldElemElemTypes.has(fld)) {
+              classFieldElemElemTypes.set(fld, inT);
+            }
+          }
+        }
+        return;
+      }
+      if (v.type === 'Identifier') {
+        const elemT = arrayElementTypes.get(v.name);
+        if (elemT && elemT !== 'long long' && !classFieldElemTypes.has(fld)) {
+          classFieldElemTypes.set(fld, elemT);
+        }
+      }
+    });
+  }
+  scanClassFieldArrayLiterals();
 
   function inferClassParamTypesFromExpr(expr: any) {
     if (!expr || typeof expr !== 'object') return;
@@ -10308,6 +11074,9 @@ export function compileToC(source: string, options: any = {}): string {
     strIndexOf: ['char*', null], strIncludes: ['char*', null], strLen: ['char*'],
     strLastIndexOf: ['char*', null], padStart: ['char*', null], padEnd: ['char*', null],
     codePointAt: ['char*', null], trim: ['char*'], upper: ['char*'], lower: ['char*'],
+    trimStart: ['char*'], trimEnd: ['char*'],
+    readFile: ['char*'], writeFile: ['char*', 'char*'],
+    readFileBytes: ['char*'], writeFileBytes: ['char*', 'SlArray*'],
     replace: ['char*', null, null], replaceAll: ['char*', null, null],
     // 注意：`indexOf` / `includes` / `concat` / `toString` / `str` 既可能作用于字符串
     // 也可能作用于数组，这里不表态，避免猜错方向。
@@ -10329,6 +11098,8 @@ export function compileToC(source: string, options: any = {}): string {
     trim: 'char*', replace: 'char*', repeat: 'char*', replaceAll: 'char*',
     padStart: 'char*', padEnd: 'char*', trimStart: 'char*', trimEnd: 'char*',
     toLower: 'char*', toUpper: 'char*', str: 'char*',
+    readFile: 'char*', readFileBytes: 'SlArray*', readF32: 'SlArray*',
+    writeFile: 'long long', writeFileBytes: 'long long',
     split: 'SlArray*', filter: 'SlArray*', flat: 'SlArray*', fill: 'SlArray*',
     range: 'SlArray*', rangeRev: 'SlArray*', withCapacity: 'SlArray*',
     mapKeys: 'SlArray*', mapValues: 'SlArray*', mapEntries: 'SlArray*',
@@ -10401,6 +11172,39 @@ export function compileToC(source: string, options: any = {}): string {
    * 后者的结论取决于前者的**返回类型**，而前者可能定义在后面。跑单趟必然漏。
    * 这里跑若干轮直到 `funcReturnTypes` 不再变化（符号集合很小，2–3 轮即收敛）。
    */
+  /**
+   * **分支内首次赋值的类实例注册 instanceVars（提前版）**（seed-three F6b）。
+   *
+   * `while ... { ob = Mesh(...) ... push(orbs ob) }` —— collectLocalVars 对
+   * 分支内首次赋值不记 initExpr，元素类型推断（inferArrayElemTypesFromPush）
+   * 沿 `push(orbs ob)` 查 ob 的类型时拿不到 Mesh。必须在**首次元素推断之前**
+   * 把"RHS=类构造调用"的名字注册进 instanceVars，后续
+   * `ob = orbs[i]` / `ob.position.set(...)` 才能整条链拿到 SlMesh*。
+   * 只注册 instanceVars 没有的名字（不覆盖更精确的结论）。
+   */
+  {
+    const scanInstAssignEarly = (node: any): void => {
+      if (!node || typeof node !== 'object') return;
+      if (node.type === 'FunctionDef' || node.type === 'ClassDef' || node.type === 'Class') return;
+      if (node.type === 'Assignment' || node.type === 'Assign') {
+        const t = node.target || node.left;
+        const v = node.value || node.right;
+        if (t?.type === 'Identifier' && t.name && v
+            && (v.type === 'Call' || v.type === 'FunctionCall')
+            && typeof v.callee?.name === 'string' && classDefs.has(v.callee.name)
+            && !instanceVars.has(t.name)) {
+          instanceVars.set(t.name, v.callee.name);
+        }
+      }
+      for (const k of Object.keys(node)) {
+        if (k === 'type' || k === 'line' || k === 'loc' || k === 'range') continue;
+        const ch = (node as any)[k];
+        if (Array.isArray(ch)) ch.forEach(scanInstAssignEarly);
+        else if (ch && typeof ch === 'object') scanInstAssignEarly(ch);
+      }
+    };
+    scanInstAssignEarly(program.statements);
+  }
   inferArrayElemTypesFromPush(program.statements);
 
   /**
@@ -10539,6 +11343,13 @@ export function compileToC(source: string, options: any = {}): string {
     else if (et0 === 'SlSet*') setVars.add(v);
     else if (et0 === 'double') floatVars.add(v);
   }
+
+  /**
+   * 原生函数声明在这里已经收集完成（见 `expandMacrosInProgram` 之后的块），
+   * 这里只保留两个输出缓冲。
+   */
+  const cNativeProtos: string[] = [];
+  const cNativeFuncs: string[] = [];
 
   const MAX_ANALYZE_ROUNDS = 4;
   for (let round = 0; round < MAX_ANALYZE_ROUNDS; round++) {
@@ -11235,6 +12046,17 @@ export function compileToC(source: string, options: any = {}): string {
           const el0 = exprType(els[0]);
           if (el0) arrayElementTypes.set(name, el0);
         }
+      } else if (v && (v.type === 'Call' || v.type === 'FunctionCall')) {
+        /**
+         * 分支内 `let segs = split(...)`：这里没有 initExpr（collectLocalVars 的
+         * 设计），全靠本函数登记类型。只标 arrayVars 不够 —— `segs[i]` 会按
+         * 整数访问器 `sl_arr_get` 读（应该是 `sl_arr_getval().sval`），
+         * 于是 `base = segs[len-1]` 变 0（build_deck 的 media 名字/字节全 0）。
+         * 内置返回数组的元素类型表在此复用。
+         */
+        const cn = v.callee?.name || (typeof v.callee === 'string' ? v.callee : '');
+        const be = cn ? BUILTIN_ARRAY_ELEM_TYPES[cn] : undefined;
+        if (be) arrayElementTypes.set(name, be);
       }
     }
     else if (et === 'SlMap*') objectVars.add(name);
@@ -11411,8 +12233,150 @@ export function compileToC(source: string, options: any = {}): string {
    */
   inferArrayElemTypesFromPush(program.statements);
 
+  /**
+   * **顶层数组元素类型全部落地后，把调用点结论回流到函数体分析**（2026-11-29）。
+   *
+   * `inferArrayElemTypesFromPush` 最后一次调用才把分支内首次 push 的
+   * `BODIES` 元素类型从 `long long` 细化成 `SlArray*`；而 `analyzeFunctionTypes`
+   * 早在定点循环（10682 附近）就跑完了，之后虽有一次调用点推断，却没人再把
+   * 新结论带进函数体。于是
+   *   fn buildPptx(names bodies out) { bb = bodies[i] ... }
+   *   BODIES = [] ... push(BODIES bytes) ... buildPptx(... BODIES ...)
+   * 的 `bb` 停在 `long long`：生成的 C 把字节数组指针 `sl_itoa` 成字符串再
+   * 当数据用，zip 只剩 3535 字节（解释器 1777913，实测 zip_probe 路径）。
+   *
+   * 这里在元素类型最终稳定后重跑「调用点推断 → 受影响函数体分析 → 再推断」，
+   * 只刷新结论确实变化的函数，避免全量重跑推翻既有判断。
+   */
+  {
+    /**
+     * 只借这次调用拿**元素类型**登记（`funcParamElemTypes`），不借它回写形参类型：
+     * 此时重跑完整回写会把 `utf8Bytes` 等无关函数的 char* 形参污染成 SlValue
+     * （函数体仍按 char* 调 `sl_codePointAt`，生成 C 编译不过）。所以先快照再恢复。
+     */
+    const savedParamTypes = new Map<string, string[]>();
+    for (const [fn, ts0] of funcParamTypes) savedParamTypes.set(fn, [...ts0]);
+    inferFunctionParamTypesFromCalls(program.statements);
+    for (const [fn, ts0] of savedParamTypes) funcParamTypes.set(fn, ts0);
+    for (const stmt of program.statements) {
+      const fname = (stmt as any).name;
+      if (stmt.type === 'FunctionDef' && fname && funcParamElemTypes.has(fname)) {
+        /**
+         * 只重跑**异构数组（SlValue 元素）**形参的函数 —— 这才是回流 pass 要修的目标：
+         * `build_deck` 的 BODIES 混装 string + 字节数组，`bb = bodies[i]` 必须拿到
+         * SlValue 类型。对其他元素类型（char* / SlArray* / long long）的函数重跑会用
+         * 这次调用点推断的错误结论覆盖既有正确判断：实测 `alienOrder(words)` 被
+         * 登记成 char* 后重跑，把 queue 元素推成 char*，CLC 生成代码 0xC0000005
+         * （scn_topological_order / scn_order_reconstruction 崩溃）。
+         */
+        const etv = [...funcParamElemTypes.get(fname)!.values()];
+        if (etv.some(v => v === 'SlValue')) analyzeFunctionTypes(stmt);
+      }
+    }
+  }
+
   /* 闭包变量/元素类型已全部登记，再跑一次顶层动态变量判定（见 registerTopDynamicVars）。 */
   registerTopDynamicVars();
+
+  /**
+   * **函数体内给顶层变量赋类实例 ⇒ 全局声明升级为该类指针**（seed-three Q8/F5）。
+   *
+   * `r0 = o`（regAdd 里）的顶层 `r0 = null` 只给得出 `long long`：
+   * 声明成 `long long sl_r0`，写入时指针被折成整数，读取时按 `(SlMap*)` 强转
+   * —— struct 实例被当映射访问（野指针读）。这里扫全部函数体的顶层赋值，
+   * 把「RHS 是类指针」的目标名登记下来：varType 兜底返回该类型 + instanceVars
+   * 注册，声明/写入/读取三处自然统一。
+   * 位置：instanceVars 分类与各回写 pass 之后 —— `exprType(o)` 才能查到
+   * `regAdd(a)` 调用点带来的 SlNode* 形参结论；上方元素回流 pass 快照恢复了
+   * funcParamTypes，也不受影响。
+   * 只登记**具体类指针**（`SlXxx*`，排除数组、映射、集合、动态值），
+   * 首个证据生效；混合赋值（同全局又赋整数）按动态语义本就罕见。
+   * RHS 是形参而形参类型仍停在 long long 时，直接从本函数的调用点取实参类型
+   * （不走 funcParamTypes 回写，避免上面快照恢复逻辑的时序纠缠）。
+   */
+  {
+    const isStructPtrT = (t: string): boolean =>
+      !!t && t.startsWith('Sl') && t.endsWith('*')
+      && t !== 'SlArray*' && t !== 'SlMap*' && t !== 'SlSet*' && t !== 'SlValue';
+    /** `fn f(o) { r0 = o }`：`o` 的类型从 `f(<类实例>)` 调用点直取。 */
+    const structTypeFromCallSites = (fnName: string, pname: string): string => {
+      const fd0 = functionDefNodes.get(fnName);
+      if (!fd0) return '';
+      const ps0 = (fd0.params || []).map((p: any) => (typeof p === 'string' ? p : p?.name || ''));
+      const idx0 = ps0.indexOf(pname);
+      if (idx0 < 0) return '';
+      let found = '';
+      walkAst(program.statements, (n: any) => {
+        if (found) return;
+        if ((n.type === 'Call' || n.type === 'FunctionCall')
+            && n.callee?.type === 'Identifier' && n.callee.name === fnName) {
+          const a0 = (n.arguments || n.args || [])[idx0];
+          if (!a0) return;
+          const t0 = exprType(a0);
+          if (isStructPtrT(t0)) found = t0;
+        }
+      });
+      return found;
+    };
+    const savedFn0 = currentFuncName;
+    const savedParams0 = currentFuncParams;
+    for (const [fnKey, fd] of functionDefNodes) {
+      const params0 = (fd.params || []).map((p: any) => (typeof p === 'string' ? p : p?.name || ''));
+      const ownParams = new Set<string>(params0);
+      /** exprType 查形参表依赖 currentFuncName 上下文（regAdd 的 o: SlNode*）。 */
+      currentFuncName = fnKey;
+      currentFuncParams = params0;
+      walkAst(fd.body || [], (n: any) => {
+        if (n.type !== 'Assignment' && n.type !== 'Assign') return;
+        const t = n.target || n.left;
+        const v = n.value || n.right;
+        if (t?.type !== 'Identifier' || !t.name) return;
+        if (!topLocals.has(t.name) || ownParams.has(t.name)) return;
+        if (globalStructAssignTypes.has(t.name)) return;
+        let rt = v ? exprType(v) : '';
+        if (!isStructPtrT(rt) && v?.type === 'Identifier' && ownParams.has(v.name)) {
+          rt = structTypeFromCallSites(fnKey, v.name);
+        }
+        if (isStructPtrT(rt)) {
+          globalStructAssignTypes.set(t.name, rt);
+          const cn0 = clsFromCName(rt);
+          if (cn0) instanceVars.set(t.name, cn0);
+        }
+      });
+    }
+
+    /**
+     * **分支内首次赋值的类实例也注册 instanceVars**（seed_three_demo）：
+     * `while ... { blk = Mesh(...) }` —— collectLocalVars 对分支内首次赋值
+     * 不记 initExpr，顶部分类循环看不见它，`blk` 落 long long，
+     * `blk.position.set(...)` 整条链降级成 map 读写（sl_map_set(SlVec3*, …)）。
+     * 全程序扫赋值 RHS=类构造调用，漏网的名字补注册（不覆盖已有结论）。
+     * RHS 本身就是确凿证据（构造调用名=类名），比 exprType 转推更直接。
+     */
+    const scanInstAssign = (node: any): void => {
+      if (!node || typeof node !== 'object') return;
+      if (node.type === 'FunctionDef' || node.type === 'ClassDef' || node.type === 'Class') return;
+      if (node.type === 'Assignment' || node.type === 'Assign') {
+        const t = node.target || node.left;
+        const v = node.value || node.right;
+        if (t?.type === 'Identifier' && t.name && v
+            && (v.type === 'Call' || v.type === 'FunctionCall')
+            && typeof v.callee?.name === 'string' && classDefs.has(v.callee.name)
+            && !instanceVars.has(t.name)) {
+          instanceVars.set(t.name, v.callee.name);
+        }
+      }
+      for (const k of Object.keys(node)) {
+        if (k === 'type' || k === 'line' || k === 'loc' || k === 'range') continue;
+        const ch = (node as any)[k];
+        if (Array.isArray(ch)) ch.forEach(scanInstAssign);
+        else if (ch && typeof ch === 'object') scanInstAssign(ch);
+      }
+    };
+    scanInstAssign(program.statements);
+    currentFuncName = savedFn0;
+    currentFuncParams = savedParams0;
+  }
 
   function inferTopLocalClassPtrTypes(stmts: any[]) {
     function visit(node: any) {
@@ -11601,6 +12565,18 @@ export function compileToC(source: string, options: any = {}): string {
    */
   function cTypeFromTypeNode(node: any): string | null {
     if (!node || typeof node !== 'object') return null;
+    // C 原生互操作类型：由 c_native 模块统一映射。
+    if (node.kind === 'cnum' || node.kind === 'pointer') {
+      return cNativeTypeOf(node, cNative);
+    }
+    if (node.kind === 'fixed-array') {
+      // 定长数组只允许出现在原生函数/结构体字段里，动态上下文不表态。
+      return null;
+    }
+    if ((node.kind === 'generic' || node.kind === 'named')
+        && (cNative.structs.has(node.name) || cNative.enums.has(node.name) || cNative.interfaces.has(node.name))) {
+      return cNativeTypeOf(node, cNative);
+    }
     if (node.kind === 'array') {
       // 数组的元素类型单独记录（`arrayElementTypes`），这里只给出数组本身
       return 'SlArray*';
@@ -11628,6 +12604,12 @@ export function compileToC(source: string, options: any = {}): string {
       // `any` 在 seed 语境里就是"任意值/对象结构"，CLC 用映射承载它
       case 'any': case 'object': case 'map': case 'dict': case 'node':
         return 'SlMap*';
+      /**
+       * `: value` 是 CLC 专属的**显式动态值标注**：函数的返回值要走
+       * `SlValue` ABI（异构返回），默认推断不会自动选它，避免影响既有语料。
+       */
+      case 'value':
+        return 'SlValue';
       case 'int': case 'integer': case 'long': case 'number':
         return 'long long';
       case 'float': case 'double': case 'num':
@@ -11854,6 +12836,12 @@ export function compileToC(source: string, options: any = {}): string {
     if (floatVars.has(name)) return 'double';
     /* 顶层动态变量（初值表达式静态类型是 `SlValue`），见 `topDynamicVars`。 */
     if (topDynamicVars.has(name)) return 'SlValue';
+    /**
+     * **函数体内被赋过类实例的全局**（seed-three F5）：顶层 `r0 = null` 推不出
+     * 类型，但函数里 `r0 = o`（o: SlNode*）是确凿证据——按该类指针声明，
+     * 写入/读取两侧与声明统一。排在其它具体类型表之后，只救 long long 兜底。
+     */
+    if (globalStructAssignTypes.has(name)) return globalStructAssignTypes.get(name)!;
     return 'long long';
   }
 
@@ -12230,7 +13218,14 @@ export function compileToC(source: string, options: any = {}): string {
       else if (b === 13) r += '\\r';
       else if (b === 9) r += '\\t';
       else if (b === 0) r += '\\0';
-      else if (b < 32 || b > 126) r += '\\x' + b.toString(16).padStart(2, '0');
+      /**
+       * 非 ASCII 字节用 **三位八进制** 转义，不用 `\xNN`：
+       * C 的 `\x` 转义是贪婪的，`\x81C` 会被解析成 `0x81C`（截断为 0x1C），
+       * 吞掉后面紧跟的十六进制字母（C/D/E/F/a-f/数字）。UTF-8 中文字节后
+       * 紧跟 `CRC32`、`EOCD` 时即触发 —— 生成 C 跑出的 XML 会丢字符、中文变
+       * mojibake。八进制转义恰好 3 位（`\351`），后跟任何字符都不会被吞。
+       */
+      else if (b < 32 || b > 126) r += '\\' + b.toString(8).padStart(3, '0');
       else r += String.fromCharCode(b);
     }
     r += '"';
@@ -12429,8 +13424,141 @@ export function compileToC(source: string, options: any = {}): string {
     return code;
   }
 
+  /**
+   * **调用实参里的临时容器所有权**（2026-11-27）。
+   *
+   * `f(g())` 里 `g()` 返回的容器是调用方的临时值；CLC 的函数/内建都**借用**实参，
+   * 于是这份引用没人释放（热循环里每步泄漏一个容器，见文档 §16.9）。
+   *
+   * 处理方式：把**带临时容器实参的调用**整体包成 GNU 语句表达式（本文件已有的
+   * 写法，闭包调用也用它）：
+   *
+   *     ({ SlArray* _at1 = g(); long long _rv2 = f(_at1); sl_release_arr(_at1); _rv2; })
+   *
+   * 临时值在**原位置**求值 —— 循环条件每轮求值、`&&`/`?:` 的短路语义都不变，
+   * 外层调用一返回就释放。任意嵌套（`f(g(h()))`）由 cExpr 的递归自然覆盖。
+   * `exprOverrides` 让内层 cExpr 把实参节点直接写成临时变量名。
+   */
+  var exprOverrides: Map<any, string> | undefined;
+
+  /**
+   * 容器有可靠的"自有引用"契约（函数出口 retain / 调用方 release）。
+   *
+   * `char*` 的契约是"返回值是自有堆内存"（2026-11-28 起函数/方法返回处已统一
+   * `strdup` 借用值），但**部分内建**（`first`/`pop` 等）返回的是容器内部指针
+   * （生成文本以 `.sval` 结尾），`sl_to_str` 还返回静态环形缓冲 —— 这两类
+   * 不能 free，由 `isBorrowedOrStaticString` 在调用点排除。
+   */
+  function releaseFnForType(t: string): string {
+    return t === 'SlArray*' ? 'sl_release_arr'
+      : t === 'SlMap*' ? 'sl_release_map'
+      : t === 'char*' ? 'sl_release_str' : '';
+  }
+
+  /** 生成文本显示"借用内部指针 / 静态缓冲"的字符串不能交给 `sl_release_str`。 */
+  function isBorrowedOrStaticString(code: string): boolean {
+    const c = code.trim();
+    if (/\.sval\s*$/.test(c)) return true;
+    if (/\bsl_to_str\s*\(/.test(c) || /\bsl_to_str_view\s*\(/.test(c)) return true;
+    return false;
+  }
+
   function cExpr(expr: any): string {
     if (!expr) return '0';
+    if (exprOverrides && exprOverrides.has(expr)) return exprOverrides.get(expr)!;
+    if (expr.type !== 'Call' && expr.type !== 'FunctionCall') return cExprCore(expr);
+    return cExprCall(expr);
+  }
+
+  /**
+   * 动态上下文调用原生函数：实参按原生形参类型转换，返回值按标量装箱。
+   * 结构体/联合体返回值没有安全的动态表示，直接编译期报错。
+   */
+  function cNativeCallFromDynamic(name: string, args: any[]): string {
+    const info = cNative.nativeFns.get(name)!;
+    if (args.length !== info.params.length) {
+      throw new ClcCompileError([`原生函数 ${name} 需要 ${info.params.length} 个实参，实际传入 ${args.length} 个`]);
+    }
+    const callArgs = info.params.map((p, i) => {
+      const arg = args[i];
+      if (!arg || arg.type === 'NullLiteral' || arg.type === 'Null') {
+        const ct = p.ctype;
+        return ct.endsWith('*') ? 'NULL' : '0';
+      }
+      const ct = p.ctype;
+      const at = exprType(arg);
+      if (ct === 'float' || ct === 'double') return `(double)(${cExpr(arg)})`;
+      if (ct.endsWith('*')) {
+        if (at === 'char*' && ct === 'char*') return cExpr(arg);
+        if (at === 'void*' || at === 'SlArray*' || at === 'SlMap*' || at === 'SlSet*') {
+          return `((void*)(${cExpr(arg)}))`;
+        }
+        throw new ClcCompileError([`原生函数 ${name} 的指针形参 ${p.name} 只能接收指针或 null`]);
+      }
+      return `(long long)(${cExpr(arg)})`;
+    });
+    const call = `${info.cname}(${callArgs.join(', ')})`;
+    const ct = info.returnCtype;
+    if (ct === 'void') return `((void)(${call}), 0)`;
+    if (ct === 'float' || ct === 'double') return `((double)(${call}))`;
+    if (ct.endsWith('*')) return `((void*)(${call}))`;
+    if (ct.startsWith('SlS_') || ct.startsWith('SlU_')) {
+      throw new ClcCompileError([`原生函数 ${name} 返回结构体/联合体，不能直接用于动态上下文`]);
+    }
+    return `((long long)(${call}))`;
+  }
+
+  /** 生成一次调用；若实参里有"返回容器的调用"，包成语句表达式并补释放。 */
+  function cExprCall(expr: any): string {
+    if (expr.callee?.type === 'Identifier') {
+      const n = expr.callee.name;
+      if (cNative.externFns.has(n)) {
+        throw new ClcCompileError([`extern 函数 ${n} 只能在原生函数内调用（形参/返回值需标注 C 原生类型）`]);
+      }
+      if (cNative.nativeFns.has(n)) {
+        return cNativeCallFromDynamic(n, expr.arguments || expr.args || []);
+      }
+    }
+    const rawArgs: any[] = expr.arguments || expr.args || [];
+    const temps: { node: any; type: string; name: string; code: string }[] = [];
+    for (const a of rawArgs) {
+      if (!a || (a.type !== 'Call' && a.type !== 'FunctionCall')) continue;
+      const at = exprType(a);
+      if (!releaseFnForType(at)) continue;
+      if (exprOverrides && exprOverrides.has(a)) continue;
+      const nm = `_at${++_tempIdCounter}`;
+      const code = cExpr(a);              /* 递归：内层自己的临时值也在这里包裹 */
+      /* 字符串返回值不全是自有堆内存（容器内部指针 / 静态环形缓冲）—— 排除。 */
+      if (at === 'char*' && isBorrowedOrStaticString(code)) continue;
+      temps.push({ node: a, type: at, name: nm, code });
+    }
+    if (!temps.length) return cExprCore(expr);
+    const saved = exprOverrides;
+    const map = new Map<any, string>(saved || []);
+    for (const t of temps) map.set(t.node, t.name);
+    exprOverrides = map;
+    let callCode = '';
+    try {
+      callCode = cExprCore(expr);
+    } finally {
+      exprOverrides = saved;
+    }
+    const rawRet = exprType(expr) || 'long long';
+    const retT = rawRet === 'bool' ? 'long long' : rawRet;
+    const rv = `_rv${++_tempIdCounter}`;
+    const inits = temps.map(t => `${t.type} ${t.name} = ${t.code};`).join(' ');
+    const rels = temps.map(t => `${releaseFnForType(t.type)}(${t.name});`).join(' ');
+    if (rawRet === 'void') {
+      return `({ ${inits} (void)(${callCode}); ${rels} 0; })`;
+    }
+    const yieldExpr = rawRet === 'bool' ? `(long long)(${callCode})` : callCode;
+    return `({ ${inits} ${retT} ${rv} = ${yieldExpr}; ${rels} ${rv}; })`;
+  }
+
+  function cExprCore(expr: any): string {
+    if (expr.type === 'Cast' || expr.type === 'Sizeof' || expr.type === 'Offsetof' || expr.type === 'StructLiteral') {
+      throw new ClcCompileError([`${expr.type} 是 C 原生互操作语法，只能在原生函数内使用`]);
+    }
     switch (expr.type) {
       case 'NumberLiteral':
       case 'Number': {
@@ -12590,7 +13718,7 @@ export function compileToC(source: string, options: any = {}): string {
            * 字段元素类型已登记时直接按数组读取（第六十六轮）。
            */
           if (objType !== 'SlArray*') {
-            const fld0 = thisFieldNameOf(expr.object);
+            const fld0 = thisFieldNameOf(expr.object) || instanceFieldNameOf(expr.object);
             if (fld0 && classFieldElemTypes.has(fld0)) objType = 'SlArray*';
           }
           const latTbl = currentFuncName ? funcLocalArrayElemTypes.get(currentFuncName) : undefined;
@@ -12610,6 +13738,24 @@ export function compileToC(source: string, options: any = {}): string {
             if (mvE0) objType = 'SlArray*';
           }
           if (objType === 'SlArray*') {
+            /**
+             * **R2c：字符串键的下标访问一定是映射字段读。**
+             *
+             * `node[k]`（k 来自 keysOf，已知是 char*）此前因「键类型未知时先猜
+             * 数组」被钉成 `SlArray*`，生成 `sl_arr_getval(sl_node, sl_k)` ——
+             * 第二个形参要整数，gcc 报 `makes integer from pointer`。
+             * 这里在生成点按键类型纠偏：对象指针仍是同一个对象，强转 SlMap*
+             * 后按 `exprType(expr)` 解箱（与静态字段那条修复同口径）。
+             */
+            if (exprType(expr.property) === 'char*') {
+              const getExpr = `sl_map_get((SlMap*)(${obj}), ${mapKeyExpr(expr.property, prop)}, sl_null())`;
+              const valT = exprType(expr);
+              if (valT === 'char*') return `(${getExpr}).sval`;
+              if (valT === 'SlArray*') return `sl_arr_retain((${getExpr}).aval)`;
+              if (valT === 'SlMap*') return `sl_map_retain((${getExpr}).mval)`;
+              if (valT === 'double') return `(${getExpr}).dval`;
+              return `sl_to_int(${getExpr})`;
+            }
             const arrId = arrId0;
             /**
              * 优先用**本函数**的元素类型；没有结论（空 / 默认 long long）时
@@ -12625,14 +13771,29 @@ export function compileToC(source: string, options: any = {}): string {
              * 于是被读成数组并生成 `sl_arr_concat`（scn_cost_dp / scn_dynamic_programming）。
              * `funcLocalVarTypes` 里能查到该名字 ⇒ 它是本函数的局部数组。
              */
+            /**
+             * **显式数值数组标注优先于全局同名证据**（修正 `fn f(hist: [double])`
+             * 与调用方二维 `hist` 同名时的污染：全局 `arrayElementTypes['hist']`
+             * 是 `SlArray*`，函数内 `hist[i]` 被读成数组元素，生成 `.aval`
+             * 后与 `double` 目标错配，gcc 拒编并降级 tcc）。
+             */
+            const annotNum = (() => {
+              if (!arrId) return '';
+              const a = funcParamAnnotElemTypes.get(currentFuncName || '')?.get(arrId)
+                || (currentClosureOuterFn ? funcParamAnnotElemTypes.get(currentClosureOuterFn)?.get(arrId) : '')
+                || '';
+              return (a === 'double' || a === 'long long') ? a : '';
+            })();
             const ownParamNum = !!(currentFuncName && arrId && currentFuncParams
               && currentFuncParams.includes(arrId)
-              && funcParamNumericElemSuppress.get(currentFuncName)?.has(arrId));
+              && (funcParamNumericElemSuppress.get(currentFuncName)?.has(arrId) || annotNum !== ''));
             const ownLocalArr = !!(currentFuncName && arrId
               && funcLocalExplicitNumElems.get(currentFuncName)?.has(arrId)) || ownParamNum;
-            let elemT = (localE && localE !== 'long long')
-              ? localE
-              : (arrId && !ownLocalArr && arrayElementTypes.has(arrId) ? arrayElementTypes.get(arrId)! : '');
+            let elemT = annotNum
+              ? annotNum
+              : (localE && localE !== 'long long')
+                ? localE
+                : (arrId && !ownLocalArr && arrayElementTypes.has(arrId) ? arrayElementTypes.get(arrId)! : '');
             if (elemT === 'long long') elemT = '';
             /**
              * 形参数组的下标读：元素类型常常只登记在**调用点证据**里
@@ -12683,11 +13844,23 @@ export function compileToC(source: string, options: any = {}): string {
              */
             if (arrId && closureParamElemSuppress && closureParamElemSuppress.has(arrId)) elemT = '';
             /**
-             * `this.<f>[k]`：字段数组的元素类型（第六十四轮，`classFieldElemTypes`）。
+             * `this.<f>[k]` / `<inst>.<f>[k]`：字段数组的元素类型
+             * （第六十四轮 `classFieldElemTypes`；实例版是 seed-three F4）。
              */
             if (!elemT) {
-              const fld = thisFieldNameOf(expr.object);
+              const fld = thisFieldNameOf(expr.object) || instanceFieldNameOf(expr.object);
               if (fld) elemT = classFieldElemTypes.get(fld) || '';
+            }
+            /**
+             * `gr.g[0][0]`：字段是**二维**数组（元素还是数组），内层元素类型
+             * 来自 classFieldElemElemTypes（scanClassFieldArrayLiterals 登记）。
+             * 只对**内层访问**生效（object 本身是 computed Member）——外层
+             * `gr.g[0]` 的元素类型必须保持 SlArray*，否则内层数组被当 double 读。
+             */
+            if ((!elemT || elemT === 'SlArray*')
+                && expr.object?.type === 'Member' && expr.object.computed) {
+              const fld2 = instanceFieldNameOf(expr.object.object) || thisFieldNameOf(expr.object.object);
+              if (fld2 && classFieldElemElemTypes.has(fld2)) elemT = classFieldElemElemTypes.get(fld2)!;
             }
             if (!elemT && expr.object?.type === 'Member' && expr.object.computed) {
               const outerArrId = expr.object.object?.type === 'Identifier' ? expr.object.object.name : '';
@@ -12808,6 +13981,11 @@ export function compileToC(source: string, options: any = {}): string {
           }
           return `sl_arr_get((SlArray*)${obj}, ${prop})`;
         }
+        /* 字符串的 `.length` 是 UTF-16 code unit 数（与 len / 解释器一致），
+           原先落到 sl_arr_len(char*) 上直接编不过。 */
+        if ((propName === 'length' || propName === 'len') && exprType(expr.object) === 'char*') {
+          return `sl_str_utf16_len(${obj})`;
+        }
         if (propName === 'length' || propName === 'len') return `sl_arr_len(${obj})`;
         if (expr.object?.type === 'Identifier' && expr.object.name === 'win32' && typeof propName === 'string' && propName.startsWith('VK_')) {
           return `SL_VK_${propName.substring(3)}`;
@@ -12861,23 +14039,37 @@ export function compileToC(source: string, options: any = {}): string {
           }
         }
         if (expr.object?.type === 'Identifier' && objectVars.has(objName)) {
+          /**
+           * `objectVars` 是按名字登记的全局集合，可能与函数签名冲突：
+           * 形参 `node` 被字段访问登记成对象，签名却因 `keys(node)` / `node[k]`
+           * 落成 `SlArray*`。此时裸 `${obj}` 会生成 `sl_map_get(sl_node, ...)`，
+           * gcc 报 incompatible pointer type（原生 AST 探针实测）。
+           * 统一经 `mapObjectForField` 取强转。
+           */
+          const mapObj = mapObjectForField(expr.object, propName);
           const propType = exprType(expr);
-          if (propType === 'SlValue') return `sl_map_get(${obj}, "${propName}", sl_null())`;
-          if (propType === 'char*') return `sl_map_get(${obj}, "${propName}", SL_BOX_STR("")).sval`;
-          if (propType === 'SlArray*') return `sl_arr_retain(sl_map_get(${obj}, "${propName}", sl_null()).aval)`;
-          if (propType === 'SlMap*') return `sl_map_retain(sl_map_get(${obj}, "${propName}", sl_null()).mval)`;
-          if (propType === 'double') return `sl_map_get(${obj}, "${propName}", sl_dbl(0)).dval`;
-          return `sl_to_int(sl_map_get(${obj}, "${propName}", sl_int(0)))`;
+          if (propType === 'SlValue') return `sl_map_get(${mapObj}, "${propName}", sl_null())`;
+          if (propType === 'char*') return `sl_map_get(${mapObj}, "${propName}", SL_BOX_STR("")).sval`;
+          if (propType === 'SlArray*') return `sl_arr_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).aval)`;
+          if (propType === 'SlMap*') return `sl_map_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).mval)`;
+          if (propType === 'double') return `sl_map_get(${mapObj}, "${propName}", sl_dbl(0)).dval`;
+          return `sl_to_int(sl_map_get(${mapObj}, "${propName}", sl_int(0)))`;
         }
         const objType = exprType(expr.object);
         if (objType === 'SlMap*') {
+          /**
+           * 这里同样存在「表达式类型说 SlMap*、实际声明是 SlArray*」的分裂：
+           * 形参 `node` 被字段证据推成 SlMap*，函数签名却落成 SlArray*。
+           * 统一经 `mapObjectForField` 取强转，避免裸 `sl_map_get(sl_node, ...)`。
+           */
+          const mapObj = mapObjectForField(expr.object, propName);
           const propType = exprType(expr);
-          if (propType === 'SlValue') return `sl_map_get(${obj}, "${propName}", sl_null())`;
-          if (propType === 'char*') return `sl_map_get(${obj}, "${propName}", SL_BOX_STR("")).sval`;
-          if (propType === 'SlArray*') return `sl_arr_retain(sl_map_get(${obj}, "${propName}", sl_null()).aval)`;
-          if (propType === 'SlMap*') return `sl_map_retain(sl_map_get(${obj}, "${propName}", sl_null()).mval)`;
-          if (propType === 'double') return `sl_map_get(${obj}, "${propName}", sl_dbl(0)).dval`;
-          return `sl_to_int(sl_map_get(${obj}, "${propName}", sl_int(0)))`;
+          if (propType === 'SlValue') return `sl_map_get(${mapObj}, "${propName}", sl_null())`;
+          if (propType === 'char*') return `sl_map_get(${mapObj}, "${propName}", SL_BOX_STR("")).sval`;
+          if (propType === 'SlArray*') return `sl_arr_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).aval)`;
+          if (propType === 'SlMap*') return `sl_map_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).mval)`;
+          if (propType === 'double') return `sl_map_get(${mapObj}, "${propName}", sl_dbl(0)).dval`;
+          return `sl_to_int(sl_map_get(${mapObj}, "${propName}", sl_int(0)))`;
         }
         if (objType.startsWith('Sl') && objType.endsWith('*') && objType !== 'SlArray*') {
           const clsName = clsFromCName(objType);
@@ -12888,6 +14080,29 @@ export function compileToC(source: string, options: any = {}): string {
           }
         }
         if (objType === 'SlArray*') {
+          /**
+           * **R1：静态成员名是字段名，不是数组下标。**
+           *
+           * `node.type` 的 `prop` 是裸字段名字符串（不是 C 表达式）。当对象同时
+           * 出现 `node[k]`（键类型未知 ⇒ 推断成 SlArray*）时，旧代码落到下面的
+           * `sl_arr_get(${obj}, (long long)${prop})`，生成
+           * `sl_arr_get(sl_node, (long long)type)` —— `type` 变成未声明的裸 C
+           * 标识符，gcc/tcc 都拒编；即使侥幸编过，语义也从「取映射字段」变成
+           * 「按整数下标读数组」。
+           *
+           * 这里只处理**非计算成员 + 非数组方法名**：SeedLang 的动态对象就是
+           * 映射，字段名必须带引号走 `sl_map_get`。对象静态指针类型虽是
+           * SlArray*，但与 SlMap* 同为对象指针，强转不改变底层对象。
+           */
+          if (!expr.computed && propName && !CLC_ARRAY_METHOD_NAMES.has(propName)) {
+            const mapObj = `(SlMap*)(${obj})`;
+            const propType = exprType(expr);
+            if (propType === 'char*') return `sl_map_get(${mapObj}, "${propName}", SL_BOX_STR("")).sval`;
+            if (propType === 'SlArray*') return `sl_arr_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).aval)`;
+            if (propType === 'SlMap*') return `sl_map_retain(sl_map_get(${mapObj}, "${propName}", sl_null()).mval)`;
+            if (propType === 'double') return `sl_map_get(${mapObj}, "${propName}", sl_dbl(0)).dval`;
+            return `sl_to_int(sl_map_get(${mapObj}, "${propName}", sl_int(0)))`;
+          }
           /**
            * 按**元素类型**选择访问器。此前这里对所有元素一律用 `sl_arr_get()`，
            * 但该函数返回 `long long`（整数表示）—— 对字符串数组会产生
@@ -13140,12 +14355,57 @@ export function compileToC(source: string, options: any = {}): string {
           if (childPrec === parentPrec && isRight && ['-', '/', '%', '<<', '>>', '>>>'].includes(op)) return true;
           return false;
         };
+        /**
+         * `[x] * N` —— 数组字面量重复（Python 语义）。语言原先直接生成 `sl_arr * int`，
+         * gcc 报 invalid operands。但"预分配 N 个元素"是最自然的写法，写场景一定会撞上。
+         * 只处理"单元素字面量 × 整数"这一种形态，其余走原来的算术路径。
+         */
+        if (op === '*') {
+          const litIsLeft = expr.left && expr.left.type === 'ArrayLiteral';
+          const litIsRight = expr.right && expr.right.type === 'ArrayLiteral';
+          if (litIsLeft !== litIsRight) {
+            const lit = litIsLeft ? expr.left : expr.right;
+            const cntNode = litIsLeft ? expr.right : expr.left;
+            const els = (lit && lit.elements) || [];
+            if (els.length === 1 && cntNode) {
+              const el = els[0];
+              const cnt = cExpr(cntNode);
+              const isFloat = !!el && (el.type === 'FloatLiteral' ||
+                (el.type === 'NumericLiteral' && !Number.isInteger(Number(el.value))));
+              const fn = isFloat ? 'sl_arr_repeat_f64' : 'sl_arr_repeat_i64';
+              const cast = isFloat ? 'double' : 'long long';
+              return `${fn}((${cast})(${cExpr(el)}), (long long)(${cnt}))`;
+            }
+          }
+        }
         const leftRaw = cExpr(expr.left);
         const rightRaw = cExpr(expr.right);
         const left = needParens(expr.left, false) ? `(${leftRaw})` : leftRaw;
         const right = needParens(expr.right, true) ? `(${rightRaw})` : rightRaw;
         const lt = exprType(expr.left);
         const rt = exprType(expr.right);
+        /**
+         * **char* 参与算术时的隐式 ToNumber**（2026-11-28，三端一致性）。
+         *
+         * 解释器里 `"a" ^ 1` 会先 ToNumber（= 97 ^ 1），因为它拿到的是动态值。
+         * CLC 之前直接生成 `sl_cv ^ _si_cc` —— `char*` 当整数用，指针被截断，
+         * 运行期堆损坏（`examples/seed_pptx/zip_probe.seed`：`cv = charAt(cb ci)` 之后
+         * `cc = (cc ^ cv) & 255`，gcc 报 "assignment to 'int' from 'char *'"，
+         * exe 跑起来 0xC0000374）。
+         *
+         * 只处理 C 原生算术运算符；`+` 是拼接（上面单独处理），比较运算保持原样。
+         */
+        if (lt === 'char*' || rt === 'char*') {
+          const kNativeArith = ['-', '*', '/', '%', '&', '|', '^', '<<', '>>'];
+          if (kNativeArith.includes(op)) {
+            /* 用 SL_BOX_STR 宏而非 sl_str()：源码局部变量可叫 `str`，生成 `char* sl_str`
+             * 会遮蔽运行时同名函数，gcc 报 "called object 'sl_str' is not a function"
+             * （scn_bloom_filter/hash_map/string_math）。宏名不受局部变量遮蔽。 */
+            const l2 = lt === 'char*' ? `sl_to_int(SL_BOX_STR(${leftRaw}))` : left;
+            const r2 = rt === 'char*' ? `sl_to_int(SL_BOX_STR(${rightRaw}))` : right;
+            return `(${l2} ${op} ${r2})`;
+          }
+        }
         /* 动态值的逻辑组合：按运行时 tag 求真值（`SlValue || SlValue` 不是 C 标量）。 */
         if ((lt === 'SlValue' || rt === 'SlValue') && (op === '&&' || op === '||')) {
           const b = (t: string, code: string) => t === 'SlValue' ? `sl_to_bool(${code})` : code;
@@ -13394,7 +14654,17 @@ export function compileToC(source: string, options: any = {}): string {
       }
       case 'UnaryExpr':
       case 'Unary':
-        if (expr.operator === 'not' || expr.operator === '!') return `!(${cExpr(expr.operand)})`;
+        if (expr.operator === 'not' || expr.operator === '!') {
+          const operandCode = cExpr(expr.operand);
+          /**
+           * 动态值（`SlValue` 结构体，典型是形参闭包调用 `isObj(node)`）不能
+           * 直接做 C 的一元 `!` —— gcc 报 `wrong type argument to unary
+           * exclamation mark`，tcc 报 `operation on a struct`。按解释器真值
+           * 语义先 `sl_to_bool` 解箱（17 个自举种子里 R2a 的统一根因）。
+           */
+          if (exprType(expr.operand) === 'SlValue') return `!sl_to_bool(${operandCode})`;
+          return `!(${operandCode})`;
+        }
         /* 动态值（冲突降级字段 / 动态局部量）不能做 C 的一元负号：用运行时按 tag 取负。 */
         if (expr.operator === '-' && exprType(expr.operand) === 'SlValue') {
           return `sl_v_neg(${cExpr(expr.operand)})`;
@@ -13409,6 +14679,7 @@ export function compileToC(source: string, options: any = {}): string {
         }
         if (expr.operator === '~') {
           const opType = exprType(expr.operand);
+          if (opType === 'SlValue') return `sl_v_bitNot(${cExpr(expr.operand)})`;
           if (opType === 'double' || opType === 'char*' || stringVars.has(expr.operand?.name)) {
             return `(long long)(~(long long)sl_to_int(${cExpr(expr.operand)}))`;
           }
@@ -13798,6 +15069,14 @@ export function compileToC(source: string, options: any = {}): string {
               }
               return `(sl_gpu_begin((float)(${args[0]}), (float)(${args[1]}), (float)(${args[2]})), 0LL)`;
             }
+            if (methodProp === 'sky') {
+              if (args.length < 3) {
+                clcWarnings.push('gpu.sky(zenith, horizon, ground) expects 3 float components');
+                return '0';
+              }
+              const f = args.map((a: string) => `(float)(${a})`);
+              return `(sl_gpu_sky(${f.slice(0, 3).join(', ')}), 0LL)`;
+            }
             if (methodProp === 'camera') {
               if (args.length < 9) {
                 clcWarnings.push('gpu.camera(ex, ey, ez, ax, ay, az, fovDeg, nearZ, farZ) expects 9 arguments');
@@ -13843,18 +15122,22 @@ export function compileToC(source: string, options: any = {}): string {
               return `(sl_gpu_godray(${f[0]}, ${f[1]}, ${win}, ${steps}), 0LL)`;
             }
             /**
-             * `gpu.godNoise(scale[, amount])`：给体积雾密度加 3D 噪声。
+             * `gpu.godNoise(scale[, amount[, drift]])`：给体积雾密度加 3D 噪声。
              * 均匀介质只能散射出均匀辉光；噪声把密度切成浓淡，光柱才有「一条一条」的结构。
              * scale = 噪声频率(1/米)，amount = 调制强度 0..1（0 或省略 = 均匀雾）。
+             * drift = 密度场漂移速度（米/秒量级；0 = 静态场，历史行为）。
+             * 静态噪声无论频率多高都是一块不动的棉絮 —— 要「尘埃在飘」必须让密度场
+             * 随时间变化，drift 就是那根时间轴。
              */
             if (methodProp === 'godNoise') {
               if (args.length < 1) {
-                clcWarnings.push('gpu.godNoise(scale[, amount]) expects 1 or 2 arguments');
+                clcWarnings.push('gpu.godNoise(scale[, amount[, drift]]) expects 1..3 arguments');
                 return '0';
               }
               const nf = args.map((a: string) => `(float)(${a})`);
               const amt = args.length >= 2 ? nf[1] : '1.0';
-              return `(sl_gpu_god_noise(${nf[0]}, ${amt}), 0LL)`;
+              const drift = args.length >= 3 ? nf[2] : '0.0';
+              return `(sl_gpu_god_noise(${nf[0]}, ${amt}, ${drift}), 0LL)`;
             }
             /**
              * `gpu.godFog(height)`：体积雾的高度衰减系数(1/米)。
@@ -13879,6 +15162,176 @@ export function compileToC(source: string, options: any = {}): string {
                 return '0';
               }
               return `(sl_gpu_god_sun((float)(${args[0]})), 0LL)`;
+            }
+            /**
+             * `gpu.width()` / `gpu.height()`：GPU 渲染目标的像素尺寸。
+             *
+             * `win32.width()` 返回的是 **Win32 DIB** 尺寸（默认 640x480）；
+             * GPU 场景真正的画布是 `gpu.res(w,h)` 设的渲染目标。两者不一致时，
+             * 用 win32 尺寸算 NDC 的 UI 几何会整体缩放错位。界面坐标必须用这一对。
+             */
+            if (methodProp === 'width') {
+              return `(long long)sl_gpu_width()`;
+            }
+            if (methodProp === 'height') {
+              return `(long long)sl_gpu_height()`;
+            }
+            /**
+             * `gpu.spotLight(x y z dx dy dz power)`：聚光灯（锥形光束）。
+             * 锥形光在体积雾里能切出明确柱状边界 —— 这才看得见丁达尔。power=0 关闭。
+             */
+            if (methodProp === 'spotLight') {
+              if (args.length < 7) {
+                clcWarnings.push('gpu.spotLight(x, y, z, dx, dy, dz, power) expects 7 arguments');
+                return '0';
+              }
+              const f = args.map((a: string) => `(float)(${a})`);
+              return `(sl_gpu_spot_light(${f.slice(0, 7).join(', ')}), 0LL)`;
+            }
+            /**
+             * `gpu.spotCone(innerDeg outerDeg r g b)`：锥角与颜色。
+             * inner<outer，之间平滑过渡。默认内 10° 外 20°、暖白。
+             */
+            if (methodProp === 'spotCone') {
+              if (args.length < 5) {
+                clcWarnings.push('gpu.spotCone(innerDeg, outerDeg, r, g, b) expects 5 arguments');
+                return '0';
+              }
+              const f = args.map((a: string) => `(float)(${a})`);
+              return `(sl_gpu_spot_cone(${f.slice(0, 5).join(', ')}), 0LL)`;
+            }
+            /**
+             * `gpu.spotFalloff(soften maxDist)`：聚光灯的衰减造型。
+             *
+             * 灯按 1/(soften² + d²) 衰减。缺省的 0.5 米是"理想点光源的截断"，
+             * 灯贴到镜头/墙面时亮度无界 → 爆白，而且 HDR 靶是 R16F，巨大的
+             * 动态范围会被量化成同心环。给个真实的发光面半径（1~3 米）近场就平了。
+             * maxDist 是作用距离上限（米），<=0 表示不截断。
+             */
+            if (methodProp === 'spotFalloff') {
+              if (args.length < 2) {
+                clcWarnings.push('gpu.spotFalloff(soften, maxDist) expects 2 arguments');
+                return '0';
+              }
+              return `(sl_gpu_spot_falloff((float)(${args[0]}), (float)(${args[1]})), 0LL)`;
+            }
+            /**
+             * `gpu.dust(count[, size[, speed[, bright]]])`：聚光灯里的尘埃粒子。
+             * count = 粒子数（0 = 关闭）。粒子位置在着色器里由 SV_InstanceID 生成 +
+             * 世界对齐网格 wrap，CPU 只传几个数，没有顶点缓冲。
+             * size = 世界尺寸(米)，speed = 漂移速度(米/秒)，bright = 亮度倍率。
+             * 体积雾是连续介质，光柱饱和后给不出颗粒感 —— 要「光里漂的灰」只能画离散点。
+             */
+            if (methodProp === 'dust') {
+              if (args.length < 1) {
+                clcWarnings.push('gpu.dust(count[, size[, speed[, bright]]]) expects 1..4 arguments');
+                return '0';
+              }
+              const vals: string[] = [];
+              for (let k = 0; k < 4; k++) vals.push(args[k] ? `(float)(${args[k]})` : '0.0');
+              return `(sl_gpu_dust(${vals.join(', ')}), 0LL)`;
+            }
+            /**
+             * `gpu.reflect(strength[, blur[, planeY]])`：平面反射（镜面倒影）。
+             * strength 0..1，0 = 关闭（不额外渲镜像 pass，零成本）。
+             * blur = 模糊半径，单位是**镜像靶纹素**（靶是半分辨率，1 纹素 = 2 屏幕像素），
+             *        0 = 逐像素精确采样；抛光石材给 1~2。
+             * planeY = 镜面高度（米），缺省 0 = 地板。
+             * 只有「贴地且朝上」的面（|y-planeY|<6cm 且 n.y>0.55）吃反射 ——
+             * 一张镜像靶只能精确解一个平面，竖直侧墙要另接一张靶。
+             */
+            if (methodProp === 'reflect') {
+              if (args.length < 1) {
+                clcWarnings.push('gpu.reflect(strength[, blur[, planeY]]) expects 1..3 arguments');
+                return '0';
+              }
+              const strength = `(float)(${args[0]})`;
+              const blur = args.length >= 2 ? `(float)(${args[1]})` : '1.0';
+              const planeY = args.length >= 3 ? `(float)(${args[2]})` : '0.0';
+              return `(sl_gpu_reflect(${strength}, ${blur}, ${planeY}), 0LL)`;
+            }
+            /**
+             * `gpu.reflectWalls(strength blur xLeft xRight)`：左右侧墙的平面反射（x 轴平面）。
+             * strength 0 = 关闭；blur 单位是镜像靶纹素（半分辨率，1 纹素 = 2 屏幕像素）。
+             * xLeft / xRight 是两面墙**内表面**的 X 坐标，约定房间夹在两者之间
+             * （左墙保留 x > xLeft，右墙保留 x < xRight）。
+             * 一面一张切片：一张镜像靶只能精确解一个平面，所以不能和地板共用。
+             */
+            if (methodProp === 'reflectWalls') {
+              if (args.length < 4) {
+                clcWarnings.push('gpu.reflectWalls(strength, blur, xLeft, xRight) expects 4 arguments');
+                return '0';
+              }
+              const f = args.map((a: string) => `(float)(${a})`);
+              return `(sl_gpu_reflect_walls(${f.slice(0, 4).join(', ')}), 0LL)`;
+            }
+            /**
+             * `gpu.sky(zenith horizon ground)`：天空三项亮度（线性强度，0 = 纯黑）。
+             *
+             * 缺省 1.0 / 1.0 / 0.55。只调一盏灯时必须先 `gpu.sky(0 0 0)` 把背景压黑，
+             * 否则花格窗孔洞里那一片亮天空一直在，光柱没法和纯黑背景对比。
+             */
+            if (methodProp === 'sky') {
+              if (args.length < 3) {
+                clcWarnings.push('gpu.sky(zenith, horizon, ground) expects 3 arguments');
+                return '0';
+              }
+              const f = args.map((a: string) => `(float)(${a})`);
+              return `(sl_gpu_sky(${f.slice(0, 3).join(', ')}), 0LL)`;
+            }
+            /**
+             * `gpu.sun(r g b intensity)`：平行光（太阳）的颜色与强度。
+             *
+             * 缺省 1.0 / 0.94 / 0.84 / 1.6。intensity=0 才是真的关灯 ——
+             * `gpu.godSun(0)` 只关雾里的散射，直射光还在。
+             */
+            if (methodProp === 'sun') {
+              if (args.length < 4) {
+                clcWarnings.push('gpu.sun(r, g, b, intensity) expects 4 arguments');
+                return '0';
+              }
+              const f = args.map((a: string) => `(float)(${a})`);
+              return `(sl_gpu_sun(${f.slice(0, 4).join(', ')}), 0LL)`;
+            }
+            /* 渲染参数分组：原来这些量只有 SEED_GPU_* 环境变量能动，语言层够不着。
+               参数个数不足时按 0 补齐（0 = 不改 / 关闭），所以可以只写关心的前几个。 */
+            {
+              const groups: Record<string, { fn: string; n: number; desc: string }> = {
+                shadow: { fn: 'sl_gpu_shadow', n: 5, desc: 'gpu.shadow(on, angleDeg, taps, searchRadius, maxPenumbra)' },
+                ao: { fn: 'sl_gpu_ao', n: 4, desc: 'gpu.ao(strength, radius, bias, direct)' },
+                bloom: { fn: 'sl_gpu_bloom', n: 4, desc: 'gpu.bloom(threshold, near, far, scatter)' },
+                surface: { fn: 'sl_gpu_surface', n: 4, desc: 'gpu.surface(spec, ibl, ambient, texMod)' },
+                sunDisc: { fn: 'sl_gpu_sun_disc', n: 1, desc: 'gpu.sunDisc(radians)' },
+                fogShape: { fn: 'sl_gpu_fog_shape', n: 2, desc: 'gpu.fogShape(density, phaseG)' },
+                emissive: { fn: 'sl_gpu_emissive', n: 4, desc: 'gpu.emissive(norm, threshold, lmStrength, emStrength)' },
+                emissiveBake: { fn: 'sl_gpu_emissive_bake', n: 3, desc: 'gpu.emissiveBake(on, refreshFrames, res)' },
+                radiosity: { fn: 'sl_gpu_radiosity', n: 3, desc: 'gpu.radiosity(on, bounce, strength)' },
+                psoCache: { fn: 'sl_gpu_pso_cache', n: 1, desc: 'gpu.psoCache(on)' },
+              };
+              const grp = groups[methodProp];
+              if (grp) {
+                if (args.length < grp.n) clcWarnings.push(`${grp.desc} expects ${grp.n} arguments`);
+                const vals: string[] = [];
+                for (let k = 0; k < grp.n; k++) vals.push(`(float)(${args[k] ?? '0'})`);
+                return `(${grp.fn}(${vals.join(', ')}), 0LL)`;
+              }
+            }
+            /**
+             * `gpu.text(x y scale r g b str)`：GPU 文字（HUD）。
+             * GPU 模式下 win32.drawText 不显示（WM_PAINT 被 gpu_owned 短路），
+             * 所以 GPU 场景的文字必须走这条通道。8x8 位图字体，小写自动转大写。
+             * x,y=屏幕像素左上角，scale=每点位边长，r/g/b=0..1。
+             */
+            if (methodProp === 'text') {
+              if (args.length < 7) {
+                clcWarnings.push('gpu.text(x, y, scale, r, g, b, str) expects 7 arguments');
+                return '0';
+              }
+              const rr = `(unsigned int)(((float)(${args[3]}) < 0.0 ? 0.0 : ((float)(${args[3]}) > 1.0 ? 1.0 : (float)(${args[3]}))) * 255.0)`;
+              const gg = `(unsigned int)(((float)(${args[4]}) < 0.0 ? 0.0 : ((float)(${args[4]}) > 1.0 ? 1.0 : (float)(${args[4]}))) * 255.0)`;
+              const bb = `(unsigned int)(((float)(${args[5]}) < 0.0 ? 0.0 : ((float)(${args[5]}) > 1.0 ? 1.0 : (float)(${args[5]}))) * 255.0)`;
+              const col = `(0xFF000000u | (${bb} << 16) | (${gg} << 8) | ${rr})`;
+              return `(sl_gpu_text((int)(${args[0]}), (int)(${args[1]}), (int)(${args[2]}), ${col}, ${args[6]}), 0LL)`;
             }
             if (methodProp === 'tex') {
               if (args.length < 2) {
@@ -13915,16 +15368,35 @@ export function compileToC(source: string, options: any = {}): string {
               return `(sl_gpu_heat(${f.slice(0, 4).join(', ')}), 0LL)`;
             }
             /**
-             * `gpu.pointLight(x, y, z, power, r, g, b)`：动态点光源，照亮世界几何（地面/墙）。
-             * power=0 关闭。火焰等自发光物体用它把光投到周围，而不是画一张假贴图。
+             * `gpu.pointLight(x, y, z, power, r, g, b[, radius[, range]])`：动态点光源（支持球体半径与射程）。
+             * power=0 关闭。7 参走默认半径/自动射程，8-9 参可精细指定球体半径与物理射程。
              */
             if (methodProp === 'pointLight') {
               if (args.length < 7) {
-                clcWarnings.push('gpu.pointLight(x,y,z,power,r,g,b) expects 7 arguments');
+                clcWarnings.push('gpu.pointLight(x,y,z,power,r,g,b[,radius[,range]]) expects at least 7 arguments');
                 return '0';
               }
               const f = args.map((a: string) => `(float)(${a})`);
-              return `(sl_gpu_point_light(${f.slice(0, 7).join(', ')}), 0LL)`;
+              if (args.length === 7)
+                return `(sl_gpu_point_light(${f.slice(0, 7).join(', ')}), 0LL)`;
+              const rad = f[7] || '0.0f';
+              const rng = f[8] || '0.0f';
+              return `(sl_gpu_point_light_ex(0, ${f.slice(0, 7).join(', ')}, ${rad}, ${rng}), 0LL)`;
+            }
+            /**
+             * `gpu.pointLightSlot(slot, x, y, z, power, r, g, b[, radius[, range]])`：多动态点光源（slot 0..15）。
+             * 按功率降序前 4 盏自动带 512²×6 全向软阴影，并照亮体积雾与微尘。
+             */
+            if (methodProp === 'pointLightSlot') {
+              if (args.length < 8) {
+                clcWarnings.push('gpu.pointLightSlot(slot,x,y,z,power,r,g,b[,radius[,range]]) expects at least 8 arguments');
+                return '0';
+              }
+              const slotExpr = `(int)(${args[0]})`;
+              const f = args.slice(1).map((a: string) => `(float)(${a})`);
+              const rad = f[7] || '0.0f';
+              const rng = f[8] || '0.0f';
+              return `(sl_gpu_point_light_ex(${slotExpr}, ${f.slice(0, 7).join(', ')}, ${rad}, ${rng}), 0LL)`;
             }
             /**
              * `gpu.grade(exposure, bloom, grain)`：只影响合成 pass。
@@ -13937,6 +15409,21 @@ export function compileToC(source: string, options: any = {}): string {
               }
               const f = args.map((a: string) => `(float)(${a})`);
               return `(sl_gpu_grade(${f.slice(0, 3).join(', ')}), 0LL)`;
+            }
+            /**
+             * `gpu.autoExposure(on, key, speed)`：自动曝光（eye adaptation）。
+             * on=1 开、0 关（关后曝光回到 grade / SEED_GPU_EXPOSURE 的手动值）。
+             * key = 场景几何平均亮度要落到的线性值（0.18 中灰；暗场景想更亮给 0.3~0.5）。
+             * speed = 每秒收敛比例（1~3）。参数不足按 0 补齐 → 用内置默认 key 0.18 / speed 1.5。
+             */
+            if (methodProp === 'autoExposure') {
+              if (args.length < 1) {
+                clcWarnings.push('gpu.autoExposure(on, key, speed) expects at least 1 argument');
+                return '0';
+              }
+              const vals = [args[0], args[1] ?? '0', args[2] ?? '0'];
+              const f = vals.map((a: string) => `(float)(${a})`);
+              return `(sl_gpu_auto_exposure(${f.join(', ')}), 0LL)`;
             }
             if (methodProp === 'mesh') {
               if (args.length < 2) {
@@ -14304,6 +15791,14 @@ export function compileToC(source: string, options: any = {}): string {
             if (methodProp === 'stopSound') {
               return '(long long)sl_win32_stop_sound()';
             }
+            /** `win32.isKeyDownGlobal(vk)`：整机键状态（不要求本窗口有焦点；嵌入子场景时宿主仍能读 ESC）。 */
+            if (methodProp === 'isKeyDownGlobal') {
+              if (args.length < 1) {
+                clcWarnings.push('win32.isKeyDownGlobal(vk) expects 1 argument');
+                return '0';
+              }
+              return '(long long)sl_win32_is_key_down_global((int)(' + args[0] + '))';
+            }
             if (methodProp === 'isKeyDown') {
               if (args.length < 1) {
                 clcWarnings.push('win32.isKeyDown(keyCode) expects 1 argument');
@@ -14327,13 +15822,85 @@ export function compileToC(source: string, options: any = {}): string {
             if (methodProp === 'mouseWheel') {
               return '(long long)sl_win32_mouse_wheel()';
             }
+            /** `win32.image(path, x, y, w, h)`：BMP 双线性缩放画进软件帧缓冲（同路径只加载一次）。 */
+            /** `win32.drawLines(x, y, lineH, color, text)`：按 \n 拆分逐行绘制。 */
+            if (methodProp === 'drawLines') {
+              if (args.length < 5) {
+                clcWarnings.push('win32.drawLines(x, y, lineH, color, text) expects 5 arguments');
+                return '0';
+              }
+              return `(sl_win32_draw_text_lines((int)(${args[0]}), (int)(${args[1]}), (int)(${args[2]}), (uint32_t)(unsigned long long)(${args[3]}), ${args[4]}), 0LL)`;
+            }
+            if (methodProp === 'image') {
+              if (args.length < 5) {
+                clcWarnings.push('win32.image(path, x, y, w, h) expects 5 arguments');
+                return '0';
+              }
+              return `(sl_win32_ui_image(${args[0]}, (int)(${args[1]}), (int)(${args[2]}), (int)(${args[3]}), (int)(${args[4]})), 0LL)`;
+            }
+            /** `win32.exeDir()`：当前 exe 所在目录。 */
+            if (methodProp === 'exeDir') {
+              return 'sl_win32_exe_dir()';
+            }
+            /**
+             * `win32.runScene(id)`：单进程内切换到第 id 个场景模块（总表专用）。
+             *
+             * 场景的 `sl_user_main` 直接跑在总表窗口上：不创建子窗口、不跨进程 SetParent，
+             * 场景内按 ESC 由运行时 `sl_win32_scene_mode` 统一结束循环并回到总表。
+             */
+            if (methodProp === 'runScene') {
+              if (args.length < 1) {
+                clcWarnings.push('win32.runScene(id) expects 1 argument');
+                return '0';
+              }
+              return `(sl_gallery_run_scene((int)(${args[0]})), 0LL)`;
+            }
+            /** `win32.embedLaunch(exe, cwd, x, y, w, h)`：启动场景并嵌入当前窗口内容区。 */
+            if (methodProp === 'embedLaunch') {
+              if (args.length < 6) {
+                clcWarnings.push('win32.embedLaunch(exe, cwd, x, y, w, h) expects 6 arguments');
+                return '0';
+              }
+              return `sl_win32_embed_launch(${args[0]}, ${args[1]}, (int)(${args[2]}), (int)(${args[3]}), (int)(${args[4]}), (int)(${args[5]}))`;
+            }
+            /** `win32.embedState()`：0=无场景 1=运行中 2=已退出（已清理）。 */
+            if (methodProp === 'embedState') {
+              return 'sl_win32_embed_state()';
+            }
+            /** `win32.embedResize(x, y, w, h)`：宿主内容区变化时更新嵌入位置。 */
+            if (methodProp === 'embedResize') {
+              if (args.length < 4) {
+                clcWarnings.push('win32.embedResize(x, y, w, h) expects 4 arguments');
+                return '0';
+              }
+              return `(sl_win32_embed_resize((int)(${args[0]}), (int)(${args[1]}), (int)(${args[2]}), (int)(${args[3]})), 0LL)`;
+            }
+            /** `win32.embedClose()`：结束嵌入场景并恢复列表。 */
+            if (methodProp === 'embedClose') {
+              return '(sl_win32_embed_close(), 0LL)';
+            }
             clcWarnings.push(`unsupported win32.${methodProp}() for CLC Win32`);
             return '0';
           }
-          if (instanceVars.has(objName)) {
-            const cls = classDefs.get(instanceVars.get(objName)!);
+          /**
+           * **链式接收者的方法调用**（seed-three Q2）：`a.next.bump()` 的接收者
+           * 是 Member，`instanceVars` 查不到链键，此前整条落空生成 `sl_unknown()`。
+           * 接收者静态类型是类实例指针（`SlXxx*`）时按该类方法分派——
+           * 与 instanceVars 同一套实参整形逻辑，只是类名来源不同。
+           *
+           * 解析器走**声明链**（chainRecvClass）：`o.p.setX` → o: M（instanceVars）
+           * → M.p: SlV3*（类属性表）→ V3 —— 不经过 exprType 的启发式优先级链
+           * （那里字段名提示/映射兜底会把 `o.p` 污染成 SlMap*，实测 probe7）。
+           */
+          let recvClsName = instanceVars.get(objName) || '';
+          if (!recvClsName && calleeObj.object) {
+            const chainClsName = chainRecvClass(calleeObj.object);
+            if (chainClsName) recvClsName = chainClsName;
+          }
+          if (recvClsName) {
+            const cls = classDefs.get(recvClsName);
             if (cls && cls.methods.has(methodProp)) {
-              const cn0 = instanceVars.get(objName)!;
+              const cn0 = recvClsName;
               const pts0 = funcParamTypes.get(`${cn0}_${methodProp}`);
               const argNodes0 = expr.arguments || expr.args || [];
               const cargs0 = args.map((a: string, i: number) => {
@@ -14604,8 +16171,12 @@ export function compileToC(source: string, options: any = {}): string {
             if (isClosureType(pushValType)) return `(sl_arr_push(${objExpr}, ${boxClosurePtr(args[0], pushValType)}), 0)`;
             return `(sl_arr_push(${objExpr}, ${boxValExpr(pushValType, dupBorrowedStr(pushValType, pushValExpr, args[0]))}), 0)`;
           }
-          if (methodProp === 'pop') return `sl_arr_pop(${objExpr})`;
-          if (methodProp === 'shift') return `sl_arr_shift(${objExpr})`;
+          if (methodProp === 'pop' || methodProp === 'shift') {
+            const arrNode = expr.object || (objName ? { type: 'Identifier', name: objName } : null);
+            const et = containerElemTypeOf(arrNode);
+            const call = `sl_arr_${methodProp}(${objExpr})`;
+            return (et === 'char*' || et === 'SlArray*' || et === 'SlMap*') ? `(${et})${call}` : call;
+          }
           if (methodProp === 'reverse') return `sl_arr_reverse(${objExpr})`;
           if (methodProp === 'sort') return `sl_arr_sort(${objExpr})`;
           if (methodProp === 'indexOf') {
@@ -14647,7 +16218,7 @@ export function compileToC(source: string, options: any = {}): string {
             const unboxFind = (call: string): string => {
               const tmp = `_fa_${++_tempIdCounter}`;
               if (findElemType === 'char*') {
-                return `({SlArray* ${tmp} = ${call}; ${tmp}->len > 0 ? sl_arr_getval(${tmp}, 0).sval : "";})`;
+                return `({SlArray* ${tmp} = ${call}; char* _fs = ${tmp}->len > 0 ? strdup(sl_arr_getval(${tmp}, 0).sval) : strdup(""); ${tmp}->len = 0; sl_release_arr(${tmp}); _fs;})`;
               }
               if (findElemType === 'double') {
                 return `({SlArray* ${tmp} = ${call}; ${tmp}->len > 0 ? sl_arr_getval(${tmp}, 0).dval : 0.0;})`;
@@ -14737,9 +16308,9 @@ export function compileToC(source: string, options: any = {}): string {
           if (methodProp === 'lower') return `sl_str_lower(${objExpr})`;
           if (methodProp === 'trim') return `sl_str_trim(${objExpr})`;
           if (methodProp === 'replace') return `sl_str_replace(${objExpr}, ${args[0]}, ${args[1]})`;
-          if (methodProp === 'substring') return `sl_str_substring(${objExpr}, ${args[0]}, ${args.length > 1 ? args[1] : '-1'})`;
+          if (methodProp === 'substring') return `sl_str_substring(${objExpr}, ${args[0]}, ${args.length > 1 ? args[1] : 'SL_ARG_OMIT'})`;
           if (methodProp === 'split') return `sl_str_split(${objExpr}, ${args[0]})`;
-          if (methodProp === 'charAt') return `sl_str_charAt(${objExpr}, ${args[0]})`;
+          if (methodProp === 'charAt') return `sl_str_charAt_strict(${objExpr}, ${args[0]})`;
           if (methodProp === 'startsWith') return `sl_str_startsWith(${objExpr}, ${args[0]})`;
           if (methodProp === 'endsWith') return `sl_str_endsWith(${objExpr}, ${args[0]})`;
           if (methodProp === 'repeat') return `sl_str_repeat(${objExpr}, ${args[0]})`;
@@ -14791,14 +16362,28 @@ export function compileToC(source: string, options: any = {}): string {
         /* 设备常驻张量（OpenCL）：整条训练链留在显存，handle 为注册表下标。 */
         if (name === 'gpuTensorReady' && options.gpu) return `sl_gpu_tensor_ready()`;
         if (name === 'gpuTensorError' && options.gpu) return `sl_gpu_tensor_error()`;
+        if (name === 'gpuTensorStats' && options.gpu) return `sl_gpu_tensor_stats(${args[0] || '0'})`;
         if (name === 'gpuTensorFrom' && options.gpu) return `sl_gpu_tensor_from(${args[0]})`;
         if (name === 'gpuTensorTo' && options.gpu) return `sl_gpu_tensor_to(${args[0]}, ${args[1] || '0'})`;
         if (name === 'gpuTensorFree' && options.gpu) return `sl_gpu_tensor_free(${args[0]})`;
         if (name === 'gpuTensorGather' && options.gpu) return `sl_gpu_tensor_gather(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorGatherIdx' && options.gpu) return `sl_gpu_tensor_gather_idx(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'}, ${args[3] || '1'}, ${args[4] || '0'})`;
+        if (name === 'gpuTensorZeros' && options.gpu) return `sl_gpu_tensor_zeros(${args[0] || '0'})`;
+        if (name === 'gpuTensorAlloc' && options.gpu) return `sl_gpu_tensor_alloc(${args[0] || '0'})`;
         if (name === 'gpuTensorIm2Col' && options.gpu) return `sl_gpu_tensor_im2col(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'}, ${args[8] || '1'}, ${args[9] || '1'})`;
         if (name === 'gpuTensorCol2Im' && options.gpu) return `sl_gpu_tensor_col2im(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'}, ${args[8] || '1'}, ${args[9] || '1'})`;
+        if (name === 'gpuTensorConv' && options.gpu) return `sl_gpu_tensor_conv(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'}, ${args[8] || '0'}, ${args[9] || '1'}, ${args[10] || '1'}, ${args[11] || '0'})`;
+        if (name === 'gpuTensorConvBwdW' && options.gpu) return `sl_gpu_tensor_conv_bwd_w(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'}, ${args[8] || '0'}, ${args[9] || '1'}, ${args[10] || '1'}, ${args[11] || '0'})`;
+        if (name === 'gpuTensorWinoWeight' && options.gpu) return `sl_gpu_tensor_wino_weight(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorWinoIn' && options.gpu) return `sl_gpu_tensor_wino_in(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'})`;
+        if (name === 'gpuTensorWinoConv' && options.gpu) return `sl_gpu_tensor_wino_conv(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'})`;
+        if (name === 'gpuTensorWinoDy' && options.gpu) return `sl_gpu_tensor_wino_dy(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'})`;
+        if (name === 'gpuTensorWinoDw' && options.gpu) return `sl_gpu_tensor_wino_dw(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'})`;
+        if (name === 'gpuTensorWinoDx' && options.gpu) return `sl_gpu_tensor_wino_dx(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'})`;
         if (name === 'gpuTensorMaxpool' && options.gpu) return `sl_gpu_tensor_maxpool(${args[0]}, ${args[1]}, ${args[2]}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'}, ${args[8] || '0'})`;
         if (name === 'gpuTensorMaxpoolBwd' && options.gpu) return `sl_gpu_tensor_maxpool_bwd(${args[0]}, ${args[1]}, ${args[2]}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'}, ${args[8] || '0'})`;
+        if (name === 'gpuTensorMaxpoolEx' && options.gpu) return `sl_gpu_tensor_maxpool_ex(${args[0]}, ${args[1]}, ${args[2]}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'}, ${args[8] || '0'}, ${args[9] || '0'}, ${args[10] || '0'}, ${args[11] || '0'}, ${args[12] || '0'})`;
+        if (name === 'gpuTensorMaxpoolBwdEx' && options.gpu) return `sl_gpu_tensor_maxpool_bwd_ex(${args[0]}, ${args[1]}, ${args[2]}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'}, ${args[8] || '0'}, ${args[9] || '0'}, ${args[10] || '0'}, ${args[11] || '0'}, ${args[12] || '0'}, ${args[13] || '0'})`;
         if (name === 'gpuTensorAvgpool' && options.gpu) return `sl_gpu_tensor_avgpool(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'})`;
         if (name === 'gpuTensorAvgpoolBwd' && options.gpu) return `sl_gpu_tensor_avgpool_bwd(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'})`;
         if (name === 'gpuTensorDwConv' && options.gpu) return `sl_gpu_tensor_dwconv(${args[0]}, ${args[1]}, ${args[2]}, ${args[3]}, ${args[4] || '0'}, ${args[5] || '0'}, ${args[6] || '0'}, ${args[7] || '0'}, ${args[8] || '0'}, ${args[9] || '0'}, ${args[10] || '0'}, ${args[11] || '1'}, ${args[12] || '1'})`;
@@ -14813,13 +16398,40 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'gpuTensorMatmul' && options.gpu) return `sl_gpu_tensor_matmul(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, 0)`;
         if (name === 'gpuTensorMatmulTN' && options.gpu) return `sl_gpu_tensor_matmul(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, 1)`;
         if (name === 'gpuTensorMatmulNT' && options.gpu) return `sl_gpu_tensor_matmul(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, 2)`;
+        if (name === 'gpuTensorMatmulB' && options.gpu) return `sl_gpu_tensor_mm_batched(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '1'}, ${args[6] || '0'})`;
         if (name === 'gpuTensorAddBias' && options.gpu) return `sl_gpu_tensor_add_bias(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'})`;
         if (name === 'gpuTensorRelu' && options.gpu) return `sl_gpu_tensor_relu(${args[0]}, ${args[1] || '0'})`;
         if (name === 'gpuTensorReluBwd' && options.gpu) return `sl_gpu_tensor_relu_bwd(${args[0]}, ${args[1]}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorReluBwdBias' && options.gpu) return `sl_gpu_tensor_relu_bwd_bias(${args[0]}, ${args[1]}, ${args[2]}, ${args[3] || '0'}, ${args[4] || '0'})`;
+        if (name === 'gpuTensorSigmoid' && options.gpu) return `sl_gpu_tensor_sigmoid(${args[0]}, ${args[1] || '0'})`;
+        if (name === 'gpuTensorSigmoidBwd' && options.gpu) return `sl_gpu_tensor_sigmoid_bwd(${args[0]}, ${args[1]}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorTanh' && options.gpu) return `sl_gpu_tensor_tanh(${args[0]}, ${args[1] || '0'})`;
+        if (name === 'gpuTensorTanhBwd' && options.gpu) return `sl_gpu_tensor_tanh_bwd(${args[0]}, ${args[1]}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorMulInto' && options.gpu) return `sl_gpu_tensor_mul_into(${args[0]}, ${args[1]}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorScatterAdd' && options.gpu) return `sl_gpu_tensor_scatter_add(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'})`;
         if (name === 'gpuTensorSumRows' && options.gpu) return `sl_gpu_tensor_sum_rows(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'})`;
         if (name === 'gpuTensorCE' && options.gpu) return `sl_gpu_tensor_ce(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '0.0'})`;
         if (name === 'gpuTensorCEOff' && options.gpu) return `sl_gpu_tensor_ce_off(${args[0]}, ${args[1]}, ${args[2]}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0.0'}, ${args[6] || '0'})`;
         if (name === 'gpuTensorAdamW' && options.gpu) return `sl_gpu_tensor_adamw(${args[0]}, ${args[1]}, ${args[2]}, ${args[3]}, ${args[4] || '0'}, ${args[5] || '0.001'}, ${args[6] || '0.9'}, ${args[7] || '0.999'}, ${args[8] || '1e-8'}, ${args[9] || '0.0'}, ${args[10] || '1.0'}, ${args[11] || '1.0'})`;
+        /* Transformer 基础算子（2026-11-30）：全部 out-of-place，返回新 handle。 */
+        if (name === 'gpuTensorAdd' && options.gpu) return `sl_gpu_tensor_add(${args[0]}, ${args[1]}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorSub' && options.gpu) return `sl_gpu_tensor_sub(${args[0]}, ${args[1]}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorMul' && options.gpu) return `sl_gpu_tensor_mul(${args[0]}, ${args[1]}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorScale' && options.gpu) return `sl_gpu_tensor_scale(${args[0]}, ${args[1] || '1.0'}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorExp' && options.gpu) return `sl_gpu_tensor_exp(${args[0]}, ${args[1] || '0'})`;
+        if (name === 'gpuTensorRowSum' && options.gpu) return `sl_gpu_tensor_rowsum(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorSoftmax' && options.gpu) return `sl_gpu_tensor_softmax(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorSoftmaxBwd' && options.gpu) return `sl_gpu_tensor_softmax_bwd(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'})`;
+        if (name === 'gpuTensorLayernorm' && options.gpu) return `sl_gpu_tensor_layernorm(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'}, ${args[3] || '1e-5'})`;
+        if (name === 'gpuTensorLayernormBwd' && options.gpu) return `sl_gpu_tensor_layernorm_bwd(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'}, ${args[4] || '1e-5'})`;
+        if (name === 'gpuTensorTranspose' && options.gpu) return `sl_gpu_tensor_transpose(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'})`;
+        if (name === 'gpuTensorMulCols' && options.gpu) return `sl_gpu_tensor_mulcols(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'})`;
+        if (name === 'gpuTensorAddCols' && options.gpu) return `sl_gpu_tensor_addcols(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'})`;
+        if (name === 'gpuTensorRope' && options.gpu) return `sl_gpu_tensor_rope(${args[0]}, ${args[1]}, ${args[2]}, ${args[3] || '0'}, ${args[4] || '0'}, ${args[5] || '0'})`;
+        if (name === 'gpuTensorTransposeB' && options.gpu) return `sl_gpu_tensor_transpose_b(${args[0]}, ${args[1] || '0'}, ${args[2] || '0'}, ${args[3] || '1'})`;
+        if (name === 'gpuTensorAddMask' && options.gpu) return `sl_gpu_tensor_addmask(${args[0]}, ${args[1]}, ${args[2] || '0'}, ${args[3] || '0'})`;
+        if (name === 'gpuTensorSumBatch' && options.gpu) return `sl_gpu_tensor_sumbatch(${args[0]}, ${args[1] || '0'}, ${args[2] || '1'})`;
+        if (name === 'gpuTensorRepBatch' && options.gpu) return `sl_gpu_tensor_repbatch(${args[0]}, ${args[1] || '0'}, ${args[2] || '1'})`;
         if (name === 'gpuSum') return options.gpu ? `sl_gpu_arr_sum(${args[0]})` : `sl_arr_sum(${args[0]})`;
         if (name === 'gpuRange' && options.gpu) return `sl_gpu_arr_range(${args[0] || '0'}, ${args[1] || '0'}, ${args[2] || '1'})`;
         if (name === 'gpuScale' && options.gpu) return `sl_gpu_arr_scale(${args[0]}, ${args[1]})`;
@@ -14939,7 +16551,10 @@ export function compileToC(source: string, options: any = {}): string {
           const at = argExpr ? exprType(argExpr) : 'long long';
           /* 动态值（`SlValue`）按运行时 tag 取长度。 */
           if (at === 'SlValue') return `sl_to_int(sl_rt_len(${args[0]}))`;
-          if (at === 'char*') return `(long long)strlen(${args[0]})`;
+          /* len(string) 与解释器(JS .length)对齐：按 UTF-16 code unit 计，不是 UTF-8 字节。 */
+          if (at === 'char*') return `sl_str_utf16_len(${args[0]})`;
+          /* 映射的长度是键个数；原先统一走 sl_arr_len，gcc 报指针类型不匹配。 */
+          if (at === 'SlMap*') return `sl_map_size(${args[0]})`;
           /**
            * **未知类型但来自调用的值按数组指针处理**：`a = factory.create("array")`
            * 的静态类型是默认 long long，实际位模式是 `SlArray*`（动态返回值）。
@@ -14951,6 +16566,22 @@ export function compileToC(source: string, options: any = {}): string {
               || topInitExprs.get(argExpr.name);
             if (init && (init.type === 'Call' || init.type === 'FunctionCall')) {
               return `sl_arr_len((SlArray*)(void*)(${args[0]}))`;
+            }
+          }
+          /**
+           * **字段值类型未知，但调用点前面已用 `isArr(x)` 确认是数组**
+           * （`len(node.params)`）：字段读生成 `sl_to_int(sl_map_get(...))`，
+           * 直接送进 `sl_arr_len` 就是 int→pointer 错。按字段读取的同一口径
+           * 从 SlValue 里取 `.aval`。
+           */
+          if (at === 'long long' && argExpr?.type === 'Member') {
+            if (argExpr.computed) {
+              const keyExpr = mapKeyExpr(argExpr.property, cExpr(argExpr.property));
+              return `sl_arr_len(sl_map_get(${cExpr(argExpr.object)}, ${keyExpr}, sl_null()).aval)`;
+            }
+            const pn = typeof argExpr.property === 'string' ? argExpr.property : (argExpr.property?.name || '');
+            if (pn) {
+              return `sl_arr_len(sl_map_get(${mapObjectForField(argExpr.object, pn)}, "${pn}", sl_null()).aval)`;
             }
           }
           return `sl_arr_len(${args[0]})`;
@@ -15182,8 +16813,11 @@ export function compileToC(source: string, options: any = {}): string {
           if (args.length === 2) return `sl_arr_range((${args[0]}) - 1, (${args[1]}) - 1, -1)`;
           return `sl_arr_range(${args.join(', ')})`;
         }
-        if (name === 'pop') return `sl_arr_pop(${args[0]})`;
-        if (name === 'shift') return `sl_arr_shift(${args[0]})`;
+        if (name === 'pop' || name === 'shift') {
+          const et = containerElemTypeOf((expr.arguments || expr.args || [])[0]);
+          const call = `sl_arr_${name}(${args[0]})`;
+          return (et === 'char*' || et === 'SlArray*' || et === 'SlMap*') ? `(${et})${call}` : call;
+        }
         if (name === 'slice') return `sl_arr_slice(${args[0]}, ${args[1]}, ${args.length > 2 ? args[2] : 'SL_ARG_OMIT'})`;
         if (name === 'concat') {
           // 闭包/函数形参在 C 侧一律 long long（闭包 ABI），传给数组内置时补位强转。
@@ -15193,8 +16827,43 @@ export function compileToC(source: string, options: any = {}): string {
           return `sl_arr_concat(${c0}, ${c1})`;
         }
         if (name === 'unique') return `sl_arr_unique(${args[0]})`;
-        if (name === 'find') return `sl_arr_find(${args[0]}, ${args[1]})`;
-        if (name === 'findIndex') return `sl_arr_findIndex(${args[0]}, ${args[1]})`;
+        if (name === 'find' || name === 'findIndex') {
+          /**
+           * **普通调用形式的 `find` / `findIndex`**：第二参是闭包时走 `_closure`
+           * 变体，否则 gcc 报 `incompatible type for argument 2 of 'sl_arr_find'`
+           * （`sl_arr_find` 要的是 C 函数指针，实参却是 SlClosure 结构体）。
+           * `find` 的 `_closure` 变体返回"单元素数组"，按元素类型拆箱；字符串元素
+           * 复制成自有副本后再释放临时数组（数组持有元素的引用）。
+           */
+          const rawArgs = expr.arguments || expr.args || [];
+          const fnArg = rawArgs[1];
+          const arrArg = rawArgs[0];
+          const elemHint = arrArg?.type === 'Identifier' ? arrayElemTypeOf(arrArg.name) : 'long long';
+          const wrapFn = (argName: string): string => {
+            const fnName = cFuncName(argName);
+            const wn = ensureClosureWrapper(fnName, 1);
+            return `(SlClosure){ .fn = ${wn}, .ctx = NULL, .rtag = ${wrapperRetTag(wn)} }`;
+          };
+          let closureArg = '';
+          if (fnArg && (fnArg.type === 'FunctionDef' || fnArg.type === 'Function'
+              || fnArg.type === 'ArrowFunction' || fnArg.type === 'Arrow')) {
+            closureArg = compileClosure(fnArg, false, [elemHint], arrArg?.name || '', true);
+          } else if (fnArg && fnArg.type === 'Identifier' && userFuncNames.has(fnArg.name)) {
+            closureArg = wrapFn(fnArg.name);
+          }
+          if (!closureArg) return `sl_arr_${name}(${args[0]}, ${args[1]})`;
+          const call = `sl_arr_${name}_closure(${args[0]}, ${closureArg})`;
+          if (name === 'findIndex') return call;
+          const tmp = `_fa_${++_tempIdCounter}`;
+          if (elemHint === 'char*') {
+            /**
+             * 字符串元素是**借用**的（`sl_arr_from` 不 retain 字符串），所以复制一份
+             * 再释放临时数组；释放前把 len 置 0，避免数组析构去释放借来的字符串。
+             */
+            return `({SlArray* ${tmp} = ${call}; char* _fs = ${tmp}->len > 0 ? strdup(sl_arr_getval(${tmp}, 0).sval) : strdup(""); ${tmp}->len = 0; sl_release_arr(${tmp}); _fs;})`;
+          }
+          return `({SlArray* ${tmp} = ${call}; long long _fv = ${tmp}->len > 0 ? sl_arr_get(${tmp}, 0) : 0; sl_release_arr(${tmp}); _fv;})`;
+        }
         /**
          * 普通调用形式的 `every` / `some`：第二参是闭包时走 `_closure` 变体。
          * 否则 `sl_arr_every(arr, <SlClosure>)` 与 `long long (*fn)(long long)`
@@ -15230,15 +16899,15 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'lower') return `sl_str_lower(${args[0]})`;
         if (name === 'trim') return `sl_str_trim(${args[0]})`;
         if (name === 'replace') return `sl_str_replace(${args[0]}, ${args[1]}, ${args[2]})`;
-        if (name === 'substring') return `sl_str_substring(${args[0]}, ${args[1]}, ${args.length > 2 ? args[2] : '-1'})`;
+        if (name === 'substring') return `sl_str_substring(${args[0]}, ${args[1]}, ${args.length > 2 ? args[2] : 'SL_ARG_OMIT'})`;
         if (name === 'split') return `sl_str_split(${args[0]}, ${args[1]})`;
-        if (name === 'charAt') return `sl_str_charAt(${args[0]}, ${args[1]})`;
+        if (name === 'charAt') return `sl_str_charAt_strict(${args[0]}, ${args[1]})`;
         if (name === 'startsWith') return `sl_str_startsWith(${args[0]}, ${args[1]})`;
         if (name === 'endsWith') return `sl_str_endsWith(${args[0]}, ${args[1]})`;
         if (name === 'repeat') return `sl_str_repeat(${args[0]}, ${args[1]})`;
         if (name === 'strIndexOf') return `sl_str_indexOf(${args[0]}, ${args[1]})`;
         if (name === 'strIncludes') return `sl_str_includes(${args[0]}, ${args[1]})`;
-        if (name === 'strLen') return `(long long)strlen(${args[0]})`;
+        if (name === 'strLen') return `sl_str_utf16_len(${args[0]})`;
         if (name === 'strLastIndexOf') return `sl_str_lastIndexOf(${args[0]}, ${args[1]})`;
         if (name === 'padStart') return `sl_str_padStart(${args[0]}, ${args[1]}, ${args.length > 2 ? args[2] : '" "'})`;
         if (name === 'padEnd') return `sl_str_padEnd(${args[0]}, ${args[1]}, ${args.length > 2 ? args[2] : '" "'})`;
@@ -15249,7 +16918,13 @@ export function compileToC(source: string, options: any = {}): string {
               || (at.startsWith('Sl') && at.endsWith('*'))) return `((${args[0]}) != NULL)`;
           return `sl_toBool(${args[0]})`;
         }
-        if (name === 'lastIndexOf') return `sl_arr_lastIndexOf(${args[0]}, ${args[1]})`;
+        if (name === 'lastIndexOf') {
+          /* 与全局 indexOf 一致：字符串走 sl_str_*，数组走 sl_arr_*。
+             原先一律走 sl_arr_lastIndexOf，`lastIndexOf(s, "b")` 传 char* 直接编不过。 */
+          const a0Last = (expr.arguments || expr.args || [])[0];
+          if (a0Last && exprType(a0Last) === 'char*') return `sl_str_lastIndexOf(${args[0]}, ${args[1]})`;
+          return `sl_arr_lastIndexOf(${args[0]}, ${args[1]})`;
+        }
         if (name === 'unshift') {
           const unshiftArgExpr = (expr.arguments || expr.args || [])[1];
           const unshiftArgType = unshiftArgExpr ? exprType(unshiftArgExpr) : 'long long';
@@ -15258,6 +16933,7 @@ export function compileToC(source: string, options: any = {}): string {
         if (name === 'entries') return `sl_map_entries(${args[0]})`;
         if (name === 'sleep') return `(sl_sleep(${args[0]}), 0)`;
         if (name === 'readFile') return `sl_readFile(${args[0]})`;
+        if (name === 'readF32') return `sl_read_f32(${args[0]})`;
         if (name === 'writeFile') return `sl_writeFile(${args[0]}, ${args[1]})`;
         if (name === 'fileExists' || name === 'exists') return `sl_fileExists(${args[0]})`;
         if (name === 'mkdir') return `sl_mkdir(${args[0]})`;
@@ -16180,6 +17856,8 @@ export function compileToC(source: string, options: any = {}): string {
       if (x.type === 'NumberLiteral' || x.type === 'Number') return `SL_BOX_INT((long long)(${cExpr(x)}))`;
       if (x.type === 'BooleanLiteral' || x.type === 'Boolean') return `SL_BOX_BOOL(${cExpr(x)})`;
       if (x.type === 'NullLiteral' || x.type === 'Null') return 'sl_null()';
+      /** `undefined` 是独立 tag，不能当整数 0（否则与 null/0 的比较恒真）。 */
+      if (x.type === 'Identifier' && x.name === 'undefined') return 'sl_undefined_value()';
       return null;
     };
     if (isDynExpr(l) || isDynExpr(r)) {
@@ -16195,8 +17873,15 @@ export function compileToC(source: string, options: any = {}): string {
     if (!n || n.type !== 'Member' || !n.computed) return null;
     const on = n.object?.type === 'Identifier' ? n.object.name : '';
     if (!on || !isDynamicValueName(on)) return null;
-    const keyExpr = mapKeyExpr(n.property, cExpr(n.property));
-    return `sl_map_get(sl_${on}.mval, ${keyExpr}, sl_null())`;
+    /**
+     * 动态值的下标可能是**数组**（AST 的 `args` / `body`）也可能是映射
+     * （`node[k]`）。原先固定生成 `sl_map_get(sl_v.mval, …)`：数组值走
+     * `.mval` 读到的是同一 union 里的错误字段，原生侧直接段错误
+     * （AST 探针 id_nested_array）。`sl_v_index` 按运行时 tag 分派，
+     * 与解释器 `evaluateMember` 的数组/映射/字符串三条路径一致。
+     */
+    const keyExpr = boxToSlValue(cExpr(n.property), exprType(n.property));
+    return `sl_v_index(sl_${on}, ${keyExpr})`;
   }
 
   /** `SlValue` 局部变量的赋值：保持完整值（借用），不做所有权转移。 */
@@ -16287,6 +17972,15 @@ export function compileToC(source: string, options: any = {}): string {
             && v && v.type === 'Member' && v.computed && exprType(v.object) === 'SlMap*') {
           cand.add(t.name);
         }
+        /**
+         * **从显式 `: value` 函数取值的局部量是动态值**：`operand = evalSeed(...)`
+         * 若按普通局部推成 SlArray*，赋值会被解箱成 `.aval`，后续算术全错。
+         */
+        if (t?.type === 'Identifier' && t.name && v
+            && (v.type === 'Call' || v.type === 'FunctionCall')) {
+          const cn = v.callee?.name || (typeof v.callee === 'string' ? v.callee : '');
+          if (cn && funcReturnTypes.get(cn) === 'SlValue') cand.add(t.name);
+        }
       });
       for (const nm of cand) {
         const check = (node: any, allowed: boolean): boolean => {
@@ -16303,6 +17997,28 @@ export function compileToC(source: string, options: any = {}): string {
             if (v?.type === 'Identifier' && v.name === nm) return true;
             return check(v, false);
           }
+          /** 动态值参与比较/算术是正常用法（`-operand`、`left * right`、`v == undefined`）。 */
+          if (node.type === 'BinaryOp' || node.type === 'Binary' || node.type === 'BinaryExpr') {
+            const other = (() => {
+              const l = node.left, r = node.right;
+              if (l?.type === 'Identifier' && l.name === nm) return r;
+              if (r?.type === 'Identifier' && r.name === nm) return l;
+              return null;
+            })();
+            if (other) {
+              if (other.type === 'Identifier' && cand.has(other.name)) return true;
+              return check(other, false);
+            }
+          }
+          if (node.type === 'Unary' || node.type === 'UnaryExpr' || node.type === 'UnaryOp') {
+            const o = node.operand || node.argument;
+            if (o?.type === 'Identifier' && o.name === nm) return true;
+          }
+          /** `left[i]` / `len(left)` / `push(a, left[i])` 也是动态值的合法用法。 */
+          if (node.type === 'Member' && node.computed
+              && node.object?.type === 'Identifier' && node.object.name === nm) {
+            return check(node.property, false);
+          }
           if (node.type === 'Call' || node.type === 'FunctionCall') {
             const callee = node.callee;
             const cname = callee?.type === 'Identifier' ? callee.name : '';
@@ -16310,7 +18026,24 @@ export function compileToC(source: string, options: any = {}): string {
             if (cname === 'type' || cname === 'typeof') {
               return args.every((a: any, i: number) => check(a, i === 0));
             }
+            /** 容器内建：第一个实参是动态值本身，不算"窄用途之外"。 */
+            if (['len', 'push', 'keys', 'str', 'type', 'typeof'].includes(cname)) {
+              return args.every((a: any) => (a?.type === 'Identifier' && a.name === nm)
+                || check(a, false));
+            }
             const userCall = !!cname && userFuncNames.has(cname);
+            /**
+             * **闭包形参调用**（`isArr(v)` / `isObj(v)`）：被调方是函数值，
+             * 实参按 `SlValue` 槽位传递，动态值正是它要接受的输入。
+             * 缺这一条时 `v = node[k]` 的候选会被判成"用途过宽"，
+             * 退回 `SlArray*`，传给闭包时按 SL_ARR 装箱 —— 运行时映射被
+             * 误判成数组并解引用 `encoding`（原生 AST 探针 segfault 实测）。
+             */
+            const closureParamCall = !!cname && !!currentFuncParams
+              && currentFuncParams.includes(cname);
+            if (closureParamCall) {
+              return args.every((a: any) => check(a, true));
+            }
             if (!userCall && callee && !check(callee, false)) return false;
             return args.every((a: any) => check(a, userCall));
           }
@@ -16614,6 +18347,11 @@ export function compileToC(source: string, options: any = {}): string {
   }
 
   function cStmt(stmt: any, indent: number = 1): string {
+    if (stmt.type === 'StructDef' || stmt.type === 'EnumDef' || stmt.type === 'ExternBlock'
+        || stmt.type === 'ExternFn' || stmt.type === 'ExternInterfaceDef'
+        || stmt.type === 'CImport' || stmt.type === 'CLink') {
+      return '';
+    }
     const pad = '    '.repeat(indent);
     switch (stmt.type) {
       case 'ClassDef': {
@@ -17004,8 +18742,15 @@ export function compileToC(source: string, options: any = {}): string {
                   returnExpr = boxToSlValue(returnExpr, valueStaticType(vnode));
                 }
               } else if (unwrapped.value && exprType(unwrapped.value) === 'SlValue') {
-                /* 动态返回值 → 方法静态返回类型。 */
-                returnExpr = unboxFromSlValue(returnExpr, retType);
+                /**
+                 * 动态返回值 → 方法静态返回类型。
+                 * `char*` 必须是**自有堆内存**：`unboxFromSlValue` 默认给 `sl_to_str`
+                 * （静态环形缓冲），调用方按契约释放就会 free 静态区（实测
+                 * `P.sum()` 被 `print` 释放后 0xC0000005）。
+                 */
+                returnExpr = retType === 'char*'
+                  ? `sl_to_str_owned(${returnExpr})`
+                  : unboxFromSlValue(returnExpr, retType);
               }
               /**
                * 方法返回容器指针，而表达式静态类型是 `long long`（典型：返回闭包调用的
@@ -17049,10 +18794,33 @@ export function compileToC(source: string, options: any = {}): string {
                 if ((isId || isThisField) && !returnExpr.includes('retain(')) {
                   returnExpr = `${retainFn}(${returnExpr})`;
                 }
-              } else if (retType === 'char*' && unwrapped.value?.type === 'Member'
-                  && unwrapped.value.object?.type === 'Identifier' && unwrapped.value.object.name === 'this'
-                  && !returnExpr.includes('strdup(')) {
-                returnExpr = `strdup(${returnExpr})`;
+              } else if (retType === 'char*') {
+                /**
+                 * **方法返回字符串的统一所有权**（2026-11-28）。
+                 * 调用方按"自有内存"释放返回值，所以方法必须交出自有副本：
+                 * 字面量 / `this.<字段>` / 形参 / 全局 / 借用标识符 → `strdup`；
+                 * 本方法 `let` 出来的局部字符串 → 所有权随 return 转移，不复制。
+                 * 函数那条路（cStmt 的 Return）同口径。
+                 */
+                const vnode = unwrapped.value;
+                const e = returnExpr.trim();
+                const consumed = e.startsWith('sl_val_to_str_owned_or_null(') || e.includes('strdup(');
+                if (!consumed) {
+                  const isLit = vnode?.type === 'StringLiteral' || vnode?.type === 'TextLiteral';
+                  const isThisField = vnode?.type === 'Member'
+                    && vnode.object?.type === 'Identifier' && vnode.object.name === 'this';
+                  if (isLit || isThisField) {
+                    returnExpr = `strdup(${returnExpr})`;
+                  } else if (vnode?.type === 'Identifier') {
+                    const idName = String(vnode.name || '');
+                    const fLocals = funcLocalVarTypes.get(`${className}_${method.name}`);
+                    const ownedLocal = !!fLocals && fLocals.has(idName)
+                      && !methodParamNames.has(idName)
+                      && !trueTopVars.has(idName)
+                      && !escapedLocalsOf(`${className}_${method.name}`).has(idName);
+                    if (!ownedLocal) returnExpr = `strdup(${returnExpr})`;
+                  }
+                }
               }
               if (methodLocalCleanup) {
                 methodBody.push(`    { ${retType} _r = ${returnExpr};\n${methodLocalCleanup}\n    return _r; }`);
@@ -17081,6 +18849,18 @@ export function compileToC(source: string, options: any = {}): string {
         return '';
       }
       case 'FunctionDef': {
+        if (!currentFuncName && cNative.nativeFns.has(stmt.name)) {
+          const info = cNative.nativeFns.get(stmt.name)!;
+          try {
+            const emitted = emitNativeFunction(info, cNative);
+            cNativeProtos.push(emitted.proto);
+            cNativeFuncs.push(emitted.def);
+          } catch (err) {
+            if (err instanceof CNativeError) throw new ClcCompileError([err.message]);
+            throw err;
+          }
+          return '';
+        }
         const params = (stmt.params || []);
         const isNested = currentFuncName !== null;
         if (isNested) {
@@ -17249,7 +19029,30 @@ export function compileToC(source: string, options: any = {}): string {
         }
         const declKw = (vname: string): string => (tryAssigned.has(vname) ? 'volatile ' : '');
         if (localVarTypesMap) {
-          for (const [vname, vtype] of localVarTypesMap) {
+          for (const [vname, vtype0] of localVarTypesMap) {
+            /**
+             * **声明类型纠正：初始化表达式是字符串 ⇒ 这个变量就是 `char*`**（2026-11-28）。
+             *
+             * `let _cv = _cb[_ci]`（`_cb` 是字符串）里，`exprType` 在形参类型定型**之前**
+             * 求值，`_cv` 落成 `long long`；随后 `_cv` 参与算术（`_cc ^ _cv`）又被记成
+             * "数值用法"证据，反过来锁死这个错误结论。结果生成
+             * `long long sl__cv; … _si__cv = sl_str_charAt(...)` —— 指针被截断，
+             * 运行期访问违例（examples/seed_pptx：解释器正常，CLC 产物 0xC0000005）。
+             *
+             * 这里就地改 `funcLocalVarTypes` 里的值：`varType()` 读的是**同一个 Map**，
+             * 所以声明、赋值、使用点三处自动一致，不用逐个改生成逻辑。
+             */
+            let vtype = vtype0;
+            {
+              const initExpr = funcInitExprs.get(vname);
+              const selfRef = initExpr && initExpr.type === 'Identifier' && initExpr.name === vname;
+              if (initExpr && !selfRef && vtype !== 'char*' && vtype !== 'SlValue' && !isClosureType(vtype)) {
+                if (exprType(initExpr) === 'char*') {
+                  vtype = 'char*';
+                  localVarTypesMap.set(vname, 'char*');
+                }
+              }
+            }
             if (topLocals.has(vname) && !shadowTopLocal(vname, vtype)) continue;
             if (nestedFuncNames.has(vname)) continue;
             const init = funcInitExprs.get(vname);
@@ -17274,7 +19077,7 @@ export function compileToC(source: string, options: any = {}): string {
             }
           }
         }
-        const varDeclCode = localVarDecls.length > 0 ? localVarDecls.join('\n') + '\n' : '';
+        let varDeclCode = localVarDecls.length > 0 ? localVarDecls.join('\n') + '\n' : '';
         const savedVarInitedInDecl = new Set(varInitedInDecl);
         const savedFuncInitExprs = currentFuncInitExprs;
         const savedFuncName = currentFuncName;
@@ -17283,6 +19086,49 @@ export function compileToC(source: string, options: any = {}): string {
         currentFuncParams = params.map((p: any) => typeof p === 'string' ? p : p.name);
         for (const v of funcVarInited) varInitedInDecl.add(v);
         currentFuncInitExprs = funcInitExprs;
+
+        /**
+         * **声明类型回填**（2026-11-28，三端一致性）—— 放在 `currentFuncName` 设置**之后**。
+         *
+         * 之前这个文件在 17804 就把 `varDeclCode` 拼死了，而 `currentFuncName` 要到
+         * 17809 才指向本函数。于是 `exprType(形参)` 查不到 `funcParamTypes`，
+         * `let _cv = _cb[_ci]`（`_cb` 是字符串）落成 `long long`：
+         *   - 声明 `long long sl__cv`
+         *   - 赋值 `sl__cv = sl_str_charAt(...)`（char*）
+         *   - ACAE 还按 int 生成影子 `_si__cv`
+         * → 指针截断，运行期访问违例（examples/seed_pptx 的 CLC 产物 0xC0000005）。
+         *
+         * 此刻 `currentFuncName` / `currentFuncParams` 就位，`exprType` 给出的才是
+         * 与 body 生成完全一致的结论，所以在这里回填并重拼声明。
+         */
+        if (localVarTypesMap) {
+          const markCharIndex = (n: any): void => {
+            if (!n || typeof n !== 'object') return;
+            if (Array.isArray(n)) { n.forEach(markCharIndex); return; }
+            if (n.type === 'Function' || n.type === 'Arrow' || n.type === 'ArrowFunction' || n.type === 'FunctionDef') return;
+            if (n.type === 'Assignment' || n.type === 'Assign' || n.type === 'LetDecl' || n.type === 'VarDecl') {
+              const tg = n.target || n.left || (n.name ? { type: 'Identifier', name: n.name } : null);
+              const vl = n.value || n.right || n.init;
+              if (tg?.type === 'Identifier' && tg.name && vl?.type === 'Member' && vl.computed) {
+                const cur = localVarTypesMap.get(tg.name);
+                if ((cur === undefined || cur === 'long long') && exprType(vl.object) === 'char*') {
+                  localVarTypesMap.set(tg.name, 'char*');
+                  for (let di = 0; di < localVarDecls.length; di++) {
+                    const mm = /^(\s*(?:volatile )?)long long (sl_\w+) = 0;$/.exec(localVarDecls[di]);
+                    if (mm && mm[2] === `sl_${tg.name}`) { localVarDecls[di] = `${mm[1]}char* ${mm[2]} = 0;`; break; }
+                  }
+                }
+              }
+            }
+            for (const k of Object.keys(n)) {
+              if (k === 'type') continue;
+              const v = (n as any)[k];
+              if (v && typeof v === 'object') markCharIndex(v);
+            }
+          };
+          body.forEach(markCharIndex);
+          varDeclCode = localVarDecls.length > 0 ? localVarDecls.join('\n') + '\n' : '';
+        }
 
         if (memoizable.has(stmt.name) && params.length === 1) {
           const pname = typeof params[0] === 'string' ? params[0] : params[0].name;
@@ -17444,6 +19290,10 @@ export function compileToC(source: string, options: any = {}): string {
             && currentFuncName && funcReturnTypes.get(currentFuncName) === 'SlValue') {
           const vt = val ? valueStaticType(val) : '';
           if (!val || val.type === 'NullLiteral' || val.type === 'Null') return `${pad}return sl_null();`;
+          /** `undefined` 必须有自己的 tag，不能按裸指针装成整数（否则与 null/0 混淆）。 */
+          if (val && val.type === 'Identifier' && val.name === 'undefined') {
+            return `${pad}return sl_undefined_value();`;
+          }
           if (vt === 'SlValue') return `${pad}return ${expr};`;
           return `${pad}return ${boxToSlValue(expr, vt)};`;
         }
@@ -17579,21 +19429,49 @@ export function compileToC(source: string, options: any = {}): string {
          * 悬垂指针/双重释放（实测 `scn_run_length_encoding` 0xC0000374）。
          * 局部变量不受影响：它们的所有权本来就随 `return` 转移（genCleanup 已排除）。
          */
-        if (fnRetT === 'char*' && val && val.type === 'Identifier'
-            && trueTopVars.has(val.name) && exprType(val) === 'char*') {
-          expr = `strdup(${expr})`;
+        if (fnRetT === 'char*' && val && val.type === 'Identifier' && exprType(val) === 'char*') {
+          const nm = String(val.name || '');
+          const fLocals = currentFuncName ? funcLocalVarTypes.get(currentFuncName) : undefined;
+          /**
+           * 只有**本函数自有**的局部字符串可以转移所有权；形参 / 全局 / 闭包捕获 /
+           * 借用的 for-in 元素都要复制一份，否则调用方会 free 别人的内存。
+           */
+          const ownedLocal = !!fLocals && fLocals.has(nm)
+            && !(currentFuncParams || []).includes(nm)
+            && !(currentClosureCaptured && currentClosureCaptured.has(nm))
+            && !trueTopVars.has(nm)
+            && !escapedLocalsOf(currentFuncName).has(nm)
+            && !borrowedContainerLocals.get(currentFuncName || '')?.has(nm)
+            && !currentMemoFn;
+          if (!ownedLocal) expr = `strdup(${expr})`;
         }
         /**
          * **容器返回值的所有权契约**：函数出口会 `genCleanup` 释放自己的局部容器，
          * 调用方也会 `release` 返回值。若返回的是**借来的标识符**（形参 / 外层局部），
          * 两边会释放同一个对象 → 双重释放（实测 `fn identity(x) { return x }` 退出 0xC0000374）。
          * 返回前 retain 一次，让引用计数配平；Member 读取在 cExpr 里已 retain，不重复。
+         *
+         * ⚠️ **只有借来的才需要 retain**（2026-11-27）：函数自己 `let` 出来的容器，
+         * 所有权本来就在函数内（`return` 的清理已把它排除），直接把这一份引用交给
+         * 调用方即可。此前对所有标识符无条件 retain，导致
+         *     fn mk(n) { let a = []; ...; return a }
+         * 每次调用引用计数都停在 1，绑定到局部的调用方再释放一次后仍剩 1
+         * —— **每个返回容器的函数调用泄漏一个容器**（MNIST 32/64 训练到第 7 个
+         * epoch 时耗尽内存，0xC0000005，见文档 §16.9）。
          */
-        if (val && val.type === 'Identifier'
+        if (val && val.type === 'Identifier' && val.name !== 'undefined'
             && (fnRetT === 'SlMap*' || fnRetT === 'SlArray*' || fnRetT === 'SlSet*')) {
           const retainFn = fnRetT === 'SlMap*' ? 'sl_map_retain'
             : fnRetT === 'SlArray*' ? 'sl_arr_retain' : 'sl_set_retain';
-          expr = `${retainFn}(${expr})`;
+          const nm = String(val.name || '');
+          const fLocals = currentFuncName ? funcLocalVarTypes.get(currentFuncName) : undefined;
+          const ownedLocal = !!fLocals && fLocals.has(nm)
+            && !(currentFuncParams || []).includes(nm)
+            && !(currentClosureCaptured && currentClosureCaptured.has(nm))
+            && !escapedLocalsOf(currentFuncName).has(nm)
+            && !borrowedContainerLocals.get(currentFuncName || '')?.has(nm)
+            && !currentMemoFn;
+          if (!ownedLocal) expr = `${retainFn}(${expr})`;
         }
         /**
          * **`return` 必须先跑完挂起的 finally**（JS 语义）。
@@ -17800,9 +19678,12 @@ export function compileToC(source: string, options: any = {}): string {
            */
           {
             const cObjName = t.object?.type === 'Identifier' ? t.object.name : '';
-            const cIsMap = exprType(t.object) === 'SlMap*' || (!!cObjName && objectVars.has(cObjName));
+            /** 字符串下标（含来自 keys() 的变量）只可能是映射字段写。 */
+            const cKeyIsString = exprType(t.property) === 'char*';
+            const cIsMap = exprType(t.object) === 'SlMap*' || (!!cObjName && objectVars.has(cObjName)) || cKeyIsString;
             if (cIsMap) {
               const valType = v ? exprType(v) : 'long long';
+              const cObjMap = exprType(t.object) === 'SlMap*' ? obj : `(SlMap*)(void*)(${obj})`;
               /** `sl_map_set` 的 key 是 `const char*`，非字符串 key 要先装箱再转字符串。 */
               const keyType = exprType(t.property);
               const keyExpr = keyType === 'char*'
@@ -17812,7 +19693,7 @@ export function compileToC(source: string, options: any = {}): string {
                   : `sl_to_str(${boxFnForType(keyType)}(${keyType === 'long long' ? '(long long)' : ''}${prop}))`;
               /** 动态值原样写回：字符串要复制、容器要 retain（运行时 helper）。 */
               if (valType === 'SlValue' && v?.type === 'Identifier') {
-                return `${pad}sl_map_set_dynamic(${obj}, ${keyExpr}, sl_${v.name});`;
+                return `${pad}sl_map_set_dynamic(${cObjMap}, ${keyExpr}, sl_${v.name});`;
               }
               /**
                * `result[k] = a[k]`（值类型未知）：**整值拷贝**，别解箱。
@@ -17822,7 +19703,7 @@ export function compileToC(source: string, options: any = {}): string {
                */
               if (valType === 'long long') {
                 const rawVal = mapLookupValue(v);
-                if (rawVal) return `${pad}sl_map_set(${obj}, ${keyExpr}, ${rawVal});`;
+                if (rawVal) return `${pad}sl_map_set(${cObjMap}, ${keyExpr}, ${rawVal});`;
               }
               /**
                * **`m[k] = null` 必须存 `SL_NULL`**（第八十二轮）：此前按 long long
@@ -17831,7 +19712,7 @@ export function compileToC(source: string, options: any = {}): string {
                * （LRU 的 `cache[oldKey] = null` 淘汰失效，lruGet3=0）。
                */
               if (v && (v.type === 'NullLiteral' || v.type === 'Null')) {
-                return `${pad}sl_map_set(${obj}, ${keyExpr}, sl_null());`;
+                return `${pad}sl_map_set(${cObjMap}, ${keyExpr}, sl_null());`;
               }
               /**
                * **闭包值写进映射**：`this.registry[type] = creator`。
@@ -17840,9 +19721,9 @@ export function compileToC(source: string, options: any = {}): string {
                * 闭包按堆指针（SL_PTR）装箱，读回端解箱调用。
                */
               if (isClosureType(valType)) {
-                return `${pad}sl_map_set(${obj}, ${keyExpr}, ${boxClosurePtr(val, valType)});`;
+                return `${pad}sl_map_set(${cObjMap}, ${keyExpr}, ${boxClosurePtr(val, valType)});`;
               }
-              return `${pad}sl_map_set(${obj}, ${keyExpr}, ${boxValExpr(valType, val)});`;
+              return `${pad}sl_map_set(${cObjMap}, ${keyExpr}, ${boxValExpr(valType, val)});`;
             }
           }
           {
@@ -18060,6 +19941,18 @@ export function compileToC(source: string, options: any = {}): string {
             return `${pad}{ char* _old = sl_${name}; sl_${name} = strdup(${rhs}); ${strOldRelease(name)} }`;
           }
           /**
+           * **字符串目标 + 用户函数返回类型未知**（`name = declName(node, isObj)`）。
+           * 被调函数可能返回字段名字符串，也可能返回节点对象；CLC 把返回值
+           * 停在 long long，赋给 char* 就是 int→pointer 错。按动态值口径做
+           * 位级转换（与闭包内写通顶层字符串变量同一策略）。
+           */
+          if (v && (v.type === 'Call' || v.type === 'FunctionCall')) {
+            const calleeName2 = v.callee?.name || (typeof v.callee === 'string' ? v.callee : '');
+            if (calleeName2 && userFuncNames.has(calleeName2) && exprType(v) === 'long long') {
+              return `${pad}{ char* _old = sl_${name}; sl_${name} = (char*)(long long)(${rhs}); ${strOldRelease(name)} }`;
+            }
+          }
+          /**
            * **`char*` 目标 + 成员访问右值**（`name = expr.callee.name`）：按**目标类型**取字符串成员。
            *
            * 不这样做的话成员访问会落成整数读取 `sl_to_int(sl_map_get(...))`，
@@ -18107,6 +20000,18 @@ export function compileToC(source: string, options: any = {}): string {
            */
           if (v && v.type === 'Member' && v.computed && exprType(v.object) === 'SlMap*') {
             const __src = `sl_map_get(${cExpr(v.object)}, ${cExpr(v.property)}, sl_null()).sval`;
+            return `${pad}{ char* _old = sl_${name}; ${strSrcAssign(__src)} sl_${name} = _src; ${strOldRelease(name)} }`;
+          }
+          /**
+           * **R2b：目标已知是字符串、数组元素类型未知**（`k = keysOf(node)[i]`）。
+           *
+           * 数组读取默认落成 `sl_arr_get`（返回 long long），随后借用分支
+           * `strdup(<整数>)` → gcc `makes pointer from integer`。按目标类型
+           * 改用 `sl_arr_getval(...).sval`，与已知 char* 元素数组同口径。
+           */
+          if (v && v.type === 'Member' && v.computed && exprType(v.object) === 'SlArray*'
+              && exprType(v) === 'long long') {
+            const __src = `sl_arr_getval(${cExpr(v.object)}, ${cExpr(v.property)}).sval`;
             return `${pad}{ char* _old = sl_${name}; ${strSrcAssign(__src)} sl_${name} = _src; ${strOldRelease(name)} }`;
           }
           /**
@@ -18164,9 +20069,35 @@ export function compileToC(source: string, options: any = {}): string {
           return `${pad}sl_${name} = (${vt})(void*)(${rhs});`;
         }
         if (vt === 'SlArray*') {
+          /**
+           * **R2d：数组目标 + 字段值类型未知**（`params = f.params`）。
+           * `SlMap*` 目标上面已有同样的兜底，数组这边此前直接把
+           * `sl_to_int(sl_map_get(…))` 赋给 `SlArray*`，gcc 报
+           * `assignment to 'SlArray *' from 'long long int'`。按目标类型
+           * 从 SlValue 里取 `.aval` 并 retain。
+           */
+          if (v && v.type === 'Member' && exprType(v) === 'long long') {
+            const __pn = typeof v.property === 'string' ? v.property : (v.property?.name || '');
+            if (v.computed) {
+              const keyExpr = mapKeyExpr(v.property, cExpr(v.property));
+              const av = `sl_arr_retain((sl_map_get(${cExpr(v.object)}, ${keyExpr}, sl_null())).aval)`;
+              return `${pad}{ SlArray* _old = sl_${name}; sl_${name} = ${av}; sl_release_arr(_old); }`;
+            }
+            if (__pn) {
+              const av = `sl_arr_retain(sl_map_get(${mapObjectForField(v.object, __pn)}, "${__pn}", sl_null()).aval)`;
+              return `${pad}{ SlArray* _old = sl_${name}; sl_${name} = ${av}; sl_release_arr(_old); }`;
+            }
+          }
           const rhsA = v && (v.type === 'Identifier'
             || (v.type === 'Member' && exprType(v) === 'SlArray*' && !rhs.includes('sl_arr_retain(')))
             ? `sl_arr_retain(${rhs})` : rhs;
+          /* 同上：被调函数可能已经改写同一个全局数组，跳过旧值释放以免双重释放。 */
+          if (v && (v.type === 'Call' || v.type === 'FunctionCall')) {
+            const calA = (v as any).callee?.name || '';
+            const aliasA = funcReturnsGlobalAlias.get(calA);
+            const retA = aliasA && aliasA !== name ? ' sl_arr_retain(_av2);' : '';
+            return `${pad}{ SlArray* _av2 = ${rhsA};${retA} if (sl_${name} != _av2) { SlArray* _old = sl_${name}; sl_${name} = _av2; sl_release_arr(_old); } }`;
+          }
           return `${pad}{ SlArray* _old = sl_${name}; sl_${name} = ${rhsA}; sl_release_arr(_old); }`;
         }
         if (vt === 'SlMap*') {
@@ -18206,6 +20137,25 @@ export function compileToC(source: string, options: any = {}): string {
           const rhsM = v && (v.type === 'Identifier'
             || (v.type === 'Member' && exprType(v) === 'SlMap*' && !rhs.includes('sl_map_retain(')))
             ? `sl_map_retain(${rhs})` : rhs;
+          /**
+           * **被调函数可能已经改写同一个全局 —— 那就不能再 release 旧值**（2026-11-28）。
+           *
+           * SeedLang 的函数内赋值**写穿全局**（解释器实测：`x=1; fn f(){x=2}; f()` → 3）。
+           * 于是 `counts = countChars(…)` 这种写法里，被调函数内部 `counts = {}`
+           * 会先把 `sl_counts` 换掉并**在函数内 sl_release_map(_old)**；
+           * 回来调用点又 `sl_release_map(_old)` 一次 → **双重释放**，堆损坏
+           * （tests/seed/scenarios/scn_string_advanced，0xC0000374）。
+           *
+           * 判据取"返回值与被赋值变量是不是同一个对象"：是 → 函数已接管，跳过；
+           * 否 → 保持原来的旧值释放语义。两种情形都不泄漏。
+           */
+          const sameObj = v && (v.type === 'Call' || v.type === 'FunctionCall');
+          if (sameObj) {
+            const calNm = (v as any).callee?.name || '';
+            const aliasG = funcReturnsGlobalAlias.get(calNm);
+            const retCode = aliasG && aliasG !== name ? ' sl_map_retain(_mv2);' : '';
+            return `${pad}{ SlMap* _mv2 = ${rhsM};${retCode} if (sl_${name} != _mv2) { SlMap* _old = sl_${name}; sl_${name} = _mv2; sl_release_map(_old); } }`;
+          }
           return `${pad}{ SlMap* _old = sl_${name}; sl_${name} = ${rhsM}; sl_release_map(_old); }`;
         }
         /**
@@ -18229,6 +20179,9 @@ export function compileToC(source: string, options: any = {}): string {
       }
       case 'VarDecl':
       case 'LetDecl': {
+        if (stmt.typeExpr && isCNativeTypeNode(stmt.typeExpr, cNative)) {
+          throw new ClcCompileError([`原生类型局部变量只能在原生函数内使用（${stmt.name}: ${stmt.typeExpr.kind === 'cnum' ? stmt.typeExpr.name : 'C 类型'}）`]);
+        }
         const name = stmt.name || (stmt.target?.name) || 'v';
         const initVal = stmt.value || stmt.init;
         if (initVal && topInitExprs.has(name) && topInitExprs.get(name) === initVal && varInitedInDecl.has(name)) {
@@ -18254,6 +20207,40 @@ export function compileToC(source: string, options: any = {}): string {
             ? `sl_val_to_str_owned_or_null(${value.trim().slice(0, -5)})`
             : `(${value} ? strdup(${value}) : NULL)`;
           return `${pad}sl_${name} = ${owned};`;
+        }
+        /**
+         * **容器别名声明要 retain**（2026-11-27）。
+         *
+         * `let b = a` 原先直接生成 `sl_b = sl_a;`，而函数出口会分别释放 `a` 和 `b`
+         * —— 同一个对象被释放两次（实测 `fn f(){ let a=[1 2 3]; let b=a; return len(b) }`
+         * 直接退出失败）。容器是引用语义，声明别名必须自己持有一份引用。
+         */
+        const containerVT = vt === 'SlArray*' || vt === 'SlMap*';
+        if (containerVT && initVal && initVal.type === 'Identifier'
+            && exprType(initVal) === vt) {
+          const retFn = vt === 'SlArray*' ? 'sl_arr_retain' : 'sl_map_retain';
+          const relFn = vt === 'SlArray*' ? 'sl_release_arr' : 'sl_release_map';
+          return `${pad}{ ${vt} _old_${name} = sl_${name}; sl_${name} = ${retFn}(${value}); ${relFn}(_old_${name}); }`;
+        }
+        /**
+         * **循环体内重新声明的容器必须释放旧值**（2026-11-27）。
+         *
+         * `while (...) { let x = mk() ... }` 在 C 里是同一个变量反复赋值；原实现
+         * 只覆盖指针、不释放上一轮的对象，于是每轮泄漏一个容器（实测
+         * `churn(300000)` 泄漏约 300 MB）。这里对**产生新所有权**的初始化加一次
+         * 释放旧值：函数调用 / 数组字面量 / 已 retain 的读取。
+         */
+        if (initVal && (vt === 'SlArray*' || vt === 'SlMap*')) {
+          const relFn = vt === 'SlArray*' ? 'sl_release_arr' : 'sl_release_map';
+          const retPrefix = vt === 'SlArray*' ? 'sl_arr_retain(' : 'sl_map_retain(';
+          const t = initVal.type;
+          const ownedInit = t === 'CallExpression' || t === 'Call'
+            || (t === 'ArrayLiteral' && vt === 'SlArray*')
+            || (t === 'ObjectLiteral' && vt === 'SlMap*')
+            || value.trim().startsWith(retPrefix);
+          if (ownedInit) {
+            return `${pad}{ ${vt} _old_${name} = sl_${name}; sl_${name} = ${value}; ${relFn}(_old_${name}); }`;
+          }
         }
         return `${pad}sl_${name} = ${value};`;
       }
@@ -18434,7 +20421,7 @@ export function compileToC(source: string, options: any = {}): string {
               return t === 'char*' || t === 'SlArray*' || t === 'SlMap*'
                 || t === 'double' || t === 'float'
                 || (t.startsWith('Sl') && t.endsWith('*')) || isClosureType(t);
-            });
+            }, trueTopVars);
             const condHasParticleCount = /\bsl_particleCount\b/.test(cond);
             let i32Cond = condHasParticleCount ? cond.replace(/\bsl_particleCount\b/g, '_n') : cond;
             const i32Prefix = condHasParticleCount ? `const int _n = (int)sl_particleCount; ` : '';
@@ -18721,6 +20708,22 @@ export function compileToC(source: string, options: any = {}): string {
                 })()
               : (iterIsSet ? 'char*'
                   : (iterIsCallArray ? (callElemT || 'char*') : _elemForBody0))));
+        /**
+         * **协程迭代的元素类型必须早于循环体生成。**
+         *
+         * `for v in gen()` 的循环变量类型此前只在生成循环骨架时决定（`sl_to_int`），
+         * 而循环体已经按 `long long` 生成完毕 —— 于是 `yield "x"` 被
+         * `print` 当指针打成天文数字（实测 2002597906992），
+         * 只有骨架改类型没用。这里在 `genLoopBody()` 之前把 yield 类型写进
+         * `forInElemTypes`，body 与骨架才会一致。
+         */
+        const _coroIterCallee = iterExpr?.type === 'Call' && iterExpr.callee?.type === 'Identifier'
+          && coroFns.has(iterExpr.callee.name) ? iterExpr.callee.name : '';
+        const _coroHint = _coroIterCallee ? coroYieldTypeOf(_coroIterCallee) : '';
+        const _elemForCoro = _coroHint && !(_elemForBody && _elemForBody !== 'long long')
+          ? _coroHint
+          : (_elemForBody
+              || (_coroIterCallee ? 'SlValue' : ''));
         const _prevElem = forInElemTypes.get(keyVar);
         /**
          * **循环变量一律遮蔽外层同名变量**（第三十九轮）：原来只在元素类型
@@ -18729,12 +20732,12 @@ export function compileToC(source: string, options: any = {}): string {
          * `sl_box_arr(sl_a)` 对上 `long long`（实测 hell_suite_2 柯里化闭包）。
          * 循环体内的名字语义就是元素，必须无条件覆盖。
          */
-        if (_elemForBody) forInElemTypes.set(keyVar, _elemForBody);
+        if (_elemForCoro) forInElemTypes.set(keyVar, _elemForCoro);
         /** 元素是容器 ⇒ 取到的是宿主内部指针（借用），cleanup 不得释放。 */
-        if (_elemForBody === 'SlArray*' || _elemForBody === 'SlMap*' || _elemForBody === 'char*') markBorrowedContainer(keyVar);
+        if (_elemForCoro === 'SlArray*' || _elemForCoro === 'SlMap*' || _elemForCoro === 'char*') markBorrowedContainer(keyVar);
         const genLoopBody = () => body.map((s: any) => cStmt(s, indent + 1)).join('\n');
         const bodyCode = genLoopBody();
-        if (_elemForBody) {
+        if (_elemForCoro) {
           if (_prevElem === undefined) forInElemTypes.delete(keyVar); else forInElemTypes.set(keyVar, _prevElem);
         }
         /**
@@ -18989,7 +20992,8 @@ export function compileToC(source: string, options: any = {}): string {
           return `${pad}{ SlArray* _keys = sl_map_keys(sl_${iterExpr.name}); for (int _i = 0; _i < _keys->len; _i++) {\n${pad}    char* sl_${keyVar} = sl_arr_getval(_keys, _i).sval;\n${bodyCode}\n${pad}} sl_release_arr(_keys); }`;
         }
         if (iterExpr?.type === 'Identifier' && stringVars.has(iterExpr.name)) {
-          return `${pad}{ int _len = (int)strlen(sl_${iterExpr.name}); for (int _i = 0; _i < _len; _i++) {\n${pad}    char* sl_${keyVar} = sl_str_charAt(sl_${iterExpr.name}, (long long)_i);\n${bodyCode}\n${pad}} }`;
+          /* 字符串按 UTF-16 code unit 迭代（与 len/charAt 一致），否则中文会被按字节拆开。 */
+          return `${pad}{ long long _len = sl_str_utf16_len(sl_${iterExpr.name}); for (long long _i = 0; _i < _len; _i++) {\n${pad}    char* sl_${keyVar} = sl_str_charAt(sl_${iterExpr.name}, _i);\n${bodyCode}\n${pad}} }`;
         }
         if (iterExpr?.type === 'Call') {
           const callName = iterExpr.callee?.name || '';
@@ -19183,11 +21187,52 @@ export function compileToC(source: string, options: any = {}): string {
           }
           return `${pad}for (int _i = 0; _i < ${iterArr}->len; _i++) {\n${pad}    ${elemDecl} sl_${keyVar} = ${elemAccess};\n${bodyCode}\n${pad}}`;
         }
+        /**
+         * **协程迭代**：`for v in gen(4) { … }`。
+         *
+         * 判据是静态的 —— 被迭代表达式是**对已知 coro 函数的直接调用**
+         * （`coroFns`，由 `lowerCoroutines` 收集，见本文件 :858）。协程在 SlValue
+         * 里是 `SL_PTR` 存的 `SlCoro*`，运行期与普通指针无法区分，所以只能靠语法识别。
+         * 变量形式（`g = gen(4)` 再 `for v in g`）靠静态类型 `SlValue` 识别（见下方
+         * `iterIsCoroValue`）；两者都识别不到时才会落到数值兜底。
+         *
+         * 生成的是**按需 resume**，不是 VM 的预展开（`len(coroutine)` 走 `_values`）：
+         * 两次 done 检查分别对应「上一轮已结束」和「这一轮 resume 跑完了函数体、
+         * 没有产生新 yield」—— 后者那次 `sl_coro_resume` 返回的是 `return` 值，
+         * 不能进循环体。
+         */
+        {
+          const iterCalleeName = iterExpr?.type === 'Call' && iterExpr.callee?.type === 'Identifier'
+            ? iterExpr.callee.name : '';
+          /**
+           * 变量形式 `g = gen(3)` 再 `for v in g`：`coroFns` 的调用返回类型是
+           * `SlValue`（见本文件 :4559 的返回类型推断），所以静态类型为 `SlValue`
+           * 的可迭代对象就是协程。CLC 里 `SlValue` 极少出现在别的表达式上。
+           */
+          const iterIsCoroValue = iterExpr?.type === 'Identifier' && varType(iterExpr.name) === 'SlValue';
+          if ((iterCalleeName && coroFns.has(iterCalleeName)) || iterIsCoroValue) {
+            const cv = `_coro_${keyVar}`;
+            /**
+             * 循环变量的 C 类型：`_elemForCoro` 已在 `genLoopBody()` 之前定好
+             * （用法证据优先，其次 `yield` 字面量类型），循环体与骨架用同一份，
+             * 否则 body 按 long long 生成、骨架按 char* 声明，`print` 会打出指针。
+             */
+            const declT = _elemForCoro || 'long long';
+            const elemDecl = declT || 'long long';
+            const elemInit = declT === 'SlValue' ? '_cvv' : unboxFromSlValue('_cvv', declT);
+            return `${pad}{ SlValue ${cv} = ${iterCode};\n`
+              + `${pad}  while (!sl_to_bool(sl_coro_done(${cv}))) {\n`
+              + `${pad}    SlValue _cvv = sl_coro_resume(${cv});\n`
+              + `${pad}    if (sl_to_bool(sl_coro_done(${cv}))) break;\n`
+              + `${pad}    ${elemDecl} sl_${keyVar} = ${elemInit};\n`
+              + `${bodyCode}\n${pad}  }\n${pad}}`;
+          }
+        }
         if (iterType === 'SlMap*') {
           return `${pad}{ SlArray* _keys = sl_map_keys(${iterCode}); for (int _i = 0; _i < _keys->len; _i++) {\n${pad}    char* sl_${keyVar} = sl_arr_getval(_keys, _i).sval;\n${bodyCode}\n${pad}} sl_release_arr(_keys); }`;
         }
         if (iterType === 'char*') {
-          return `${pad}for (int _i = 0; _i < (int)strlen(${iterCode}); _i++) {\n${pad}    char* sl_${keyVar} = sl_str_charAt(${iterCode}, (long long)_i);\n${bodyCode}\n${pad}}`;
+          return `${pad}for (long long _i = 0; _i < sl_str_utf16_len(${iterCode}); _i++) {\n${pad}    char* sl_${keyVar} = sl_str_charAt(${iterCode}, _i);\n${bodyCode}\n${pad}}`;
         }
         // 兜底不得把数组当数值迭代。
         //
@@ -19633,6 +21678,7 @@ ${pad}  sl_exception_val = ${excLocal}; longjmp(sl_catch_buf[sl_catch_depth - 1]
     for (const s0 of (program.statements || []) as any[]) {
       if (!s0 || (s0.type !== 'FunctionDef' && s0.type !== 'Function') || !s0.name) continue;
       const fname = s0.name;
+      if (cNative.nativeFns.has(fname)) continue;
       if (funcReturnTypes.get(fname) === 'SlValue') continue;
       const pts = funcParamTypes.get(fname);
       const dynamicParams = new Set<string>();
@@ -20038,6 +22084,8 @@ ${pad}  sl_exception_val = ${excLocal}; longjmp(sl_catch_buf[sl_catch_depth - 1]
     clcWinGui ? 'int sl_gpu_init(void);' : '',
     clcWinGui ? 'int sl_gpu_ok(void);' : '',
     clcWinGui ? 'void sl_gpu_res(int w, int h);' : '',
+    clcWinGui ? 'int sl_gpu_width(void);' : '',
+    clcWinGui ? 'int sl_gpu_height(void);' : '',
     clcWinGui ? 'void sl_gpu_begin(float r, float g, float b);' : '',
     clcWinGui
       ? 'void sl_gpu_camera(float ex, float ey, float ez, float ax, float ay, float az, float fovDeg, float zn, float zf);'
@@ -20048,7 +22096,7 @@ ${pad}  sl_exception_val = ${excLocal}; longjmp(sl_catch_buf[sl_catch_depth - 1]
       ? 'void sl_gpu_godray(float sigmaS, float sigmaT, float winR, float steps); /* volumetric godray: sigmaS=scatter(1/m) sigmaT=extinction(1/m) winR=radius(0=off) steps=0=default */'
       : '',
     clcWinGui
-      ? 'void sl_gpu_god_noise(float scale, float amount); /* fog density 3D noise: scale=freq(1/m) amount=0..1 (0=uniform) */'
+      ? 'void sl_gpu_god_noise(float scale, float amount, float drift); /* fog density 3D noise: scale=freq(1/m) amount=0..1 drift=m/s (0=static) */'
       : '',
     clcWinGui
       ? 'void sl_gpu_god_fog(float height); /* fog height falloff: dens = exp(-height * max(y,0)) */'
@@ -20056,12 +22104,59 @@ ${pad}  sl_exception_val = ${excLocal}; longjmp(sl_catch_buf[sl_catch_depth - 1]
     clcWinGui
       ? 'void sl_gpu_god_sun(float amount); /* sun scattering strength for volumetric fog (0=emitters only) */'
       : '',
+    clcWinGui
+      ? 'void sl_gpu_spot_light(float x, float y, float z, float dx, float dy, float dz, float power);'
+      : '',
+    clcWinGui
+      ? 'void sl_gpu_spot_cone(float innerDeg, float outerDeg, float r, float g, float b);'
+      : '',
+    clcWinGui
+      ? 'void sl_gpu_spot_falloff(float soften, float maxDist); /* spotlight: 1/(soften^2+d^2) falloff + max distance */'
+      : '',
+    clcWinGui
+      ? 'void sl_gpu_reflect(float strength, float blur, float planeY); /* planar reflection: strength 0=off, blur in mirror-texels, planeY = mirror plane height (m) */'
+      : '',
+    clcWinGui
+      ? 'void sl_gpu_reflect_walls(float strength, float blur, float xLeft, float xRight); /* side-wall planar reflection: x-axis planes, room between the two */'
+      : '',
+    clcWinGui
+      ? 'void sl_gpu_dust(float count, float size, float speed, float bright); /* spot-lit dust particles: count 0=off, size in m, speed m/s */'
+      : '',
+    clcWinGui
+      ? 'void sl_gpu_sky(float zenith, float horizon, float ground); /* sky radiance scale (0 = black background) */'
+      : '',
+    clcWinGui
+      ? 'void sl_gpu_sun(float r, float g, float b, float intensity); /* directional light colour + intensity (0 = off) */'
+      : '',
+    clcWinGui ? 'void sl_gpu_shadow(float on, float angleDeg, float taps, float searchRadius, float maxPenumbra);' : '',
+    clcWinGui ? 'void sl_gpu_ao(float strength, float radius, float bias, float direct);' : '',
+    clcWinGui ? 'void sl_gpu_bloom(float threshold, float nearW, float farW, float scatter);' : '',
+    clcWinGui ? 'void sl_gpu_surface(float spec, float ibl, float ambient, float texMod);' : '',
+    clcWinGui ? 'void sl_gpu_sun_disc(float rad);' : '',
+    clcWinGui ? 'void sl_gpu_pso_cache(float on);' : '',
+    clcWinGui ? 'void sl_gpu_fog_shape(float density, float phase);' : '',
+    clcWinGui ? 'void sl_gpu_emissive(float norm, float threshold, float lmStrength, float emStrength);' : '',
+    clcWinGui ? 'void sl_gpu_emissive_bake(float on, float refresh, float res);' : '',
+    clcWinGui ? 'void sl_gpu_radiosity(float on, float bounce, float strength);' : '',
+    clcWinGui
+      ? 'void sl_gpu_text(int x, int y, int scale, unsigned int color, const char *s);'
+      : '',
     clcWinGui ? 'void sl_gpu_tex(int slot, const char *path);' : '',
     clcWinGui ? 'void sl_gpu_bind(int slot);' : '',
     clcWinGui ? 'void sl_gpu_blend(int on);' : '',
     clcWinGui ? 'void sl_gpu_grade(float exposure, float bloom, float grain);' : '',
+    clcWinGui ? 'void sl_gpu_auto_exposure(float on, float key, float speed);' : '',
     clcWinGui ? 'void sl_gpu_heat(float x, float y, float r, float s);' : '',
     clcWinGui ? 'void sl_gpu_point_light(float x, float y, float z, float power, float r, float g, float b);' : '',
+    clcWinGui ? 'void sl_win32_ui_image(const char *path, int x, int y, int w, int h);' : '',
+    clcWinGui ? 'void sl_win32_draw_text_lines(int x, int y, int line_h, uint32_t color, const char *text);' : '',
+    clcWinGui ? 'char *sl_win32_exe_dir(void);' : '',
+    clcWinGui ? 'int sl_win32_embed_launch(const char *exe, const char *cwd, int x, int y, int w, int h);' : '',
+    clcWinGui ? 'int sl_gallery_run_scene(int id);' : '',
+    clcWinGui ? 'int sl_win32_embed_state(void);' : '',
+    clcWinGui ? 'void sl_win32_embed_resize(int x, int y, int w, int h);' : '',
+    clcWinGui ? 'void sl_win32_embed_close(void);' : '',
+    clcWinGui ? 'void sl_gpu_point_light_ex(int slot, float x, float y, float z, float power, float r, float g, float b, float radius, float range);' : '',
     clcWinGui ? 'void sl_gpu_mesh(const int *v, int nVerts);' : '',
     clcWinGui ? 'void sl_gpu_end(void);' : '',
     clcWinGui ? 'long long sl_gpu_stat(int which);' : '',
@@ -20076,10 +22171,23 @@ ${pad}  sl_exception_val = ${excLocal}; longjmp(sl_catch_buf[sl_catch_depth - 1]
     clcWinGui ? 'void sl_dirty_end(void);' : '',
     clcWinGui ? 'void sl_win32_clear_dirty(uint32_t color);' : '',
     clcWinGui ? 'int sl_win32_is_key_down(int vk);' : '',
+    clcWinGui ? 'int sl_win32_is_key_down_global(int vk);' : '',
     clcWinGui ? 'int sl_win32_mouse_x(void);' : '',
     clcWinGui ? 'int sl_win32_mouse_y(void);' : '',
     clcWinGui ? 'int sl_win32_is_mouse_down(int button);' : '',
     clcWinGui ? 'int sl_win32_mouse_wheel(void);' : '',
+    clcWinGui ? '#define SL_VK_F1      0x70' : '',
+    clcWinGui ? '#define SL_VK_F2      0x71' : '',
+    clcWinGui ? '#define SL_VK_F3      0x72' : '',
+    clcWinGui ? '#define SL_VK_F4      0x73' : '',
+    clcWinGui ? '#define SL_VK_F5      0x74' : '',
+    clcWinGui ? '#define SL_VK_F6      0x75' : '',
+    clcWinGui ? '#define SL_VK_F7      0x76' : '',
+    clcWinGui ? '#define SL_VK_F8      0x77' : '',
+    clcWinGui ? '#define SL_VK_F9      0x78' : '',
+    clcWinGui ? '#define SL_VK_F10     0x79' : '',
+    clcWinGui ? '#define SL_VK_F11     0x7A' : '',
+    clcWinGui ? '#define SL_VK_F12     0x7B' : '',
     clcWinGui ? '#define SL_VK_LEFT    0x25' : '',
     clcWinGui ? '#define SL_VK_UP      0x26' : '',
     clcWinGui ? '#define SL_VK_RIGHT   0x27' : '',
@@ -20133,6 +22241,8 @@ ${pad}  sl_exception_val = ${excLocal}; longjmp(sl_catch_buf[sl_catch_depth - 1]
     coroFns.size > 0 ? '#define SL_NEED_CORO 1' : '',
     asyncFns.size > 0 ? '#define SL_NEED_ASYNC 1' : '',
     needsRuntime ? SL_RUNTIME : '',
+    nativeDeclarations(cNative),
+    ...cNativeProtos,
     '',
     /**
      * 类结构体的**前置 typedef**（第七十一轮）：自引用字段（`left: null` 后被赋
@@ -20162,10 +22272,21 @@ ${pad}  sl_exception_val = ${excLocal}; longjmp(sl_catch_buf[sl_catch_depth - 1]
         const params = m[4];
         return `${prefix}${retType} sl_${fname}(${params});`;
       }
+      /**
+       * 协程/异步 ABI 包装器也要前置声明：包装器是 `static inline`，在定义处
+       * 生成，但**调用点可能更早**（`fn` 里 `for v in later(n)`，`later` 定义在后）。
+       * 普通 `sl_*` 有原型所以前向引用没事，包装器此前漏了 ——
+       * gcc 报 `'__coro_wrap_later' undeclared`。
+       */
+      const w = fd.match(/^(static\s+inline\s+)(SlValue)\s+(__coro_wrap_|__async_wrap_)(\w+)\s*\(([^)]*)\)\s*\{/);
+      if (w) {
+        return `${w[1]}${w[2]} ${w[3]}${w[4]}(${w[5]});`;
+      }
       return '';
     }).filter(Boolean),
     '',
     ...funcDefs,
+    ...cNativeFuncs,
     '',
     mainEntryOpen,
     ...localVarInMain,
@@ -20559,7 +22680,11 @@ async function main(): Promise<void> {
 
     try {
       if (cCode === null) {
-        cCode = compileToC(source, { ...options, sourcePath: seedPath });
+        const clcOptions = { ...options, sourcePath: seedPath } as any;
+        cCode = compileToC(source, clcOptions);
+        if (Array.isArray(clcOptions.cLinkLibs) && clcOptions.cLinkLibs.length) {
+          (options as any).cLinkLibs = clcOptions.cLinkLibs;
+        }
         if (cacheStore && cacheKey) {
           cacheStore.putClcCache(cacheKey, seedPath, cCode);
         }

@@ -1,5 +1,25 @@
+import { createHash } from "crypto";
 import { parse } from "../core/parser";
 import { collectLocalVars, hasLoopInBody } from "./compiler_shared";
+
+/** 子树级代码缓存：键由「函数子树 + 全局编译上下文」算出，值为生成的 JS 片段。 */
+export interface JsSnippetCache {
+  get(key: string): { code: string; helpers: string[] } | null;
+  put(key: string, entry: { code: string; helpers: string[] }): void;
+}
+
+/**
+ * 函数子树的规范化哈希：位置元数据不参与，保持「改行号不失效」。
+ * `ObjectLiteral.properties` 是派生 Map，与落库口径一致地跳过。
+ */
+function subtreeHash(node: any): string {
+  const text = JSON.stringify(node, (key, value) => {
+    if (key === "line" || key === "column" || key === "endLine" || key === "endColumn") return undefined;
+    if (value instanceof Map) return undefined;
+    return value;
+  });
+  return createHash("sha1").update(text ?? "").digest("hex").slice(0, 20);
+}
 
 
 function isSelfRecursive(funcName: string, node: any): boolean {
@@ -35,6 +55,7 @@ function hasSideEffects(node: any, sideEffectCallees: Set<string>): boolean {
 export function findMemoizableFunctions(program: any): Set<string> {
   const sideEffectCallees = new Set([
     'print', 'push', 'reserve', 'withCapacity', 'pop', 'shift', 'splice', 'remove', 'writeFile',
+    'writeFileBytes',
     'mkdir', 'console.log', 'alert', 'prompt', 'confirm'
   ]);
   const memoizable = new Set<string>();
@@ -136,8 +157,8 @@ function generateRuntimeHelpers(usedHelpers: Set<string>): string {
   return helpers.join('\n');
 }
 
-export function compileToJS(source: string, options: any = {}): string {
-  const program = parse(source);
+export function compileToJS(source: string, options: any = {}, snippetCache?: JsSnippetCache): string {
+  const program = parse(source, options.sourcePath);
   const memoizable = options.noMemo ? new Set<string>() : findMemoizableFunctions(program);
   const inlineable = findInlineableFunctions(program);
   const { locals: topLocals, reassignedVars: topReassigned, forInScopedVars: topForInScoped } = collectLocalVars(program.statements, [], new Set());
@@ -185,8 +206,42 @@ export function compileToJS(source: string, options: any = {}): string {
     jsCode += `let ${allDecls.join(', ')};\n`;
   }
 
+  // 函数代码依赖的「全局上下文」：记忆化集合、内联表、顶层局部变量都参与键计算，
+  // 任一变化都会让旧片段失效；只改函数体（子树哈希变）也只影响该函数自身。
+  const snippetContext = snippetCache
+    ? createHash("sha1")
+        .update(
+          JSON.stringify({
+            runtime: options.runtime ?? null,
+            memo: [...memoizable].sort(),
+            inline: [...inlineable.keys()].sort(),
+            locals: [...topLocals].sort(),
+            forIn: [...topForInScoped].sort()
+          })
+        )
+        .digest("hex")
+        .slice(0, 16)
+    : "";
+
   for (const stmt of program.statements) {
     const optsWithInline = Object.assign({}, helperOptions, { inlineable, declaredLocals: topLocals, forInScopedVars: topForInScoped, outerLocals: new Set(topLocals) });
+    if (snippetCache && stmt.type === 'FunctionDef') {
+      const key = `${snippetContext}:${subtreeHash(stmt)}`;
+      const cached = snippetCache.get(key);
+      if (cached) {
+        jsCode += cached.code;
+        for (const helper of cached.helpers) usedHelpers.add(helper);
+        continue;
+      }
+      const helpersBefore = new Set(usedHelpers);
+      const code = compileStatement(stmt, optsWithInline, 0, memoizable, null, inlineable);
+      jsCode += code;
+      snippetCache.put(key, {
+        code,
+        helpers: [...usedHelpers].filter(helper => !helpersBefore.has(helper))
+      });
+      continue;
+    }
     jsCode += compileStatement(stmt, optsWithInline, 0, memoizable, null, inlineable);
   }
 
@@ -841,6 +896,7 @@ function compileExpr(expr: any, options: any = {}): string {
         'gui.clear': 'console.clear',
         'len': '__len__',
         'push': '__push__',
+        'slice': '((a, s, e) => (e === undefined ? a.slice(s) : a.slice(s, e)))',
         'reserve': '__reserve__',
         'withCapacity': '__withCapacity__',
         'pop': '__pop__',
@@ -850,6 +906,9 @@ function compileExpr(expr: any, options: any = {}): string {
         'str': 'String',
         'int': 'parseInt',
         'float': 'parseFloat',
+        'toInt': 'parseInt',
+        'toFloat': 'parseFloat',
+        'toBool': '__bool__',
         'upper': '__upper__',
         'lower': '__lower__',
         'trim': '__trim__',
@@ -873,6 +932,14 @@ function compileExpr(expr: any, options: any = {}): string {
         'sin': 'Math.sin',
         'cos': 'Math.cos',
         'tan': 'Math.tan',
+        'asin': 'Math.asin',
+        'acos': 'Math.acos',
+        'atan': 'Math.atan',
+        'atan2': 'Math.atan2',
+        'exp': 'Math.exp',
+        'log': 'Math.log',
+        'log2': 'Math.log2',
+        'log10': 'Math.log10',
         'min': 'Math.min',
         'max': 'Math.max',
         'random': 'Math.random',
@@ -897,6 +964,8 @@ function compileExpr(expr: any, options: any = {}): string {
         'args': '(() => process.argv.slice(1))',
         'readFile': '((p) => require("fs").readFileSync(p, "utf8"))',
         'writeFile': '((p, c) => require("fs").writeFileSync(p, c))',
+        'readFileBytes': '((p) => Array.from(require("fs").readFileSync(p)))',
+        'writeFileBytes': '((p, a) => { require("fs").writeFileSync(p, Buffer.from(a)); return true; })',
         'charAt': '__charAt__',
         'codePointAt': '__codePointAt__',
         'substring': '__substring__',

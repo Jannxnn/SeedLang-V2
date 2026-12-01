@@ -425,7 +425,7 @@ fn parseUnary() {
 fn parseCall() {
   nExpr = parsePrimary()
   while true {
-    if pPeek().type == "LPAREN" {
+    if pPeek().type == "LPAREN" && (nExpr.type == "Identifier" || nExpr.type == "Member") {
       pAdvance()
       callArgs = []
       while pPeek().type != "RPAREN" {
@@ -438,7 +438,7 @@ fn parseCall() {
       pAdvance()
       prop = pExpect("IDENT").value
       nExpr = { type: "Member" object: nExpr property: prop computed: false }
-    } else if pPeek().type == "LBRACKET" {
+    } else if pPeek().type == "LBRACKET" && (nExpr.type == "Identifier" || nExpr.type == "Member") {
       pAdvance()
       index = parseExpr()
       pExpect("RBRACKET")
@@ -1123,7 +1123,19 @@ fn gCompileFunc(funcNode) {
   localVars = set()
   gCollectVars(body localVars)
   for k in setToArray(localVars) {
-    if k == "pTokens" || k == "pPos" || k == "gFuncReturns" || k == "gUserFuncs" || k == "gDeclaredVars" {
+    if k == "pTokens" || k == "pPos" || k == "gFuncReturns" || k == "gUserFuncs" || k == "gDeclaredVars" ||
+       k == "gKeywordsMap" || k == "gMemoFuncs" || k == "gIntVars" || k == "gLetVars" ||
+       k == "gParamVars" || k == "gIntParamVars" || k == "gHoistedArrPtrs" || k == "gGlobalVars" ||
+       k == "gIntArrays" || k == "gNonIntArrays" || k == "gTryCounter" || k == "gClassSuper" ||
+       k == "gClassOwnMethods" || k == "gClassOwnInit" || k == "gClassCtorParams" ||
+       k == "gCurClassName" || k == "gCurSuperName" || k == "gAnonCounter" || k == "gAnonDefs" ||
+       k == "gCaptured" || k == "gClosureVars" || k == "gLocalFnNames" || k == "gWrapNames" ||
+       k == "gFuncArities" || k == "gMainIsCalled" || k == "gCoroFns" || k == "gScopeState" || k == "gDefinedLocalFns" || k == "gSharedCap" ||
+       k == "gActiveGlobals" || k == "gCurIntVars" || k == "gGlobalIntVars" ||
+       k == "gFenvActive" || k == "gOuterLocalFns" || k == "gCharVars" || k == "gStaticMethods" || k == "gSelfExpr" ||
+       k == "gCurFuncName" || k == "gCurFuncParams" || k == "gTcoLabel" || k == "gCellVars" ||
+       k == "gOuterFuncName" || k == "gOuterIsFactory" || k == "gObjMethodMode" ||
+       k == "gActiveFin" || k == "gActiveFinDepth" {
       continue
     }
     setAdd(gDeclaredVars k)
@@ -1131,7 +1143,19 @@ fn gCompileFunc(funcNode) {
 
   varDecls = ""
   for k in setToArray(localVars) {
-    if k == "pTokens" || k == "pPos" || k == "gFuncReturns" || k == "gUserFuncs" || k == "gDeclaredVars" {
+    if k == "pTokens" || k == "pPos" || k == "gFuncReturns" || k == "gUserFuncs" || k == "gDeclaredVars" ||
+       k == "gKeywordsMap" || k == "gMemoFuncs" || k == "gIntVars" || k == "gLetVars" ||
+       k == "gParamVars" || k == "gIntParamVars" || k == "gHoistedArrPtrs" || k == "gGlobalVars" ||
+       k == "gIntArrays" || k == "gNonIntArrays" || k == "gTryCounter" || k == "gClassSuper" ||
+       k == "gClassOwnMethods" || k == "gClassOwnInit" || k == "gClassCtorParams" ||
+       k == "gCurClassName" || k == "gCurSuperName" || k == "gAnonCounter" || k == "gAnonDefs" ||
+       k == "gCaptured" || k == "gClosureVars" || k == "gLocalFnNames" || k == "gWrapNames" ||
+       k == "gFuncArities" || k == "gMainIsCalled" || k == "gCoroFns" || k == "gScopeState" || k == "gDefinedLocalFns" || k == "gSharedCap" ||
+       k == "gActiveGlobals" || k == "gCurIntVars" || k == "gGlobalIntVars" ||
+       k == "gFenvActive" || k == "gOuterLocalFns" || k == "gCharVars" || k == "gStaticMethods" || k == "gSelfExpr" ||
+       k == "gCurFuncName" || k == "gCurFuncParams" || k == "gTcoLabel" || k == "gCellVars" ||
+       k == "gOuterFuncName" || k == "gOuterIsFactory" || k == "gObjMethodMode" ||
+       k == "gActiveFin" || k == "gActiveFinDepth" {
       continue
     }
     if setHas(gIntVars k) {

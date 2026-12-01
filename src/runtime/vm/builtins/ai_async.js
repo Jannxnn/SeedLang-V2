@@ -67,9 +67,39 @@ function createAiAsyncBuiltins() {
                 .map(([w]) => w);
         },
         format: (args) => {
+            /* 与解释器 format 同一口径：`{}` 顺序占位（非整数 toFixed(6)）优先，
+             * `$n` 编号占位兜底；第二参是数组时按数组元素展开。
+             * 此前只实现 `$n`，`format("{}", 7)` 在 --vm 下原样输出 `{}`。 */
             const template = String(args[0] ?? '');
-            const values = args.slice(1);
-            return template.replace(/\$(\d+)/g, (_, n) => values[parseInt(n, 10) - 1] ?? '');
+            const rest = args.slice(1);
+            const values = rest.length === 1 && Array.isArray(rest[0]) ? rest[0] : rest;
+            const plain = (v) => {
+                if (v === null || v === undefined) return 'null';
+                if (typeof v === 'number') return String(v);
+                if (Array.isArray(v)) return '[' + v.map(plain).join(', ') + ']';
+                if (v instanceof Map) return '{' + [...v].map(([k, x]) => String(k) + ': ' + plain(x)).join(', ') + '}';
+                if (typeof v === 'object') return '{' + Object.entries(v).map(([k, x]) => k + ': ' + plain(x)).join(', ') + '}';
+                return String(v);
+            };
+            const slot = (v) => (typeof v === 'number' && !Number.isInteger(v)) ? v.toFixed(6) : plain(v);
+            let out = '';
+            let next = 0;
+            for (let i = 0; i < template.length; i++) {
+                if (template[i] === '{' && template[i + 1] === '}') {
+                    const v = values[next++];
+                    if (v !== undefined) out += slot(v);
+                    i++;
+                } else {
+                    out += template[i];
+                }
+            }
+            if (out.includes('$')) {
+                out = out.replace(/\$(\d+)/g, (_m, d) => {
+                    const v = values[Number(d) - 1];
+                    return v === undefined ? '' : plain(v);
+                });
+            }
+            return out;
         },
         escape: (args) => {
             const text = String(args[0] ?? '');

@@ -125,6 +125,8 @@ class VM {
         this.preserveGlobals = options.preserveGlobals !== false;
         this._seedGraphicsState = null;
         this._seedGraphicsHost = null;
+        // 能力注册表由宿主注入；cap() 内置函数通过 performOrThrow 调用它
+        this.capabilityRegistry = options.capabilityRegistry || null;
         this.builtins = createVMBuiltins(this);
         this.modules = createVMModules(this);
         this._allowSensitiveImports = options.allowSensitiveImports === true || options.safeMode === false;
@@ -183,8 +185,11 @@ class VM {
             });
         });
 
-        // 集成JIT编译器
-        if (options.jit !== false) {
+        // 集成JIT编译器（2026-11-18 起默认关闭，显式 `jit: true` opt-in）：
+        // 其编译产物从未被执行（getCompiledFunction 仅在 src/jit 内部使用），
+        // 默认实例化只让每次 CALL 在热路径付 jit.recordCall 的 Map 读写 +
+        // 每 5 次调用的类型采样（run_fast 5 处 / run_full 2 处），纯死开销。
+        if (options.jit === true) {
             this.jit = _optional(true, 'jit', () => {
                 const { JITCompiler } = require('../jit/compiler.js');
                 return new JITCompiler({
@@ -354,8 +359,10 @@ class VM {
         return validateJitConsts(consts);
     }
 
-    _safeNewFunction(argNames, body) {
-        return safeNewFunction(argNames, body);
+    _safeNewFunction(...args) {
+        // 变参转发：见 jit_safety.safeNewFunction 的历史教训注释。
+        // 旧签名 (argNames, body) 会丢弃第三个实参（真正的生成源码）。
+        return safeNewFunction(...args);
     }
 
     _saveCache() {

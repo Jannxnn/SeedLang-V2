@@ -1,0 +1,33 @@
+// SeedLang 实现的字符串 builtins —— VM 自举（Phase 4，任务 A）
+//
+// 语义基准：src/runtime/vm/builtins/core.js:28-30,77-78：
+//   upper(s)     = String(s ?? '').toUpperCase()
+//   lower(s)     = String(s ?? '').toLowerCase()
+//   trim(s)      = String(s ?? '').trim()
+//   trimStart(s) = String(s ?? '').trimStart()
+//   trimEnd(s)   = String(s ?? '').trimEnd()
+//
+// String(s ?? '') 的强制转换在桥接层的 params:'str' 完成（新 ABI 模式），
+// 种子函数拿到的一定是字符串，因此这里只做字符串本身的操作。
+// 编译器把 upper/lower/trim 编成方法调用；trimStart/trimEnd 没有专用映射，
+// 但SeedLang 的方法调用语法会原样编成 s.trimStart() / s.trimEnd()。
+
+fn upperSeed(s) {
+  return upper(s)
+}
+
+fn lowerSeed(s) {
+  return lower(s)
+}
+
+fn trimSeed(s) {
+  return trim(s)
+}
+
+fn trimStartSeed(s) {
+  return s.trimStart()
+}
+
+fn trimEndSeed(s) {
+  return s.trimEnd()
+}

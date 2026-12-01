@@ -1,0 +1,58 @@
+// SeedLang 实现的「标识符全图遍历」—— Phase 4 任务 B 第二十刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的 Compiler._nodeUsesIdentifier(node, name)。
+// 与已自举的 ast_contains.seed 不同：那个只查**标识符节点**，这个遍历
+// **任意对象图的全部自有属性**（含数组元素、嵌套对象），只对三种 id 形态
+// 且 name 相等时返回 true。它用于 _isIdentifierUnusedInRemainingStmts()
+// 判断某变量在后续语句里是否还被使用（可达，实测 4 次调用）。
+//
+// ⚠️ 三个坑：
+//  1. 循环体里不要 `return true` 提前退出（for 体被包成 __forIn_N 辅助函数，
+//     return 只退出辅助函数）——用 found 标志累加。
+//  2. 分支/循环内首次赋值的变量必须先在函数顶层初始化，否则变成隐式全局，
+//     递归调用会互相覆盖。
+//  3. 「遍历对象全部自有属性」靠宿主注入 keysOf(obj)（Object.keys），
+//     不能用 SeedLang 的 keys()——它的口径与 Object.keys 不同（会展开其它类型）。
+
+/**
+ * @param node   任意 AST 节点 / 数组 / 原始值
+ * @param name   要找的标识符名
+ * @param self   递归回调（宿主注入 this._nodeUsesIdentifier）
+ * @param isObj  (x) => bool，宿主注入
+ * @param isArr  (x) => bool，宿主注入
+ * @param keysOf (obj) => string[]，宿主注入（Object.keys）
+ * @param isId   (n, name) => bool，宿主注入（三种 id 形态 + name 相等）
+ */
+fn nodeUsesIdSeed(node, name, self, isObj, isArr, keysOf, isId) {
+  // 顶层初始化：赋值发生在循环/分支内，必须先登记到外层 let。
+  found = false
+  v = null
+  ks = null
+  k = null
+  i = 0
+  j = 0
+
+  if node == null { return false }
+  if !isObj(node) { return false }
+  if isId(node, name) { return true }
+
+  ks = keysOf(node)
+  i = 0
+  while i < len(ks) {
+    k = ks[i]
+    i = i + 1
+    v = node[k]
+    if isArr(v) {
+      j = 0
+      while j < len(v) {
+        if self(v[j], name) { found = true }
+        j = j + 1
+      }
+    } else {
+      if isObj(v) {
+        if self(v, name) { found = true }
+      }
+    }
+  }
+  return found
+}

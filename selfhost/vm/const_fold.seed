@@ -1,0 +1,147 @@
+// SeedLang 实现的 VM 编译器常量折叠 —— Phase 4 任务 B（compiler 第一刀）
+//
+// 语义基准：src/runtime/vm/compiler.js:4874-4980 的 Compiler 三个方法：
+//   isConstant(node)  / evalConstant(node) / optimizeExpr(node)
+// 这是 compiler 里第一块**纯函数**子模块：输入 AST 节点，输出 AST 节点，
+// 不碰 VM 状态、不产出字节码。因此可以做逐节点比对，而不是只比运行结果。
+//
+// 与 builtin 自举不同的口径：
+//   - evalConstant 用 `undefined` 表示"折叠不了"，用 `null` 表示字面量 null；
+//     两者必须严格区分（`== undefined` 在本编译器里编成 ===，正合用）。
+//   - 字符串字面量要先经宿主传入的 dec() 解 &amp; 等实体，规则与
+//     amp.js 的 _decodeAmpCompressedString 一致。
+//   - '+' 的数组分支用循环拷元素，SeedLang 编译器不支持数组展开语法。
+//
+// 输出节点用 `{ ...node, left: ... }` 保留原节点的其它字段（含 line 等），
+// 与 JS 版的对象展开逐字段一致。
+
+// 动态字段读取：`node.value` 的实际类型由 `node.type` 决定（数字/字符串/布尔），
+// 静态按字段名推成 char* 会把数字按字符串指针装箱。`: value` 返回走 SlValue ABI。
+fn dynGet(m: map, k): value {
+  return m[k]
+}
+
+fn isConstantSeed(node: map) {
+  if node == null { return false }
+  t = node.type
+  if t == "number" { return true }
+  if t == "string" { return true }
+  if t == "boolean" { return true }
+  if t == "null" { return true }
+  return false
+}
+
+// `: value` 是 CLC 专属标注：本函数异构返回（数字/字符串/布尔/数组/undefined），
+// 必须统一走 SlValue ABI。JS 编译器忽略标注，种子语义不变。
+fn evalSeed(node: map, dec): value {
+  if node == null { return null }
+  t = node.type
+
+  if t == "number" || t == "boolean" { return dynGet(node, "value") }
+  if t == "string" { return dec(dynGet(node, "value")) }
+  if t == "null" { return null }
+
+  if t == "unary" || t == "Unary" {
+    operand = evalSeed(node.operand, dec)
+    if operand == undefined && node.operand.type != "null" { return undefined }
+    uop = node.op
+    if uop == "-" { return -operand }
+    if uop == "not" { return !operand }
+    if uop == "~" { return ~operand }
+    return undefined
+  }
+
+  if t == "binary" || t == "Binary" {
+    bop = node.op
+    if bop == "and" || bop == "or" { return undefined }
+    left = evalSeed(node.left, dec)
+    right = evalSeed(node.right, dec)
+    if left == undefined || right == undefined { return undefined }
+
+    if bop == "+" {
+      if type(left) == "array" && type(right) == "array" {
+        joined = []
+        for i in range(0, len(left)) { push(joined, left[i]) }
+        for i in range(0, len(right)) { push(joined, right[i]) }
+        return joined
+      }
+      if type(left) != type(right) && !(type(left) == "number" && type(right) == "number") {
+        return undefined
+      }
+      return left + right
+    }
+    if bop == "-" { return left - right }
+    if bop == "*" { return left * right }
+    if bop == "/" {
+      if right != 0 { return left / right }
+      return undefined
+    }
+    if bop == "%" {
+      if right != 0 { return left % right }
+      return undefined
+    }
+    if bop == "==" { return left == right }
+    if bop == "!=" { return left != right }
+    if bop == "<" { return left < right }
+    if bop == "<=" { return left <= right }
+    if bop == ">" { return left > right }
+    if bop == ">=" { return left >= right }
+    return undefined
+  }
+
+  return undefined
+}
+
+fn toLiteral(v) {
+  tv = type(v)
+  if tv == "number" { return { type: "number", value: v } }
+  if tv == "boolean" { return { type: "boolean", value: v } }
+  if tv == "string" { return { type: "string", value: v } }
+  if v == null { return { type: "null" } }
+  return undefined
+}
+
+fn optimizeSeed(node: any, dec): any {
+  // CLC 证据锚点：dec 只被转发给 evalSeed，没有直接调用时推成 long long。
+  if false { dec("") }
+  if node == null { return node }
+  t = node.type
+
+  if t == "binary" || t == "Binary" {
+    l = optimizeSeed(node.left, dec)
+    r = optimizeSeed(node.right, dec)
+    n = { ...node, left: l, right: r }
+    if isConstantSeed(l) && isConstantSeed(r) {
+      v = evalSeed(n, dec)
+      if v != undefined {
+        lit = toLiteral(v)
+        if lit != undefined { return lit }
+      }
+    }
+    return n
+  }
+
+  if t == "unary" || t == "Unary" {
+    o = optimizeSeed(node.operand, dec)
+    n = { ...node, operand: o }
+    if isConstantSeed(o) {
+      v = evalSeed(n, dec)
+      if v != undefined {
+        lit = toLiteral(v)
+        if lit != undefined { return lit }
+      }
+    }
+    return n
+  }
+
+  if t == "conditional" || t == "Conditional" {
+    c = optimizeSeed(node.condition, dec)
+    if isConstantSeed(c) {
+      if c.value { return optimizeSeed(node.consequent, dec) }
+      return optimizeSeed(node.alternate, dec)
+    }
+    return { ...node, condition: c, consequent: optimizeSeed(node.consequent, dec), alternate: optimizeSeed(node.alternate, dec) }
+  }
+
+  return node
+}

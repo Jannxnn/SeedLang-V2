@@ -1,6 +1,10 @@
 'use strict';
 
 const { SeedLangError } = require('./errors');
+const { createSeedCore } = require('./core_seed');
+
+// Phase 4 任务 C：core 层种子替换（默认全关，返回的对象字段都是 null）。
+const _seedCore = createSeedCore();
 
 const MAX_STRING_REPEAT_RESULT_LEN = 8 * 1024 * 1024;
 const MAX_STRING_VALUE_LEN = 256 * 1024;
@@ -32,6 +36,9 @@ function normalizeNumericOperand(value) {
 }
 
 function seedEquals(a, b) {
+    // Phase 4 任务 C 第一刀：整块搬到 selfhost/vm/value_equals.seed。
+    // 判据是 900 对穷举矩阵（tools/verify-vm-core-seed.js），不是"跑通了"。
+    if (_seedCore && _seedCore.seedEquals) return _seedCore.seedEquals(a, b);
     if (a === b) return true;
     const aNullish = a === null || a === undefined;
     const bNullish = b === null || b === undefined;

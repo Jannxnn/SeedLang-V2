@@ -1,0 +1,76 @@
+// SeedLang 实现的「索引赋值 forC 循环」模式匹配 —— Phase 4 任务 B 第二十一刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的 Compiler._matchIndexAssignForC(node)。
+// 识别形态：
+//   for (i = 0; i < n; i = i + 1) { a[i] = i }
+// 命中返回 { arrName, idxName, start, end }，否则 null。
+//
+// 可达性已验证：8 次调用、4 次命中（顶层 forC 的 a[i]=i 形态）。
+// 用途：_tryEmitIndexAssignForC 据此把循环编译成一次性数组写入。
+//
+// ⚠️ 与 counter_factory.seed 不同，这里**必须兼容新旧两种 AST 格式**：
+//   unwrapExpr = (n) => n.type === 'expr' ? n.expr : n
+// 因为 forC 的 init/update 在当前 Parser 下是 {type:'expr',expr:{type:'assign'}}，
+// 而循环体里的 a[i]=i 直接是 {type:'assign'}。种子要与基准同口径。
+
+/**
+ * @param node   forC 节点
+ * @param self   递归回调占位（本函数不需要递归，保持桥接签名统一）
+ * @param isObj  (x) => bool，宿主注入
+ * @param isId1  (n) => bool，宿主注入：只校验标识符节点类型
+ * @param isId2  (n, name) => bool，宿主注入：校验标识符节点且名字相等
+ *
+ * CLC 的闭包有固定 arity，同一个形参不能既按 1 参又按 2 参调用
+ * （会生成 `SlClosure2*` 与 `SlClosure` 互相强转）。因此把 JS 侧同一函数
+ * 注入两次，种子按 arity 分别使用。
+ * @param isNum  (n) => bool，宿主注入（只校验是 number 节点）
+ */
+fn matchIndexAssignSeed(node, isObj, isId1, isId2, isNum) {
+  // 顶层初始化所有分支内赋值的变量
+  init = null
+  cond = null
+  update = null
+  body = null
+  assign = null
+  left = null
+  idx = null
+
+  if !isObj(node) { return null }
+
+  // unwrap：expr 包裹则取内层
+  init = node.init
+  if isObj(init) && init.type == "expr" { init = init.expr }
+  cond = node.condition
+  update = node.update
+  if isObj(update) && update.type == "expr" { update = update.expr }
+
+  // init: i = <数字>
+  if !isObj(init) || init.type != "assign" { return null }
+  if !isId2(init.left, null) || !isNum(init.right) { return null }
+  idx = init.left.name
+
+  // cond: i < <数字>
+  if !isObj(cond) || cond.type != "binary" || cond.op != "<" { return null }
+  if !isId2(cond.left, idx) || !isNum(cond.right) { return null }
+
+  // update: i = i + 1（步长必须为 1）
+  if !isObj(update) || update.type != "assign" { return null }
+  if !isId2(update.left, idx) { return null }
+  if !isObj(update.right) || update.right.type != "binary" || update.right.op != "+" { return null }
+  if !isId2(update.right.left, idx) || !isNum(update.right.right) { return null }
+  if update.right.right.value != 1 { return null }
+
+  // body 必须恰好一条 expr 语句，其内层是 a[i] = i
+  body = node.body
+  if !isObj(body) { return null }
+  if len(body) != 1 { return null }
+  if body[0].type != "expr" { return null }
+  assign = body[0].expr
+  if !isObj(assign) || assign.type != "assign" { return null }
+  if !isId2(assign.right, idx) { return null }
+  left = assign.left
+  if !isObj(left) || left.type != "index" { return null }
+  if !isId1(left.object) || !isId2(left.index, idx) { return null }
+
+  return { arrName: left.object.name, idxName: idx, start: init.right.value, end: cond.right.value }
+}

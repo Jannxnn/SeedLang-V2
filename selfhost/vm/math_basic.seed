@@ -1,0 +1,34 @@
+// SeedLang 实现的 math builtins —— VM 自举（Phase 4: builtins 先 SelfHost）
+//
+// 语义基准：src/runtime/vm/builtins/core.js 的同名函数：
+//   abs(x)      = Math.abs(x ?? 0)
+//   pow(a, b)   = Math.pow(a ?? 0, b ?? 0)
+//   sqrt(x)     = Math.sqrt(x ?? 0)
+//   atan2(a, b) = Math.atan2(a ?? 0, b ?? 0)
+//   sin(x)      = Math.sin(x ?? 0)
+//   cos(x)      = Math.cos(x ?? 0)
+// 缺省值由桥接层（seed_builtins.js）按 params/defaults 注入，
+// 种子函数只负责数学本身，直接调用 SeedLang 的标准数学 builtin。
+fn absSeed(x) {
+  return abs(x)
+}
+
+fn powSeed(a b) {
+  return pow(a, b)
+}
+
+fn sqrtSeed(x) {
+  return sqrt(x)
+}
+
+fn atan2Seed(a b) {
+  return atan2(a, b)
+}
+
+fn sinSeed(x) {
+  return sin(x)
+}
+
+fn cosSeed(x) {
+  return cos(x)
+}

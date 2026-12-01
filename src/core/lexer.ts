@@ -13,9 +13,14 @@ export class Lexer {
   private line: number = 1;
   private column: number = 1;
   private tokens: Token[] = [];
+  /** `__FILE__` 的取值；未提供（REPL / eval / 嵌入调用）时用 `<anonymous>`。 */
+  private filename: string | null;
+  /** `__COUNTER__` 的下一个值（每次 tokenize 从 0 开始）。 */
+  private macroCounter: number = 0;
 
-  constructor(source: string) {
+  constructor(source: string, filename?: string) {
     this.source = source;
+    this.filename = typeof filename === 'string' && filename.length > 0 ? filename : null;
   }
 
   tokenize(): Token[] {
@@ -96,6 +101,12 @@ export class Lexer {
         this.tokens.push(this.readBitwise());
       } else if (char === '<' || char === '>') {
         this.tokens.push(this.readRelational());
+      } else if ((char === 'w' || char === 'W') && this.peek(1) === '"') {
+        const startLine = this.line;
+        const startCol = this.column;
+        this.advance();
+        const wideToken = this.readString();
+        this.tokens.push({ ...wideToken, wide: true, line: startLine, column: startCol });
       } else if (/[a-zA-Z_\p{L}]/u.test(char)) {
         this.tokens.push(this.readIdentifierOrKeyword());
       } else if (/[0-9]/.test(char)) {
@@ -477,12 +488,28 @@ export class Lexer {
   }
 
   private readIdentifierOrKeyword(): Token {
+    const startLine = this.line;
     const startCol = this.column;
     let value = '';
 
     while (this.pos < this.source.length && /[a-zA-Z0-9_\p{L}\p{N}]/u.test(this.source[this.pos])) {
       value += this.source[this.pos];
       this.advance();
+    }
+
+    /**
+     * **内置自动宏**（规范 §7.7）：在词法阶段直接替换成字面量，三条后端
+     * （解释器 / VM / CLC）与 JS 后端共享同一份实现。
+     * 这些名字因此是保留字，不能再作为变量名。
+     */
+    if (value === '__LINE__') {
+      return { type: TokenType.NUMBER, value: String(startLine), line: startLine, column: startCol };
+    }
+    if (value === '__COUNTER__') {
+      return { type: TokenType.NUMBER, value: String(this.macroCounter++), line: startLine, column: startCol };
+    }
+    if (value === '__FILE__') {
+      return { type: TokenType.STRING_LITERAL, value: this.filename || '<anonymous>', line: startLine, column: startCol };
     }
 
     const keywords: Record<string, TokenType> = Object.create(null);

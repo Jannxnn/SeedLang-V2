@@ -1,0 +1,24 @@
+// SeedLang 实现的对数/指数 builtins —— VM 自举（Phase 4）
+//
+// 语义基准：src/runtime/vm/builtins/core.js：
+//   log(x)  = Math.log(x ?? 1)
+//   log2(x) = Math.log2(x ?? 1)
+//   log10(x)= Math.log10(x ?? 1)
+//   exp(x)  = Math.exp(x ?? 0)
+// 注意 log 家族缺省值是 1（不是 0），由桥接层的 defaults 注入；
+// 这里若误用 0 会得到 -Infinity，是很容易漏掉的语义边界。
+fn logSeed(x) {
+  return log(x)
+}
+
+fn log2Seed(x) {
+  return log2(x)
+}
+
+fn log10Seed(x) {
+  return log10(x)
+}
+
+fn expSeed(x) {
+  return exp(x)
+}

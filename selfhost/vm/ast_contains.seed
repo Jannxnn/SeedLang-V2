@@ -1,0 +1,76 @@
+// SeedLang 实现的 AST 标识符/自调用检测 —— Phase 4 任务 B 第十刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的
+//   Compiler._containsIdentifier() 与 Compiler._containsSelfCall()。
+// 两者都是纯 AST 遍历，但边界语义不同：
+//   - containsIdentifierSeed 在 function / FunctionDef 处提前返回 false；
+//     lambda / ArrowFunction / Arrow **不是**边界，仍继续递归。
+//   - containsSelfCallSeed 不设函数边界，函数体里的自调用照样能找到。
+//
+// 注入函数参数：
+//   containsIdSeed(node, name, isArr, isObj, keysOf, isFnBoundary, isIdType)
+//   containsSelfCallSeed(node, fnName, isArr, isObj, keysOf, isIdType, isCallType)
+
+// 动态字段读取：`node[k]` 的键在编译期未知，值可能是映射/数组/标量。
+// 返回 `: value` 让 CLC 走 SlValue ABI；否则局部量会被推成 SlArray*，
+// 传给 `isArr` / `isObj` 时按 SL_ARR 装箱，运行时映射被误判成数组。
+fn dynGet(m: map, k): value {
+  return m[k]
+}
+
+fn containsIdSeed(node: value, name, isArr, isObj, keysOf, isFnBoundary, isIdType) {
+  if node == null || !isObj(node) || !name { return false }
+  if isFnBoundary(node.type) { return false }
+  if isIdType(node.type) && node.name == name { return true }
+
+  found = false
+  ks = keysOf(node)
+  for i in range(0, len(ks)) {
+    k = ks[i]
+    if k == "type" { continue }
+    v = dynGet(node, k)
+    if !found {
+      if isArr(v) {
+        for j in range(0, len(v)) {
+          if !found {
+            if containsIdSeed(v[j], name, isArr, isObj, keysOf, isFnBoundary, isIdType) { found = true }
+          }
+        }
+      } else if v != null && isObj(v) {
+        if containsIdSeed(v, name, isArr, isObj, keysOf, isFnBoundary, isIdType) { found = true }
+      }
+    }
+  }
+  return found
+}
+
+fn containsSelfCallSeed(node: value, fnName: string, isArr, isObj, keysOf, isIdType, isCallType) {
+  if node == null || !isObj(node) || !fnName { return false }
+
+  if isCallType(node.type) {
+    callee = node.callee
+    if callee != null && isObj(callee) && isIdType(callee.type) && callee.name == fnName {
+      return true
+    }
+  }
+
+  found = false
+  ks = keysOf(node)
+  for i in range(0, len(ks)) {
+    k = ks[i]
+    if k == "type" { continue }
+    v = dynGet(node, k)
+    if !found {
+      if isArr(v) {
+        for j in range(0, len(v)) {
+          if !found {
+            if containsSelfCallSeed(v[j], fnName, isArr, isObj, keysOf, isIdType, isCallType) { found = true }
+          }
+        }
+      } else if v != null && isObj(v) {
+        if containsSelfCallSeed(v, fnName, isArr, isObj, keysOf, isIdType, isCallType) { found = true }
+      }
+    }
+  }
+  return found
+}

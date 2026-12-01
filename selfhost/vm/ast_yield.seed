@@ -1,0 +1,97 @@
+// SeedLang 实现的 yield 检测 —— Phase 4 任务 B 第十二刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的
+//   Compiler._containsYield() 与 Compiler._containsYieldInner()
+//
+// 两函数只有一处差异：顶层版对 function/FunctionDef 会遍历 body（用 inner 语义），
+// inner 版对 function/FunctionDef/lambda/Lambda/CoroutineDef/coroutineDef 一律 false。
+// macroCall 查宿主宏体（getMacroBody 注入），查完不提前 return，仍继续通用遍历。
+// 用 isTop 参数把两种语义合进一个实现，避免互递归。
+//
+// ⚠️ SeedLang 的 for 循环体被包成 __forIn_N 辅助函数，循环内 return 只退出辅助函数，
+//    所以一律用 found 标志累加，循环结束后统一返回。
+
+fn containsYieldImpl(node, isTop, isArr, isObj, keysOf, getMacroBody) {
+  // 循环体里赋值的变量必须先在函数顶层初始化，否则 SeedLang 编译器不会把它
+  // 登记到外层 let 声明，递归调用会覆盖这个隐式全局变量，导致遍历错乱。
+  val = null
+  if node == null || !isObj(node) { return false }
+  t = node.type
+  if t == "Yield" || t == "YieldExpr" { return true }
+
+  if t == "function" || t == "FunctionDef" {
+    found = false
+    if isTop && node.body {
+      body = node.body
+      if isArr(body) {
+        for i in range(0, len(body)) {
+          if !found {
+            if containsYieldImpl(body[i], false, isArr, isObj, keysOf, getMacroBody) { found = true }
+          }
+        }
+      } else {
+        found = containsYieldImpl(body, false, isArr, isObj, keysOf, getMacroBody)
+      }
+    }
+    return found
+  }
+
+  if t == "lambda" || t == "Lambda" || t == "CoroutineDef" || t == "coroutineDef" {
+    return false
+  }
+
+  found = false
+  if t == "macroCall" && node.name {
+    mb = getMacroBody(node.name)
+    if mb != null && isArr(mb) {
+      for i in range(0, len(mb)) {
+        if !found {
+          if containsYieldImpl(mb[i], false, isArr, isObj, keysOf, getMacroBody) { found = true }
+        }
+      }
+    }
+  }
+
+  if !found {
+    ks = keysOf(node)
+    for i in range(0, len(ks)) {
+      if !found {
+        val = node[ks[i]]
+        if val != null && isObj(val) {
+          if isArr(val) {
+            for j in range(0, len(val)) {
+              if !found {
+                if containsYieldImpl(val[j], false, isArr, isObj, keysOf, getMacroBody) { found = true }
+              }
+            }
+          } else {
+            if containsYieldImpl(val, false, isArr, isObj, keysOf, getMacroBody) { found = true }
+          }
+        }
+      }
+    }
+  }
+  return found
+}
+
+fn containsYieldSeed(node, isArr, isObj, keysOf, getMacroBody) {
+  // CLC 证据锚点：四个形参只被转发给 containsYieldImpl，没有直接调用时
+  // CLC 推成 long long，实参/签名不匹配。死代码分支无运行时副作用。
+  if false {
+    isArr(node)
+    isObj(node)
+    keysOf(node)
+    getMacroBody(node)
+  }
+  return containsYieldImpl(node, true, isArr, isObj, keysOf, getMacroBody)
+}
+
+fn containsYieldInnerSeed(node, isArr, isObj, keysOf, getMacroBody) {
+  if false {
+    isArr(node)
+    isObj(node)
+    keysOf(node)
+    getMacroBody(node)
+  }
+  return containsYieldImpl(node, false, isArr, isObj, keysOf, getMacroBody)
+}

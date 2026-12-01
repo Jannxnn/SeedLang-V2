@@ -38,16 +38,32 @@ export function resolvePreferredMingwGcc(): string {
 /** Fixed runtime source merged with CLC output when targeting Win32 GUI. */
 export const CLC_WIN32_RT_FILENAME = 'sl_win32_rt.c';
 
+/**
+ * GPU 渲染运行时（D3D12）。存在时才会一起编译并追加 d3d12/dxgi/d3dcompiler ——
+ * 这样没装 D3D 头/库的环境仍能编译普通 Win32 程序，不会因为可选能力而整体失败。
+ */
+export const CLC_WIN32_GPU_RT_FILENAME = 'sl_gpu_rt.c';
+
 /** Suggested GUI entry for subsystem windows builds. */
 export const CLC_WIN32_ENTRY_W_WINMAIN = 'wWinMain';
 
 const GCC_WIN32_GUI_FLAGS = ['-mwindows', '-municode'] as const;
-const GCC_WIN32_CONSOLE_FLAGS = ['-mconsole', '-municode'] as const;
+/**
+ * **控制台子系统不能用 `-municode`**：`-municode` 让 MinGW CRT 走宽字符入口
+ * （`wmain` / `wWinMain`），而 CLC 的控制台程序只生成 `main`，链接器报
+ * `undefined reference to 'wWinMain'` → `collect2.exe: error: ld returned 1 exit status`。
+ * 此后 CLI 会降级到 tcc（对入口更宽容）才出 exe，即「莫名 tcc 降级」的真因。
+ * GUI（`-mwindows`）保持 `-municode`：那里确实由 sl_win32_rt.c 提供 wWinMain。
+ */
+const GCC_WIN32_CONSOLE_FLAGS = ['-mconsole'] as const;
 
 /** Typical Win32 libs for a minimal window + GDI path (winmm: timeBeginPeriod/timeEndPeriod in sl_win32_rt.c).
  *  advapi32: 注册表（win32.regSubKeys / regGetString / regDeleteKey / regDeleteValue）
  *  shell32:  ShellExecute（win32.shellExec） */
 export const CLC_WIN32_LIBS_MINGW = ['user32', 'gdi32', 'comdlg32', 'winmm', 'advapi32', 'shell32'] as const;
+
+/** D3D12 相关链接库（仅当 GPU 运行时可编译时追加）。 */
+export const CLC_GPU_LIBS_MINGW = ['d3d12', 'dxgi', 'd3dcompiler'] as const;
 
 /** MinGW-style -l flags (order may matter for some toolchains). */
 export function getClcWin32MingwLibFlags(): string[] {
@@ -84,4 +100,13 @@ export function resolveClcWin32RtSourcePath(resolverDir: string = __dirname): st
 /** Directory containing `sl_win32_rt.c` and `sl_win32_public.h` (for `-I` / `/I`). */
 export function resolveClcWin32ToolsClcDir(resolverDir: string = __dirname): string {
   return path.dirname(resolveClcWin32RtSourcePath(resolverDir));
+}
+
+/**
+ * Absolute path to `sl_gpu_rt.c`，不存在时返回空串（调用方据此决定是否启用 GPU 后端）。
+ * @param resolverDir `__dirname` of the compiled caller (e.g. `dist/cli`).
+ */
+export function resolveClcWin32GpuRtSourcePath(resolverDir: string = __dirname): string {
+  const p = path.resolve(resolverDir, '..', '..', 'tools', 'clc', CLC_WIN32_GPU_RT_FILENAME);
+  return fs.existsSync(p) ? p : '';
 }

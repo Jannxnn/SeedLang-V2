@@ -1,6 +1,22 @@
 'use strict';
 // VM 内置函数 - 集合操作模块：提供数组/对象的 map、filter、reduce、slice、sort、reverse、indexOf 等集合方法
 
+/** toString 的容器元素格式化：与解释器 stringify / print 同口径（字符串裸写）。 */
+function vmStringifyValue(x) {
+    if (x === null || x === undefined) return 'null';
+    if (Array.isArray(x)) return '[' + x.map(vmStringifyValue).join(', ') + ']';
+    if (typeof x === 'object') {
+        if (x._type === 'closure' || typeof x === 'function') return '[Function]';
+        const parts = [];
+        for (const k of Object.keys(x)) {
+            if (k.startsWith('_')) continue;
+            parts.push(k + ': ' + vmStringifyValue(x[k]));
+        }
+        return '{' + parts.join(', ') + '}';
+    }
+    return String(x);
+}
+
 function createCollectionBuiltins(vm, helpers = {}) {
     const isInternalMetaKey = typeof helpers.isInternalMetaKey === 'function'
         ? helpers.isInternalMetaKey
@@ -268,6 +284,7 @@ function createCollectionBuiltins(vm, helpers = {}) {
             const v = args[0];
             if (v === null) return 'null';
             if (v === undefined) return 'undefined';
+            if (typeof Promise !== 'undefined' && v instanceof Promise) return 'promise';
             if (v?._type === 'closure') return 'function';
             if (v?._type === 'map') return 'map';
             if (v?._type === 'set') return 'set';
@@ -279,6 +296,17 @@ function createCollectionBuiltins(vm, helpers = {}) {
             const v = args[0];
             if (v === null || v === undefined) return 'null';
             if (typeof v === 'number' && v === Math.floor(v) && !Number.isInteger(v)) return v.toFixed(1);
+            // 容器走打印口径（`[3, 4]` / `{a: 1}`），与 print / 字符串拼接一致；
+            // 旧实现 String(v) 对数组给 JS Array.join 的 `3,4`（无空格）。
+            if (Array.isArray(v)) return '[' + v.map((x) => vmStringifyValue(x)).join(', ') + ']';
+            if (typeof v === 'object' && v._type !== 'closure' && v._type !== 'instance') {
+                const parts = [];
+                for (const k of Object.keys(v)) {
+                    if (k.startsWith('_')) continue;
+                    parts.push(k + ': ' + vmStringifyValue(v[k]));
+                }
+                return '{' + parts.join(', ') + '}';
+            }
             return String(v);
         },
         toNumber: (args) => parseFloat(args[0]) || 0,
@@ -306,6 +334,8 @@ function createCollectionBuiltins(vm, helpers = {}) {
         },
         int: (args) => parseInt(args[0]) || 0,
         float: (args) => parseFloat(args[0]) || 0,
+        /* 解释器有 `num`，VM 之前缺它（`num("17")` 报 Undefined variable: num）。 */
+        num: (args) => parseFloat(args[0]) || 0,
         find: (args) => {
             const arr = args[0] ?? [];
             const fn = args[1];
@@ -519,5 +549,6 @@ function createCollectionBuiltins(vm, helpers = {}) {
 }
 
 module.exports = {
-    createCollectionBuiltins
+    createCollectionBuiltins,
+    vmStringifyValue
 };

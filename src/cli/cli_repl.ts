@@ -1,5 +1,6 @@
 import { parse } from '../core/parser';
 import { Interpreter } from '../core/interpreter';
+import { drainInterpretStatementResults } from './cli_async_drain';
 
 export async function startRepl(): Promise<void> {
   const readline = require('readline');
@@ -108,10 +109,11 @@ Tip: Use Tab for autocomplete, Up/Down for history
     if (trimmed === '.run') {
       if (multiLineBuffer.length > 0) {
         const code = multiLineBuffer.join('\n');
-        executeCode(code, replInterpreter);
         multiLineBuffer = [];
         inMultiLineMode = false;
         rl.setPrompt('> ');
+        void executeCode(code, replInterpreter).finally(() => rl.prompt());
+        return;
       }
       rl.prompt();
       return;
@@ -171,8 +173,11 @@ Tip: Use Tab for autocomplete, Up/Down for history
       try {
         if (require('fs').existsSync(file)) {
           const source = require('fs').readFileSync(file, 'utf-8');
-          executeCode(source, replInterpreter);
-          console.log(`Loaded: ${file}`);
+          void executeCode(source, replInterpreter).finally(() => {
+            console.log(`Loaded: ${file}`);
+            rl.prompt();
+          });
+          return;
         } else {
           console.error(`File not found: ${file}`);
         }
@@ -199,7 +204,8 @@ Tip: Use Tab for autocomplete, Up/Down for history
       if (trimmed !== history[history.length - 1]) {
         history.push(trimmed);
       }
-      executeCode(trimmed, replInterpreter);
+      void executeCode(trimmed, replInterpreter).finally(() => rl.prompt());
+      return;
     }
 
     rl.prompt();
@@ -210,17 +216,23 @@ Tip: Use Tab for autocomplete, Up/Down for history
     process.exit(0);
   });
 
-  function executeCode(code: string, interpreter: Interpreter): void {
+  async function executeCode(code: string, interpreter: Interpreter): Promise<void> {
     const start = Date.now();
     try {
-      const program = parse(code);
+      const program = parse(code, '<repl>');
       const result = interpreter.interpret(program);
+      // 顶层 async fn 调用留下 promise：先 drain 再输出，异步体里的 print 才可见。
+      await drainInterpretStatementResults(result);
       const output = interpreter.getOutput();
       output.forEach((line: string) => console.log(`  ${line}`));
       interpreter.clearOutput();
 
       if (result && result.length > 0) {
-        const lastResult = result[result.length - 1];
+        let lastResult = result[result.length - 1];
+        if (lastResult && lastResult.type === 'promise' && lastResult.value instanceof Promise) {
+          // drain 之后 promise 已 settled；显示解析后的真值而不是 raw Promise 对象
+          lastResult = await lastResult.value;
+        }
         if (lastResult && lastResult.type !== 'null' && lastResult.type !== 'undefined') {
           const displayValue = formatValue(lastResult);
           console.log(`  ⇒ ${displayValue}`);

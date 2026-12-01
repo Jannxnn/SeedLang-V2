@@ -1,4 +1,4 @@
-// selfhost/clc/clc_cli_full.seed - self-hosted CLC (compiler + CLI in one file)
+﻿// selfhost/clc/clc_cli_full.seed - self-hosted CLC (compiler + CLI in one file)
 // SeedLang -> C compiler written in SeedLang
 // No nested functions - flat structure for TS-based CLC compatibility
 
@@ -65,10 +65,14 @@ fn tokenize(source) {
       continue
     }
 
-    if c == "\"" {
+    /* `w"..."`：宽字符串字面量（C 侧生成 `L"..."`，用于 Win32 的 W API）。 */
+    if c == "\"" || c == "'" || (c == "w" && i + 1 < srcLen && charAt(source i + 1) == "\"") {
+      litIsWide = false
+      if c == "w" { litIsWide = true i = i + 1 c = "\"" }
+      quoteCh = c
       i = i + 1
       strVal = ""
-      while i < srcLen && charAt(source i) != "\"" {
+      while i < srcLen && charAt(source i) != quoteCh {
         litCh = charAt(source i)
         if litCh == "\\" && i + 1 < srcLen {
           escCh = charAt(source i + 1)
@@ -83,7 +87,7 @@ fn tokenize(source) {
           i = i + 1
         }
       }
-      push(tokens { type: "STRING" value: strVal })
+      push(tokens { type: "STRING" value: strVal wide: litIsWide })
       i = i + 1
       continue
     }
@@ -231,7 +235,12 @@ fn tokenize(source) {
       if i + 1 < srcLen && charAt(source i + 1) == "=" {
         push(tokens { type: "MINUS_ASSIGN" value: "-=" }) i = i + 2 continue
       }
-      push(tokens { type: "MINUS" value: "-" }) i = i + 1 continue
+      /* `tight`：`-` 紧贴数字；`gap`：`-` 前有空白（对齐 TS 的负实参切分启发式）。 */
+      mTight = false
+      if i + 1 < srcLen && isDigit(charAt(source i + 1)) { mTight = true }
+      mGap = true
+      if i > 0 && !isWhitespace(charAt(source i - 1)) { mGap = false }
+      push(tokens { type: "MINUS" value: "-" tight: mTight gap: mGap }) i = i + 1 continue
     }
     if c == "*" {
       if i + 1 < srcLen && charAt(source i + 1) == "=" {
@@ -284,13 +293,19 @@ fn tokenize(source) {
     }
     if c == "^" { push(tokens { type: "BITXOR" value: "^" }) i = i + 1 continue }
     if c == "~" { push(tokens { type: "BITNOT" value: "~" }) i = i + 1 continue }
-    if c == "(" { push(tokens { type: "LPAREN" value: "(" }) i = i + 1 continue }
+    if c == "(" {
+      /* `gap`：`(` 前有空白。实参列表里 `f(a (b))` 的 `(b)` 是新实参，不是调用 a。 */
+      mGapP = true
+      if i > 0 && !isWhitespace(charAt(source i - 1)) { mGapP = false }
+      push(tokens { type: "LPAREN" value: "(" gap: mGapP }) i = i + 1 continue
+    }
     if c == ")" { push(tokens { type: "RPAREN" value: ")" }) i = i + 1 continue }
     if c == "{" { push(tokens { type: "LBRACE" value: "{" }) i = i + 1 continue }
     if c == "}" { push(tokens { type: "RBRACE" value: "}" }) i = i + 1 continue }
     if c == "[" { push(tokens { type: "LBRACKET" value: "[" }) i = i + 1 continue }
     if c == "]" { push(tokens { type: "RBRACKET" value: "]" }) i = i + 1 continue }
     if c == ":" { push(tokens { type: "COLON" value: ":" }) i = i + 1 continue }
+    if c == "?" { push(tokens { type: "QUESTION" value: "?" }) i = i + 1 continue }
     if c == "." {
       if i + 1 < srcLen && charAt(source i + 1) == "." {
         push(tokens { type: "RANGE" value: ".." }) i = i + 2 continue
@@ -313,6 +328,9 @@ fn tokenize(source) {
 
 pTokens = [{ type: "EOF" value: "" }]
 pPos = 0
+/* 实参列表 / 数组字面量的嵌套深度（负数实参切分启发式用）。 */
+pInArgs = 0
+pInArr = 0
 
 fn initKeywords() {
   mapSet(gKeywordsMap "fn" "FN")
@@ -328,6 +346,7 @@ fn initKeywords() {
   mapSet(gKeywordsMap "match" "MATCH")
   mapSet(gKeywordsMap "try" "TRY")
   mapSet(gKeywordsMap "catch" "CATCH")
+  mapSet(gKeywordsMap "finally" "FINALLY")
   mapSet(gKeywordsMap "throw" "THROW")
   mapSet(gKeywordsMap "class" "CLASS")
   mapSet(gKeywordsMap "this" "THIS")
@@ -372,10 +391,21 @@ fn pMatch(tp) {
   return null
 }
 
+/** 安全的向前看：越界时返回最后一个记号（EOF）。 */
+fn pPeekAt(k) {
+  idx = pPos + k
+  if idx >= len(pTokens) { return pTokens[len(pTokens) - 1] }
+  return pTokens[idx]
+}
+
 fn parseProgram() {
   stmts = []
   while pPeek().type != "EOF" {
+    before = pPos
     push(stmts parseStatement())
+    /* 解析失败时 parsePrimary 不消耗记号：必须前进来防止死循环
+       （否则任何不认识的记号都会让编译器原地空转、无限输出）。 */
+    if pPos == before { pAdvance() }
   }
   return { type: "Program" body: stmts }
 }
@@ -387,6 +417,28 @@ fn parseStatement() {
   // plain TEXT that is special-cased at statement position), so match on IDENT value.
   if t.type == "IDENT" && t.value == "import" { return parseImportStmt() }
   if t.type == "IDENT" && t.value == "export" { return parseExportStmt() }
+  /* C 原生互操作声明（CLC-only；解释器/VM 在编译前就会拒绝这类源码）。 */
+  if t.type == "IDENT" && t.value == "c_import" && pPeekAt(1).type == "STRING" { return parseCImportDecl() }
+  if t.type == "IDENT" && t.value == "c_link" && pPeekAt(1).type == "STRING" { return parseCLinkDecl() }
+  if t.type == "IDENT" && t.value == "struct" && pPeekAt(1).type == "IDENT" && pPeekAt(2).type == "LBRACE" { return parseStructDef(false) }
+  if t.type == "IDENT" && t.value == "union" && pPeekAt(1).type == "IDENT" && pPeekAt(2).type == "LBRACE" { return parseStructDef(true) }
+  if t.type == "IDENT" && t.value == "enum" && pPeekAt(1).type == "IDENT" && pPeekAt(2).type == "LBRACE" { return parseEnumDef() }
+  if t.type == "IDENT" && t.value == "extern" { return parseExternDecl() }
+  /* `async fn` 按普通 `fn` 处理（解释器/VM 的 async 也是"调用即内联执行"）。 */
+  if t.type == "IDENT" && t.value == "async" && pTokens[pPos + 1].type == "FN" {
+    pAdvance()
+    return parseFnDef()
+  }
+  if t.type == "IDENT" && t.value == "coro" && pTokens[pPos + 1].type == "IDENT" {
+    return parseCoroDef()
+  }
+  if t.type == "IDENT" && t.value == "yield" {
+    pAdvance()
+    if pPeek().type == "RBRACE" || pPeek().type == "EOF" {
+      return { type: "Yield" value: null }
+    }
+    return { type: "Yield" value: parseExpr() }
+  }
   if t.type == "FN" { return parseFnDef() }
   if t.type == "CLASS" { return parseClassDef() }
   if t.type == "IF" { return parseIf() }
@@ -405,13 +457,18 @@ fn parseStatement() {
   if t.type == "LET" {
     pAdvance()
     name = pExpect("IDENT").value
+    letType = null
+    if pPeek().type == "COLON" {
+      pAdvance()
+      letType = cnParseType()
+    }
     init = null
     if pPeek().type == "ASSIGN" {
       pAdvance()
       init = parseExpr()
     }
     setAdd(gLetVars name)
-    return { type: "LetDecl" name: name init: init }
+    return { type: "LetDecl" name: name init: init typeExpr: letType }
   }
 
   nE = parseExpr()
@@ -634,16 +691,223 @@ fn parseFnDef() {
   name = pExpect("IDENT").value
   pExpect("LPAREN")
   params = []
+  paramTypes = []
   while pPeek().type != "RPAREN" {
-    push(params pExpect("IDENT").value)
+    // `fn` 是关键字，但允许作为形参名（`fn trampoline(fn) { … }`）。
+    if pPeek().type == "FN" { pAdvance() push(params "fn") }
+    else { push(params pExpect("IDENT").value) }
+    pType = null
+    if pPeek().type == "COLON" { pAdvance() pType = cnParseType() }
+    push(paramTypes pType)
+    if pPeek().type == "COMMA" { pAdvance() }
+  }
+  pExpect("RPAREN")
+  retType = null
+  if pPeek().type == "COLON" { pAdvance() retType = cnParseType() }
+  body = parseBlock()
+  return { type: "FunctionDef" name: name params: params paramTypes: paramTypes returnType: retType body: body }
+}
+
+/* ============================================================
+ * C 原生互操作：类型标注与声明解析（CLC-only）
+ * ============================================================ */
+
+/**
+ * 解析一个 C 原生类型标注（`*T` / `**void` / `[T; N]` / `u32` / 结构体名）。
+ *
+ * 只吃**一个类型单元**：`fn f(a: *u8 b: i32)` 里解析完 `*u8` 后必须停在 `b`，
+ * 不能把下一个形参名吃进类型。
+ */
+fn cnParseType() {
+  stars = 0
+  while pPeek().type == "STAR" {
+    pAdvance()
+    stars = stars + 1
+  }
+  /* 函数指针：`*fn(T T) -> R` 与 `fn(T T) -> R`（`*` 由 function 类型自身表达）。 */
+  if pPeek().type == "FN" {
+    pAdvance()
+    return cnParseFnPtrFromLParen()
+  }
+  base = cnParseBaseType()
+  si = 0
+  while si < stars {
+    base = { kind: "pointer" to: base }
+    si = si + 1
+  }
+  return base
+}
+
+fn cnParseFnPtrFromLParen() {
+  pExpect("LPAREN")
+  fParams = []
+  while pPeek().type != "RPAREN" && pPeek().type != "EOF" {
+    push(fParams cnParseType())
+    if pPeek().type == "COMMA" { pAdvance() }
+  }
+  pExpect("RPAREN")
+  pExpect("ARROW")
+  fRet = cnParseType()
+  return { kind: "function" params: fParams returnType: fRet }
+}
+
+fn cnParseBaseType() {
+  if pPeek().type == "LPAREN" { return cnParseFnPtrFromLParen() }
+  if pPeek().type == "LBRACKET" {
+    pAdvance()
+    inner = cnParseType()
+    if pPeek().type == "SEMICOLON" {
+      pAdvance()
+      lenTok = pExpect("NUMBER")
+      pExpect("RBRACKET")
+      return { kind: "fixed" elem: inner len: lenTok.value }
+    }
+    pExpect("RBRACKET")
+    return { kind: "array" elem: inner }
+  }
+  if pPeek().type == "IDENT" {
+    nm = pAdvance().value
+    if nm == "u8" { return { kind: "cnum" name: nm bits: 8 unsigned: true isFloat: false } }
+    if nm == "u16" { return { kind: "cnum" name: nm bits: 16 unsigned: true isFloat: false } }
+    if nm == "u32" { return { kind: "cnum" name: nm bits: 32 unsigned: true isFloat: false } }
+    if nm == "u64" { return { kind: "cnum" name: nm bits: 64 unsigned: true isFloat: false } }
+    if nm == "i8" { return { kind: "cnum" name: nm bits: 8 unsigned: false isFloat: false } }
+    if nm == "i16" { return { kind: "cnum" name: nm bits: 16 unsigned: false isFloat: false } }
+    if nm == "i32" { return { kind: "cnum" name: nm bits: 32 unsigned: false isFloat: false } }
+    if nm == "i64" { return { kind: "cnum" name: nm bits: 64 unsigned: false isFloat: false } }
+    if nm == "f32" { return { kind: "cnum" name: nm bits: 32 unsigned: false isFloat: true } }
+    if nm == "f64" { return { kind: "cnum" name: nm bits: 64 unsigned: false isFloat: true } }
+    return { kind: "named" name: nm }
+  }
+  print("Parse error: unsupported C type annotation at token " + pPeek().type + " (" + pPeek().value + ")")
+  exit(1)
+  return { kind: "named" name: "void" }
+}
+
+fn parseStructDef(isU) {
+  pAdvance()
+  nm = pExpect("IDENT").value
+  pExpect("LBRACE")
+  sFields = []
+  while pPeek().type != "RBRACE" && pPeek().type != "EOF" {
+    fname = pExpect("IDENT").value
+    pExpect("COLON")
+    ft = cnParseType()
+    push(sFields { name: fname typeExpr: ft })
+    if pPeek().type == "SEMICOLON" { pAdvance() }
+  }
+  pExpect("RBRACE")
+  setAdd(gCNParseStructs nm)
+  return { type: "StructDef" name: nm isUnion: isU fields: sFields }
+}
+
+fn parseEnumDef() {
+  pAdvance()
+  nm = pExpect("IDENT").value
+  pExpect("LBRACE")
+  members = []
+  while pPeek().type != "RBRACE" && pPeek().type != "EOF" {
+    mname = pExpect("IDENT").value
+    mval = null
+    if pPeek().type == "ASSIGN" {
+      pAdvance()
+      mval = pExpect("NUMBER").value
+    }
+    push(members { name: mname value: mval })
+  }
+  pExpect("RBRACE")
+  return { type: "EnumDef" name: nm members: members }
+}
+
+fn parseCImportDecl() {
+  pAdvance()
+  h = pExpect("STRING").value
+  return { type: "CImport" headers: [h] }
+}
+
+fn parseCLinkDecl() {
+  pAdvance()
+  libs = []
+  while pPeek().type == "STRING" {
+    push(libs pAdvance().value)
+  }
+  return { type: "CLink" libs: libs }
+}
+
+fn parseExternDecl() {
+  pAdvance()
+  if pPeek().type == "STRING" {
+    pAdvance()
+    pExpect("LBRACE")
+    fns = []
+    while pPeek().type != "RBRACE" && pPeek().type != "EOF" {
+      push(fns parseExternFn())
+    }
+    pExpect("RBRACE")
+    return { type: "ExternBlock" fns: fns }
+  }
+  if pPeek().type == "IDENT" && pPeek().value == "interface" {
+    return parseExternInterface()
+  }
+  return parseExternFn()
+}
+
+fn parseExternInterface() {
+  pAdvance()
+  nm = pExpect("IDENT").value
+  sup = null
+  if pPeek().type == "COLON" {
+    pAdvance()
+    sup = pExpect("IDENT").value
+  }
+  pExpect("LBRACE")
+  ms = []
+  while pPeek().type != "RBRACE" && pPeek().type != "EOF" {
+    push(ms parseExternFn())
+  }
+  pExpect("RBRACE")
+  return { type: "ExternInterfaceDef" name: nm superName: sup methods: ms }
+}
+
+fn parseExternFn() {
+  pExpect("FN")
+  nm = pExpect("IDENT").value
+  pExpect("LPAREN")
+  ps = []
+  ts = []
+  while pPeek().type != "RPAREN" && pPeek().type != "EOF" {
+    pn = pExpect("IDENT").value
+    pExpect("COLON")
+    pt = cnParseType()
+    push(ps pn)
+    push(ts pt)
+    if pPeek().type == "COMMA" { pAdvance() }
+  }
+  pExpect("RPAREN")
+  rt = null
+  if pPeek().type == "COLON" {
+    pAdvance()
+    rt = cnParseType()
+  }
+  return { type: "ExternFn" name: nm params: ps paramTypes: ts returnType: rt }
+}
+
+/** `coro name(params) { … }` → 普通 FunctionDef + `coro` 标记（运行时用 fiber 挂起）。 */
+fn parseCoroDef() {
+  pAdvance()
+  name = pExpect("IDENT").value
+  pExpect("LPAREN")
+  params = []
+  while pPeek().type != "RPAREN" {
+    if pPeek().type == "FN" { pAdvance() push(params "fn") }
+    else { push(params pExpect("IDENT").value) }
     if pPeek().type == "COLON" { pAdvance() skipTypeAnnotation() }
     if pPeek().type == "COMMA" { pAdvance() }
   }
   pExpect("RPAREN")
-  // 返回类型标注（`fn f(x): [any] { … }`）：同样丢掉
   if pPeek().type == "COLON" { pAdvance() skipTypeAnnotation() }
   body = parseBlock()
-  return { type: "FunctionDef" name: name params: params body: body }
+  return { type: "FunctionDef" name: name params: params body: body coro: true }
 }
 
 fn parseClassDef() {
@@ -657,18 +921,27 @@ fn parseClassDef() {
   pExpect("LBRACE")
   body = []
   while pPeek().type != "RBRACE" {
-    if pPeek().type == "IDENT" {
+    /* 方法名允许取关键字：`catch(...)` / `finally(...)`（Promise 风格 API）。 */
+    if pPeek().type == "IDENT" || pPeek().type == "CATCH" || pPeek().type == "FINALLY" || pPeek().type == "MATCH" {
       methodName = pAdvance().value
+      isStatic = false
+      /* `static name(...)` —— 静态方法（没有 `this`，按普通函数编译）。 */
+      if methodName == "static" && pPeek().type == "IDENT" {
+        methodName = pAdvance().value
+        isStatic = true
+      }
       pExpect("LPAREN")
       mParams = []
       while pPeek().type != "RPAREN" {
-        push(mParams pExpect("IDENT").value)
+        /* 形参允许取名 `fn`（`use(fn)` / `register(name fn)`），与 FunctionDef 一致。 */
+        if pPeek().type == "FN" { pAdvance() push(mParams "fn") }
+        else { push(mParams pExpect("IDENT").value) }
         if pPeek().type == "COLON" { pAdvance() skipTypeAnnotation() }
         if pPeek().type == "COMMA" { pAdvance() }
       }
       pExpect("RPAREN")
       mBody = parseBlock()
-      push(body { type: "ClassMethod" name: methodName params: mParams body: mBody })
+      push(body { type: "ClassMethod" name: methodName params: mParams body: mBody isStatic: isStatic })
     } else {
       print("Expected method in class " + name + ", got " + pPeek().type)
       exit(1)
@@ -770,16 +1043,30 @@ fn parseThrow() {
 fn parseTry() {
   pAdvance()
   body = parseBlock()
-  if pPeek().type != "CATCH" {
-    print("Parse error: expected 'catch' after try block (finally not supported)")
+  name = null
+  handler = null
+  finallyBlock = null
+  if pPeek().type == "CATCH" {
+    pAdvance()
+    /* 兼容两种写法：`catch(e) { … }` 与 `catch e { … }`。 */
+    if pPeek().type == "LPAREN" {
+      pAdvance()
+      name = pExpect("IDENT").value
+      pExpect("RPAREN")
+    } else {
+      name = pExpect("IDENT").value
+    }
+    handler = parseBlock()
+  }
+  if pPeek().type == "FINALLY" {
+    pAdvance()
+    finallyBlock = parseBlock()
+  }
+  if handler == null && finallyBlock == null {
+    print("Parse error: try needs catch or finally")
     exit(1)
   }
-  pAdvance()
-  pExpect("LPAREN")
-  name = pExpect("IDENT").value
-  pExpect("RPAREN")
-  handler = parseBlock()
-  return { type: "Try" body: body param: name handler: handler }
+  return { type: "Try" body: body param: name handler: handler finallyBlock: finallyBlock }
 }
 
 fn parseBlock() {
@@ -793,7 +1080,19 @@ fn parseBlock() {
 }
 
 fn parseExpr() {
-  return parseOr()
+  cond = parseOr()
+  /**
+   * 三元 `cond ? a : b`（最低优先级）。此前完全缺失：`groupBy(data (x) => x % 2 == 0 ? "even" : "odd")`
+   * 里 `?` 是未知字符，被词法器直接跳过，实参被切成 5 段。
+   */
+  if pPeek().type == "QUESTION" {
+    pAdvance()
+    thenE = parseExpr()
+    pExpect("COLON")
+    elseE = parseExpr()
+    return { type: "ConditionalExpr" condition: cond thenExpr: thenE elseExpr: elseE }
+  }
+  return cond
 }
 
 fn parseOr() {
@@ -876,9 +1175,44 @@ fn parseShift() {
   return nL
 }
 
+/**
+ * 实参列表 / 数组里的负数切分（对齐 TS CLC `shouldSplitNegativeArgument`）：
+ *   `f(1 -2)`   → 两个实参（`-` 前有空白、后紧贴数字）
+ *   `f(1 - 2)`  → 二元减法（`-` 后有空白）
+ *   `f(1-2)`    → 二元减法（`-` 前无空白）
+ *   `[1 -2]`    → 两个元素（数组只要求 `-` 紧贴数字，与 TS 一致）
+ */
+fn pSplitNegativeArg(expr) {
+  t = pPeek()
+  if t.type != "MINUS" { return false }
+  if t.tight != true { return false }
+  if pInArr > 0 { return true }
+  if pInArgs < 1 { return false }
+  if t.gap != true { return false }
+  if expr.type == "NumberLiteral" { return true }
+  if expr.type == "UnaryExpr" && expr.op == "-" && expr.operand.type == "NumberLiteral" { return true }
+  if expr.type == "Identifier" { return true }
+  if expr.type == "Member" { return true }
+  if expr.type == "Call" { return true }
+  return false
+}
+
+/** 明显的数值表达式（用于 `+` 里判断"字符应当取码"还是"字符串拼接"）。 */
+fn isNumishExpr(e: any) {
+  if e == null { return false }
+  if e.type == "NumberLiteral" { return !includes(e.value ".") }
+  if e.type == "UnaryExpr" && e.op == "-" { return isNumishExpr(e.operand) }
+  if e.type == "BinaryExpr" {
+    if e.op == "+" || e.op == "-" || e.op == "*" || e.op == "/" || e.op == "%" { return true }
+    if e.op == "&" || e.op == "|" || e.op == "^" || e.op == "<<" || e.op == ">>" { return true }
+  }
+  return false
+}
+
 fn parseAdditive() {
   nL = parseMultiplicative()
   while pPeek().type == "PLUS" || pPeek().type == "MINUS" {
+    if pPeek().type == "MINUS" && pSplitNegativeArg(nL) { break }
     nOp = pAdvance().value
     nR = parseMultiplicative()
     nL = { type: "BinaryExpr" op: nOp left: nL right: nR }
@@ -897,41 +1231,110 @@ fn parseMultiplicative() {
 }
 
 fn parseUnary() {
+  base = parseUnaryNoCast()
+  /* `expr as T`：优先级高于乘除、低于一元/后缀/调用：`&x as *T` = `(&x) as *T`。 */
+  while pPeek().type == "IDENT" && pPeek().value == "as" {
+    pAdvance()
+    castT = cnParseType()
+    base = { type: "Cast" expr: base typeExpr: castT }
+  }
+  return base
+}
+
+fn parseUnaryNoCast() {
   if pPeek().type == "NOT" {
     nOp = pAdvance().value
-    nOperand = parseUnary()
+    nOperand = parseUnaryNoCast()
     return { type: "UnaryExpr" op: nOp operand: nOperand }
   }
   if pPeek().type == "MINUS" {
     nOp = pAdvance().value
-    nOperand = parseUnary()
+    nOperand = parseUnaryNoCast()
     return { type: "UnaryExpr" op: nOp operand: nOperand }
   }
   if pPeek().type == "BITNOT" {
     nOp = pAdvance().value
-    nOperand = parseUnary()
+    nOperand = parseUnaryNoCast()
+    return { type: "UnaryExpr" op: nOp operand: nOperand }
+  }
+  /* 取地址 / 解引用（C 原生上下文；动态代码里出现则后续报错）。 */
+  if pPeek().type == "BITAND" {
+    nOp = pAdvance().value
+    nOperand = parseUnaryNoCast()
+    return { type: "UnaryExpr" op: nOp operand: nOperand }
+  }
+  if pPeek().type == "STAR" {
+    nOp = pAdvance().value
+    nOperand = parseUnaryNoCast()
     return { type: "UnaryExpr" op: nOp operand: nOperand }
   }
   return parseCall()
 }
 
+/**
+ * `pPos` 处的 `(` 配对之后是否紧跟 `=>`。
+ *
+ * 用来区分 `f(arr (x) => …)` 里的**箭头实参**与 `f(arr(x))` 里的调用：
+ * 前者如果把 `arr (x)` 当函数调用，`(x)` 就被吃掉，剩下 `=>` 无法解析（死循环）。
+ */
+fn pParenFollowedByArrow() {
+  j = pPos
+  if pTokens[j].type != "LPAREN" { return false }
+  depthP = 0
+  while j < len(pTokens) {
+    tp = pTokens[j].type
+    if tp == "EOF" { return false }
+    if tp == "LPAREN" { depthP = depthP + 1 }
+    if tp == "RPAREN" { depthP = depthP - 1 }
+    j = j + 1
+    if depthP == 0 {
+      if j < len(pTokens) && pTokens[j].type == "ARROW" { return true }
+      return false
+    }
+  }
+  return false
+}
+
 fn parseCall() {
   nExpr = parsePrimary()
   while true {
-    if pPeek().type == "LPAREN" && (nExpr.type == "Identifier" || nExpr.type == "Member") {
+    /* 调用链：`f(1)(2)` / `curriedAdd(1)(2)` —— 结果也是可调用值。 */
+    callable = nExpr.type == "Identifier" || nExpr.type == "Member" || nExpr.type == "Call" || nExpr.type == "FnExpr"
+    /* 实参列表内，与前一记号有空白的 `(` 是新实参（对齐 TS CLC）。 */
+    splitArgParen = false
+    if pInArgs > 0 && pPeek().gap == true { splitArgParen = true }
+    if pPeek().type == "LPAREN" && callable && !splitArgParen && !pParenFollowedByArrow() {
       pAdvance()
       callArgs = []
+      prevArr = pInArr
+      pInArr = 0
+      pInArgs = pInArgs + 1
       while pPeek().type != "RPAREN" {
+        beforeArg = pPos
         push(callArgs parseExpr())
+        /* 解析失败时 parsePrimary 不消耗记号：必须前进来防止死循环。 */
+        if pPos == beforeArg { pAdvance() }
         if pPeek().type == "COMMA" { pAdvance() }
       }
+      pInArgs = pInArgs - 1
+      pInArr = prevArr
       pExpect("RPAREN")
       nExpr = { type: "Call" callee: nExpr args: callArgs }
-    } else if pPeek().type == "DOT" {
+    } else if pPeek().type == "ARROW" && pPeek().value == "->" {
+      /* 指针成员访问 `p->field`（`=>` 也是 ARROW 记号，必须按值区分）。 */
       pAdvance()
       prop = pExpect("IDENT").value
+      nExpr = { type: "Member" object: nExpr property: prop computed: false arrow: true }
+    } else if pPeek().type == "DOT" {
+      pAdvance()
+      /* 属性名允许取关键字：`p.catch(...)` / `p.finally(...)`。 */
+      if pPeek().type == "CATCH" || pPeek().type == "FINALLY" || pPeek().type == "MATCH" {
+        prop = pAdvance().value
+      } else {
+        prop = pExpect("IDENT").value
+      }
       nExpr = { type: "Member" object: nExpr property: prop computed: false }
-    } else if pPeek().type == "LBRACKET" {
+    } else if pPeek().type == "LBRACKET" && (nExpr.type == "Identifier" || nExpr.type == "Member" || nExpr.type == "Call" || nExpr.type == "FnExpr") {
       pAdvance()
       index = parseExpr()
       pExpect("RBRACKET")
@@ -1030,6 +1433,50 @@ fn parseMatchExpr() {
 fn parsePrimary() {
   t = pPeek()
 
+  /* `await expr` → 直接解析操作数（同步降级；解释器/VM 里 async 无真挂起）。
+     只在 await 之内展开 `resolve(x)`：用户可能有一个同名回调参数
+     （`Promise((resolve reject) => …)`），全局改写会吞掉回调调用。 */
+  if t.type == "IDENT" && t.value == "await" {
+    pAdvance()
+    aOperand = parseUnary()
+    if aOperand.type == "Call" && aOperand.callee.type == "Identifier" && aOperand.callee.name == "resolve" && len(aOperand.args) == 1 {
+      return aOperand.args[0]
+    }
+    return aOperand
+  }
+
+  /**
+   * 匿名函数表达式 `fn(x) { … }`。
+   *
+   * 与"名叫 `fn` 的变量调用"（`fn(args)`）区分：先试读形参表，只有紧跟 `{`
+   * 才按函数表达式处理，否则回滚到 `fn` 并当普通标识符。
+   */
+  if t.type == "FN" {
+    startPos = pPos
+    pAdvance()
+    if pPeek().type == "LPAREN" {
+      pAdvance()
+      aParams = []
+      okA = true
+      while pPeek().type != "RPAREN" && pPeek().type != "EOF" {
+        if pPeek().type == "IDENT" { push(aParams pAdvance().value) }
+        else if pPeek().type == "FN" { pAdvance() push(aParams "fn") }
+        else { okA = false break }
+        if pPeek().type == "COMMA" { pAdvance() }
+      }
+      if okA && pPeek().type == "RPAREN" {
+        pAdvance()
+        if pPeek().type == "LBRACE" {
+          aBody = parseBlock()
+          return { type: "FnExpr" params: aParams body: aBody }
+        }
+      }
+    }
+    pPos = startPos
+    pAdvance()
+    return { type: "Identifier" name: "fn" }
+  }
+
   if t.type == "MATCH" {
     pAdvance()
     return parseMatchExpr()
@@ -1040,7 +1487,7 @@ fn parsePrimary() {
   }
   if t.type == "STRING" {
     pAdvance()
-    return { type: "StringLiteral" value: t.value }
+    return { type: "StringLiteral" value: t.value wide: t.wide }
   }
   if t.type == "TRUE" {
     pAdvance()
@@ -1059,10 +1506,85 @@ fn parsePrimary() {
     return { type: "ThisExpr" }
   }
   if t.type == "IDENT" {
+    /* `sizeof(T)` / `offsetof(T field)`（C 原生上下文）。 */
+    if t.value == "sizeof" && pPeekAt(1).type == "LPAREN" {
+      pAdvance()
+      pAdvance()
+      szT = cnParseType()
+      pExpect("RPAREN")
+      return { type: "Sizeof" typeExpr: szT }
+    }
+    if t.value == "offsetof" && pPeekAt(1).type == "LPAREN" {
+      pAdvance()
+      pAdvance()
+      offT = pExpect("IDENT").value
+      /* 逗号可选（与 TS CLC 一致）：`offsetof(T, field)` / `offsetof(T field)`。 */
+      if pPeek().type == "COMMA" { pAdvance() }
+      offF = pExpect("IDENT").value
+      pExpect("RPAREN")
+      return { type: "Offsetof" typeName: offT field: offF }
+    }
+    /* 结构体/联合字面量：只有名字**此前声明为 struct/union** 才按字面量解析，
+       否则 `if cond { … }` / `push(arr { … })` 会被误吞。 */
+    if setHas(gCNParseStructs t.value) && pPeekAt(1).type == "LBRACE" {
+      pAdvance()
+      pAdvance()
+      slFields = []
+      while pPeek().type != "RBRACE" && pPeek().type != "EOF" {
+        sfName = pExpect("IDENT").value
+        pExpect("COLON")
+        sfVal = parseExpr()
+        push(slFields { name: sfName value: sfVal })
+        if pPeek().type == "COMMA" { pAdvance() }
+      }
+      pExpect("RBRACE")
+      return { type: "StructLiteral" typeName: t.value fields: slFields }
+    }
+    /* `new Cls(...)`：类实例化在本编译器里就是普通调用，丢掉 `new` 即可。 */
+    if t.value == "new" && pTokens[pPos + 1].type == "IDENT" {
+      pAdvance()
+      return parseCall()
+    }
     pAdvance()
+    // 单参箭头函数 `x => expr` / `x => { … }`
+    if pPeek().type == "ARROW" {
+      pAdvance()
+      if pPeek().type == "LBRACE" {
+        aBody1 = parseBlock()
+        return { type: "FnExpr" params: [t.value] body: aBody1 }
+      }
+      eRet1 = parseExpr()
+      return { type: "FnExpr" params: [t.value] body: [{ type: "Return" value: eRet1 }] }
+    }
     return { type: "Identifier" name: t.value }
   }
   if t.type == "LPAREN" {
+    /**
+     * 箭头函数 `(a b) => …` 与普通括号表达式：先试读形参表，只有紧跟 `=>`
+     * 才按箭头处理，否则回滚成括号表达式。
+     */
+    startPos2 = pPos
+    pAdvance()
+    aParams2 = []
+    okA2 = true
+    while pPeek().type != "RPAREN" && pPeek().type != "EOF" {
+      if pPeek().type == "IDENT" { push(aParams2 pAdvance().value) }
+      else { okA2 = false break }
+      if pPeek().type == "COMMA" { pAdvance() }
+    }
+    if okA2 && pPeek().type == "RPAREN" {
+      pAdvance()
+      if pPeek().type == "ARROW" {
+        pAdvance()
+        if pPeek().type == "LBRACE" {
+          aBody2 = parseBlock()
+          return { type: "FnExpr" params: aParams2 body: aBody2 }
+        }
+        eRet2 = parseExpr()
+        return { type: "FnExpr" params: aParams2 body: [{ type: "Return" value: eRet2 }] }
+      }
+    }
+    pPos = startPos2
     pAdvance()
     expr = parseExpr()
     pExpect("RPAREN")
@@ -1071,10 +1593,15 @@ fn parsePrimary() {
   if t.type == "LBRACKET" {
     pAdvance()
     elements = []
+    prevArgsA = pInArgs
+    pInArgs = 0
+    pInArr = pInArr + 1
     while pPeek().type != "RBRACKET" {
       push(elements parseExpr())
       if pPeek().type == "COMMA" { pAdvance() }
     }
+    pInArr = pInArr - 1
+    pInArgs = prevArgsA
     pExpect("RBRACKET")
     return { type: "ArrayLiteral" elements: elements }
   }
@@ -1082,7 +1609,12 @@ fn parsePrimary() {
     pAdvance()
     props = []
     while pPeek().type != "RBRACE" {
-      key = pExpect("IDENT").value
+      /* 允许字符串键：`{ "A": [...] }`（与 TS CLC 一致）。 */
+      if pPeek().type == "STRING" {
+        key = pAdvance().value
+      } else {
+        key = pExpect("IDENT").value
+      }
       pExpect("COLON")
       val = parseExpr()
       push(props { key: key value: val })
@@ -1132,16 +1664,95 @@ fn sbBuild(sb: any) {
 
 gFuncReturns = map()
 gUserFuncs = set()
+/**
+ * 编译期"挂起的 finally 块"栈（`"d"` = 深度、`"<i>"` = 第 i 层语句表）。
+ * `return` 在 try/catch 内必须先把它们由内向外跑完再返回（JS/VM 语义）。
+ * 用 map 而不是数组：`clc.seed` 引导编译器不支持 `pop/slice` 与下标赋值。
+ */
+gActiveFin = map()
+gActiveFinDepth = 0
 gDeclaredVars = set()
 gMemoFuncs = set()
 gIntVars = set()
+/**
+ * 代码生成期实际使用的"整数变量"集合：**按函数作用域**计算（`inferIntVarsScoped`），
+ * 不再是全程序并集。否则 `encode` 里的 `result = ""` 会因为别的函数里 `result = 0`
+ * 被判成整数，生成 `sl_to_int(sl_str(""))`。
+ */
+gCurIntVars = set()
+gGlobalIntVars = set()
+/**
+ * 记录"单字符字符串"变量（赋自 `charAt`/`charCodeAt`）。
+ * 解释器里 `charAt(s i) - 48` 取**字符码**（`"3" - 48 == 3`），
+ * 而 C 侧统一 SlValue 后 `sl_v_sub("3", 48)` 走 atoll 得 -45。
+ * 仅这些变量参与算术/位运算时插入 `sl_char_code(...)`，其余字符串保持原样。
+ */
+gCharVars = set()
 gLetVars = set()
 gParamVars = set()
 gIntParamVars = set()
 gHoistedArrPtrs = map()
 gGlobalVars = set()
+/**
+ * **当前函数可见的全局变量**：只有"在函数定义之前已经在顶层赋值过"的名字才算全局。
+ *
+ * 实测语义（与 TS CLC / 解释器一致）：
+ *   `x = 1` 后再定义 `fn f(){ x = 5 }` → 写全局；
+ *   而 `fn g(){ result = [] }` 之后再 `result = "OK"` → `g` 里的 `result` 是**局部**。
+ * 否则 `quickSort` 的递归会互相踩同一个全局累加器（scn_hell_suite_4 直接崩溃）。
+ */
+gActiveGlobals = set()
 gIntArrays = set()
 gTryCounter = 0
+/* 匿名函数/闭包代码生成状态（见 gCompileAnon） */
+gAnonCounter = 0
+/**
+ * 当前作用域里 `this` 的 C 表达式：方法体里是 `__self`，
+ * 方法内的箭头/局部函数里是 `sl_v_mapGet(__cap, "__thisself")`（由捕获传入）。
+ * `null` 表示当前上下文没有 `this`（普通顶层函数）。
+ */
+gSelfExpr = null
+/** 当前正在编译的函数名/形参（直接自递归尾调用优化用）；闭包里为 null。 */
+gCurFuncName = null
+gCurFuncParams = null
+/* 必须是字符串而非 null：CLC 把 null 推断成 long long，而 goto 标签赋值
+   会生成 sl_release_str(old) 当 char* 释放，类型不一致会 free 静态字面量
+   "__tco_lbl" → 0xC0000374（任何 fn 定义都崩）。用 "" 让它稳定推断为 char*。 */
+gTcoLabel = ""
+/**
+ * **cell 变量**：本函数内被嵌套闭包赋值的局部量/形参。
+ * 解释器/VM 里闭包写穿外层变量，外层随后能读到新值；C 侧若只把值快照进
+ * 捕获映射，外层读到的仍是旧值（`fn solve(){ solutions = solutions + 1 }`
+ * 外层 `return solutions` 恒为 0）。这里把这类变量换成单元素数组做 cell：
+ * 外层读写走 `cell[0]`，闭包经捕获映射拿到同一个 cell。
+ */
+gCellVars = set()
+/** 正在编译对象字面量的方法闭包（VM 里这类闭包对捕获标量的赋值不写穿兄弟方法）。 */
+gObjMethodMode = 0
+/** 外层工厂函数名（返回对象字面量的函数）；闭包里 `<工厂名>.field` 解析成该对象。 */
+gOuterFuncName = null
+gOuterIsFactory = false
+gAnonDefs = ""
+gCaptured = set()
+gClosureVars = set()
+gLocalFnNames = set()
+gWrapNames = map()
+gFuncArities = map()
+/** 源码里是否显式调用了 `main`（决定 `fn main` 是入口还是在普通函数）。 */
+gMainIsCalled = false
+/** 协程函数名（`coro`）：调用点改走 `sl_coro_make`。 */
+gCoroFns = set()
+gScopeState = map()
+gDefinedLocalFns = set()
+gSharedCap = ""
+/**
+ * **局部函数共享环境**：同一函数体里的局部具名函数可能**互相递归**（`parseTerm` 调后定义的
+ * `parseFactor`）。捕获映射是"定义时快照"，后定义的兄弟函数当时还不存在，快照里自然是 null。
+ * 所以局部函数值统一放进本函数作用域共享的 `__fenv` map：调用的解析改成"运行时从环境里取"，
+ * 只要调用发生在所有定义之后（解释器把函数声明提升到作用域顶部，语义一致）。
+ */
+gFenvActive = 0
+gOuterLocalFns = set()
 /**
  * **反证集合**：收到过非整数 push/下标的数组名。
  *
@@ -1156,7 +1767,7 @@ gNonIntArrays = set()
  * **class 元信息表**（编译期用，供继承与 `super` 解析）。
  *
  * - `gClassSuper`       : 类名 -> 父类名（只有 `extends` 过的类才有条目）
- * - `gClassOwnMethods`  : 类名 -> 该类**自己声明**的方法名数组（不含继承、不含 init）
+ * - `gClassOwnMethods`  : 类名 -> 该类**自己声明**的方法名集合（映射，不含继承、不含 init）
  * - `gClassOwnInit`     : 类名 -> 是否自己声明了 init
  * - `gClassCtorParams`  : 类名 -> 构造函数形参名数组（自己没 init 时沿用父类的）
  *
@@ -1166,19 +1777,40 @@ gNonIntArrays = set()
  */
 gClassSuper = map()
 gClassOwnMethods = map()
+/** `"Cls.method"` → 静态方法的 C 函数名（`__static_Cls_method`）。 */
+gStaticMethods = map()
 gClassOwnInit = map()
 gClassCtorParams = map()
 /* 当前正在编译的类 / 它的父类（gCCall、gCExpr 里处理 super 时读）。 */
 gCurClassName = null
 gCurSuperName = null
 
+/* ============================================================
+ * C 原生互操作状态（CLC-only）
+ * ============================================================ */
+/* 解析期已声明的 struct/union 名：用于区分结构体字面量与 `if cond { … }`。 */
+gCNParseStructs = set()
+gCNStructs = map()
+gCNEnums = map()
+gCNInterfaces = map()
+gCNExternFns = map()
+gCNNativeFns = map()
+gCNStructOrder = []
+gCNEnumOrder = []
+gCNIfaceOrder = []
+gCNExternOrder = []
+gCNNativeOrder = []
+gCNImports = []
+gCNLinks = []
+
 fn arrPtr(name) {
   if setHas(gIntArrays name) {
     hoisted = mapGet(gHoistedArrPtrs name)
-    if hoisted != null && hoisted != "" { return hoisted }
-    return name + ".aval"
+    /* 只接受真正提升出来的 `"<name>_d"`：映射里可能残留已释放的字符串指针。 */
+    if hoisted != null && hoisted != "" && includes(toString(hoisted) "_d") { return hoisted }
+    return gVarName(name) + ".aval"
   }
-  return name
+  return gVarName(name)
 }
 
 fn isArrHoisted(name) {
@@ -1192,6 +1824,8 @@ fn isIntExpr(expr: any) {
     return !includes(expr.value ".")
   }
   if expr.type == "Identifier" {
+    /* 形参永远是 SlValue 槽位，不参与整数快路径推断。 */
+    if setHas(gParamVars expr.name) { return false }
     return setHas(gIntVars expr.name)
   }
   if expr.type == "Member" && expr.computed {
@@ -1278,6 +1912,8 @@ fn inferIntTypes(ast: any) {
     inferIntArraysFromStmts(ast.body)
     for stmt in ast.body {
       if stmt.type == "FunctionDef" {
+        /* 原生函数的变量/数组属于 C 原生上下文，不参与动态类型推断。 */
+        if mapGet(gCNNativeFns stmt.name) != null { continue }
         inferIntArraysFromStmts(stmt.body)
       }
       if stmt.type == "ClassDef" {
@@ -1306,6 +1942,7 @@ fn inferIntTypes(ast: any) {
     prevCount = len(setToArray(gIntVars))
     for stmt in ast.body {
       if stmt.type == "FunctionDef" {
+        if mapGet(gCNNativeFns stmt.name) != null { continue }
         vars = inferIntVarsFromStmts(stmt.body)
         for v in setToArray(vars) {
           setAdd(gIntVars v)
@@ -1325,6 +1962,282 @@ fn inferIntTypes(ast: any) {
     }
     if len(setToArray(gIntVars)) == prevCount { break }
     iter = iter + 1
+  }
+}
+
+/**
+ * 计算**某一个函数体**里的整数变量集合（用于代码生成）。
+ *
+ * `gIntVars` 是全程序并集，只适合"反向证据收集"；直接拿它做代码生成会串味：
+ * 同名变量在别的函数里是整数，就让这里的 `s = ""` 变成 `sl_to_int(...)`。
+ * 这里以全局整数变量（`gGlobalIntVars`）为基，再对本函数体迭代到不动点。
+ */
+fn inferIntVarsScoped(stmts: [any] out: set) {
+  savedInts = gIntVars
+  gIntVars = set()
+  for k in setToArray(gGlobalIntVars) { setAdd(gIntVars k) }
+  si2 = 0
+  while si2 < 20 {
+    prev2b = len(setToArray(gIntVars))
+    vars2 = inferIntVarsFromStmts(stmts)
+    for v in setToArray(vars2) { setAdd(gIntVars v) }
+    if len(setToArray(gIntVars)) == prev2b { break }
+    si2 = si2 + 1
+  }
+  /**
+   * **反向证据**：本函数里只要有一次非整数赋值，就不再走整数快路径。
+   * 否则 `result = 1` 开头、后续 `result = result * x`（x 是浮点形参）仍被判成
+   * `long long`，`1 * 0.5` 被截成 0（scn_math_functions 的 `myPow(2 -2)`）。
+   */
+  localNonInt = set()
+  collectNonIntAssignsLocal(stmts localNonInt)
+  keptScoped = set()
+  for k in setToArray(gIntVars) {
+    if !setHas(localNonInt k) { setAdd(keptScoped k) }
+  }
+  gIntVars = keptScoped
+  gIntVarsScopedFilter(gIntVars out)
+  gIntVars = savedInts
+}
+
+/** `collectNonIntAssigns` 的**函数内**版本：不递归进嵌套函数/类方法。 */
+fn collectNonIntAssignsLocal(stmts: [any] out: set) {
+  for s in stmts {
+    if s.type == "Assignment" && !isIntExpr(s.value) { setAdd(out s.name) }
+    if s.type == "LetDecl" && s.init != null && !isIntExpr(s.init) { setAdd(out s.name) }
+    if s.type == "If" {
+      collectNonIntAssignsLocal(s.then out)
+      if s.alt != null { collectNonIntAssignsLocal(s.alt out) }
+    }
+    if s.type == "While" { collectNonIntAssignsLocal(s.body out) }
+    if s.type == "ForIn" { collectNonIntAssignsLocal(s.body out) }
+    if s.type == "CFor" { collectNonIntAssignsLocal(s.body out) }
+    if s.type == "Try" {
+      collectNonIntAssignsLocal(s.body out)
+      if s.handler != null { collectNonIntAssignsLocal(s.handler out) }
+      if s.finallyBlock != null { collectNonIntAssignsLocal(s.finallyBlock out) }
+    }
+  }
+}
+
+/** `charAt(...)` / `charCodeAt(...)` 调用（结果为单字符字符串）。 */
+fn isCharCallExpr(e: any) {
+  if e == null { return false }
+  if e.type == "Call" && e.callee.type == "Identifier" {
+    if e.callee.name == "charAt" || e.callee.name == "charCodeAt" { return true }
+  }
+  return false
+}
+
+/** 表达式是否是"单字符"（charAt 调用或已记录的单字符变量）。 */
+fn isCharExprC(e: any) {
+  if e == null { return false }
+  if isCharCallExpr(e) { return true }
+  if e.type == "Identifier" && setHas(gCharVars e.name) { return true }
+  return false
+}
+
+fn collectCharVarsFromStmts(stmts: [any]) {
+  for s in stmts {
+    v = null
+    if s.type == "Assignment" { v = s.value }
+    if s.type == "LetDecl" { v = s.init }
+    if v != null {
+      if isCharCallExpr(v) { setAdd(gCharVars s.name) }
+      if v.type == "Identifier" && setHas(gCharVars v.name) { setAdd(gCharVars s.name) }
+    }
+    if s.type == "If" {
+      collectCharVarsFromStmts(s.then)
+      if s.alt != null { collectCharVarsFromStmts(s.alt) }
+    }
+    if s.type == "While" { collectCharVarsFromStmts(s.body) }
+    if s.type == "ForIn" { collectCharVarsFromStmts(s.body) }
+  }
+}
+
+/** 计算某个函数体里的"单字符变量"集合（迭代到不动点，处理 `d = c` 链）。 */
+fn inferCharVarsScoped(stmts: [any]) {
+  gCharVars = set()
+  chvK = 0
+  while chvK < 10 {
+    prevC = len(setToArray(gCharVars))
+    collectCharVarsFromStmts(stmts)
+    if len(setToArray(gCharVars)) == prevC { break }
+    chvK = chvK + 1
+  }
+}
+
+/** 扫描表达式里嵌套的匿名函数/局部函数，收集它们体内的赋值名（nestLvl>0 才记）。 */
+fn scanExprAssignNames(e: any nestLvl: int out: set) {
+  if e == null { return }
+  if e.type == "FnExpr" { collectAssignedDeep(e.body nestLvl + 1 out) return }
+  if e.type == "ArrayLiteral" {
+    for x in e.elements { scanExprAssignNames(x nestLvl out) }
+    return
+  }
+  if e.type == "ObjectLiteral" {
+    for p in e.properties {
+      /* 对象字面量的方法闭包不触发外层 cell：VM 里这类闭包对捕获标量的赋值
+         不写穿外层（`order = newOrder` 丢失，LRU 场景按此行为设计）。 */
+      if p.value != null && p.value.type != "FnExpr" { scanExprAssignNames(p.value nestLvl out) }
+    }
+    return
+  }
+  if e.type == "Call" {
+    scanExprAssignNames(e.callee nestLvl out)
+    for a in e.args { scanExprAssignNames(a nestLvl out) }
+    return
+  }
+  if e.type == "BinaryExpr" {
+    scanExprAssignNames(e.left nestLvl out)
+    scanExprAssignNames(e.right nestLvl out)
+    return
+  }
+  if e.type == "UnaryExpr" { scanExprAssignNames(e.operand nestLvl out) return }
+  if e.type == "Member" {
+    scanExprAssignNames(e.object nestLvl out)
+    if e.computed { scanExprAssignNames(e.property nestLvl out) }
+    return
+  }
+  if e.type == "ConditionalExpr" {
+    scanExprAssignNames(e.condition nestLvl out)
+    scanExprAssignNames(e.thenExpr nestLvl out)
+    scanExprAssignNames(e.elseExpr nestLvl out)
+    return
+  }
+  if e.type == "Match" {
+    scanExprAssignNames(e.subject nestLvl out)
+    for c in e.cases { scanExprAssignNames(c.body nestLvl out) }
+    return
+  }
+}
+
+/** 收集**嵌套函数/类方法内部**（nestLvl>0）的赋值目标名。 */
+fn collectAssignedDeep(stmts: [any] nestLvl: int out: set) {
+  for s in stmts {
+    if s.type == "Assignment" {
+      if nestLvl > 0 { setAdd(out s.name) }
+      scanExprAssignNames(s.value nestLvl out)
+    }
+    if s.type == "LetDecl" {
+      if s.init != null { scanExprAssignNames(s.init nestLvl out) }
+    }
+    if s.type == "MemberAssignment" {
+      scanExprAssignNames(s.object nestLvl out)
+      if s.computed { scanExprAssignNames(s.property nestLvl out) }
+      scanExprAssignNames(s.value nestLvl out)
+    }
+    if s.type == "ExprStmt" { scanExprAssignNames(s.expr nestLvl out) }
+    if s.type == "Return" { scanExprAssignNames(s.value nestLvl out) }
+    if s.type == "Throw" { scanExprAssignNames(s.value nestLvl out) }
+    if s.type == "If" {
+      scanExprAssignNames(s.condition nestLvl out)
+      collectAssignedDeep(s.then nestLvl out)
+      if s.alt != null { collectAssignedDeep(s.alt nestLvl out) }
+    }
+    if s.type == "While" {
+      scanExprAssignNames(s.condition nestLvl out)
+      collectAssignedDeep(s.body nestLvl out)
+    }
+    if s.type == "ForIn" {
+      scanExprAssignNames(s.iterable nestLvl out)
+      collectAssignedDeep(s.body nestLvl out)
+    }
+    if s.type == "CFor" {
+      if s.init != null { scanExprAssignNames(s.init nestLvl out) }
+      if s.cond != null { scanExprAssignNames(s.cond nestLvl out) }
+      if s.update != null { scanExprAssignNames(s.update nestLvl out) }
+      collectAssignedDeep(s.body nestLvl out)
+    }
+    if s.type == "Try" {
+      collectAssignedDeep(s.body nestLvl out)
+      if s.handler != null { collectAssignedDeep(s.handler nestLvl out) }
+      if s.finallyBlock != null { collectAssignedDeep(s.finallyBlock nestLvl out) }
+    }
+    if s.type == "FunctionDef" { collectAssignedDeep(s.body nestLvl + 1 out) }
+    if s.type == "ClassDef" {
+      for m in s.body { collectAssignedDeep(m.body nestLvl + 1 out) }
+    }
+  }
+}
+
+/** 收集**本层**（不进入嵌套函数）的赋值目标名。 */
+fn collectAssignedHere(stmts: [any] out: set) {
+  for s in stmts {
+    if s.type == "Assignment" { setAdd(out s.name) }
+    if s.type == "If" {
+      collectAssignedHere(s.then out)
+      if s.alt != null { collectAssignedHere(s.alt out) }
+    }
+    if s.type == "While" { collectAssignedHere(s.body out) }
+    if s.type == "ForIn" { collectAssignedHere(s.body out) }
+    if s.type == "CFor" { collectAssignedHere(s.body out) }
+    if s.type == "Try" {
+      collectAssignedHere(s.body out)
+      if s.handler != null { collectAssignedHere(s.handler out) }
+      if s.finallyBlock != null { collectAssignedHere(s.finallyBlock out) }
+    }
+  }
+}
+
+/** 函数体是否以对象字面量返回（工厂函数）。 */
+fn hasReturnObjectLiteral(stmts: [any]) {
+  for s in stmts {
+    if s.type == "Return" && s.value != null && s.value.type == "ObjectLiteral" { return true }
+    if s.type == "If" {
+      if hasReturnObjectLiteral(s.then) { return true }
+      if s.alt != null && hasReturnObjectLiteral(s.alt) { return true }
+    }
+    if s.type == "While" && hasReturnObjectLiteral(s.body) { return true }
+    if s.type == "Try" && hasReturnObjectLiteral(s.body) { return true }
+  }
+  return false
+}
+
+/** 以 `known`（本函数形参+局部量）为界，截出需要 cell 包装的名字。 */
+fn computeCellVars(stmts: [any] known: set) {
+  assignedAll = set()
+  collectAssignedDeep(stmts 0 assignedAll)
+  gCellVars = set()
+  for k in setToArray(assignedAll) {
+    if setHas(known k) { setAdd(gCellVars k) }
+  }
+}
+
+/** 全局变量的类型必须**全程序一致**：局部推断不能把一个动态全局判成整数。 */
+fn gIntVarsScopedFilter(src: set out: set) {  for k in setToArray(src) {
+    if setHas(gActiveGlobals k) && !setHas(gGlobalIntVars k) { continue }
+    setAdd(out k)
+  }
+}
+
+/**
+ * 收集"被赋过非整数表达式"的名字（含函数体内部，因为无声明赋值写的是全局）。
+ *
+ * 全局变量在解释器里是动态类型：`encode` 里 `result = ""` 与别处的 `result = 0`
+ * 可以共存。C 侧一旦按名字把全局声明成 `long long`，字符串赋值就被 `sl_to_int` 弄坏。
+ * 所以全局整数集合必须剔除这些名字。
+ */
+fn collectNonIntAssigns(stmts: [any] out: set) {
+  for s in stmts {
+    if s.type == "Assignment" && !isIntExpr(s.value) { setAdd(out s.name) }
+    if s.type == "LetDecl" && s.init != null && !isIntExpr(s.init) { setAdd(out s.name) }
+    if s.type == "If" {
+      collectNonIntAssigns(s.then out)
+      if s.alt != null { collectNonIntAssigns(s.alt out) }
+    }
+    if s.type == "While" { collectNonIntAssigns(s.body out) }
+    if s.type == "ForIn" { collectNonIntAssigns(s.body out) }
+    if s.type == "CFor" { collectNonIntAssigns(s.body out) }
+    if s.type == "Try" {
+      collectNonIntAssigns(s.body out)
+      if s.handler != null { collectNonIntAssigns(s.handler out) }
+      if s.finallyBlock != null { collectNonIntAssigns(s.finallyBlock out) }
+    }
+    if s.type == "FunctionDef" { collectNonIntAssigns(s.body out) }
+    if s.type == "ClassDef" {
+      for m in s.body { collectNonIntAssigns(m.body out) }
+    }
   }
 }
 
@@ -1488,8 +2401,11 @@ fn gCIntExpr(expr: any) {
     return expr.value
   }
   if expr.type == "Identifier" {
+    /* cell 变量是 SlValue 数组，不能当成裸整数参与表达式。 */
+    if setHas(gCellVars expr.name) { return null }
     if setHas(gParamVars expr.name) { return null }
-    if setHas(gIntVars expr.name) { return expr.name }
+    if setHas(gCaptured expr.name) { return null }
+    if setHas(gCurIntVars expr.name) { return gVarName(expr.name) }
     return null
   }
   if expr.type == "BinaryExpr" {
@@ -1521,7 +2437,7 @@ fn gCIntExpr(expr: any) {
     return null
   }
   if expr.type == "Member" && expr.computed {
-    if expr.object.type == "Identifier" && setHas(gIntArrays expr.object.name) {
+    if expr.object.type == "Identifier" && setHas(gIntArrays expr.object.name) && !setHas(gCaptured expr.object.name) {
       /**
        * 整数上下文里的 i64 数组读。
        *
@@ -1529,7 +2445,7 @@ fn gCIntExpr(expr: any) {
        * 解释器越界读给 `null`，在整数上下文里等价于 `0`。
        * 统一走 `sl_arr_get_i64_raw`（见 tools/clc/sl_runtime.h）。
        */
-      avalExpr = expr.object.name + ".aval"
+      avalExpr = gVarName(expr.object.name) + ".aval"
       idx = gCIntExpr(expr.property)
       if idx != null { return "sl_arr_get_i64_raw(" + avalExpr + ", " + idx + ")" }
       return "sl_arr_get_i64_raw(" + avalExpr + ", sl_to_int(" + gCExpr(expr.property) + "))"
@@ -1580,6 +2496,426 @@ fn gMatchCond(pat: any subj: string) {
   return "sl_bool(0)"
 }
 
+/**
+ * **作用域栈**：`gScopeStack` 的每一项是 `{ p: 形参集, l: 局部集 }`。
+ * 闭包捕获要跨多层词法作用域（`curry(func arity)` 里嵌套 `curried(args)`
+ * 里再嵌箭头，箭头需要 func/arity），所以只看"直接外层"不够。
+ */
+fn gPushScope(pv lv) {
+  /* 作用域栈放在全局 map 里（`"d"` = 深度，`"<i>"` = 第 i 层）：
+     全种子编译器(clc.seed)不支持 `pop/slice`，也不支持"下标赋值"的写法。 */
+  d = mapGet(gScopeState "d")
+  mapSet(gScopeState toString(d) { type: "Scope" p: pv l: lv })
+  mapSet(gScopeState "d" (d + 1))
+}
+
+fn gPopScope() {
+  mapSet(gScopeState "d" (mapGet(gScopeState "d") - 1))
+}
+
+/** 收集直接子语句里的具名函数（它们的名字属于本层词法作用域）。 */
+fn gCollectLocalFnNames(stmts: [any] out: set) {
+  for s in stmts {
+    if s.type == "FunctionDef" { setAdd(out s.name) }
+  }
+}
+
+/**
+ * C 关键字。SeedLang 允许把它当变量/局部函数名（`fn union(x y) { … }`），
+ * 但直接落到 C 里就编不过（`SlValue union = …`）。
+ */
+fn isCKeyword(name: string) {
+  if name == "auto" { return true }
+  if name == "break" { return true }
+  if name == "case" { return true }
+  if name == "char" { return true }
+  if name == "const" { return true }
+  if name == "continue" { return true }
+  if name == "default" { return true }
+  if name == "do" { return true }
+  if name == "double" { return true }
+  if name == "else" { return true }
+  if name == "enum" { return true }
+  if name == "extern" { return true }
+  if name == "float" { return true }
+  if name == "for" { return true }
+  if name == "goto" { return true }
+  if name == "if" { return true }
+  if name == "inline" { return true }
+  if name == "int" { return true }
+  if name == "long" { return true }
+  if name == "register" { return true }
+  if name == "restrict" { return true }
+  if name == "return" { return true }
+  if name == "short" { return true }
+  if name == "signed" { return true }
+  if name == "sizeof" { return true }
+  if name == "static" { return true }
+  if name == "struct" { return true }
+  if name == "switch" { return true }
+  if name == "typedef" { return true }
+  if name == "union" { return true }
+  if name == "unsigned" { return true }
+  if name == "void" { return true }
+  if name == "volatile" { return true }
+  if name == "while" { return true }
+  /* 标准库函数名：`SlValue log;` / `fn log(x)` 会与 math.h/stdio.h 冲突
+     （实测 scn_fsm_advanced：`'log' redeclared as different kind of symbol`）。 */
+  if name == "log" { return true }
+  if name == "exp" { return true }
+  if name == "pow" { return true }
+  if name == "sqrt" { return true }
+  if name == "sin" { return true }
+  if name == "cos" { return true }
+  if name == "tan" { return true }
+  if name == "abs" { return true }
+  if name == "fabs" { return true }
+  if name == "floor" { return true }
+  if name == "ceil" { return true }
+  if name == "round" { return true }
+  if name == "time" { return true }
+  if name == "clock" { return true }
+  if name == "div" { return true }
+  if name == "index" { return true }
+  if name == "y0" { return true }
+  if name == "y1" { return true }
+  if name == "j0" { return true }
+  if name == "j1" { return true }
+  return false
+}
+
+/** 源码标识符 → C 标识符（关键字加前缀，其余原样）。 */
+fn gVarName(name: string) {
+  if isCKeyword(name) { return "__kw_" + name }
+  /* `main` 与 C 的入口点重名：用户 `fn main` 必须改名，否则
+     `SlValue main(void)` 与 `int main(int, char**)` 冲突（gcc: too few arguments）。 */
+  if name == "main" { return "__fn_main" }
+  return name
+}
+
+/**
+ * 生成**捕获映射**的 C 表达式：把**所有外层词法作用域**的 params/locals
+ * 当前值拷进一个 map。
+ *
+ * 不是精确的自由变量分析（多拷几份未用到的值），但语义正确且实现简单：
+ * 函数体内对这些名字的读写都改写成 `__cap` 的 mapGet/mapSet，因此
+ * **共享同一个捕获映射的多个闭包**（同一对象字面量的方法）能互相看见赋值。
+ *
+ * 如果某个名字**在当前闭包里也是捕获**（嵌套闭包），值从本层的 `__cap` 取。
+ * 排除：编译器全局、用户顶层全局（它们本来就是 C 全局，写穿即可）、
+ * 以及统一签名里的内部名字。
+ */
+fn gBuildCapExpr() {
+  all = set()
+  sd = mapGet(gScopeState "d")
+  si = 0
+  while si < sd {
+    sc = mapGet(gScopeState toString(si))
+    for k in setToArray(sc.p) { setAdd(all k) }
+    for k in setToArray(sc.l) { setAdd(all k) }
+    si = si + 1
+  }
+  capCountN = 0
+  parts = ""
+  for k in setToArray(all) {
+    if isCompilerGlobal(k) { continue }
+    if setHas(gActiveGlobals k) { continue }
+    if k == "__self" || k == "__cap" || k == "_args" || k == "_argc" || k == "_ocap" || k == "_capv" || k == "__fenv" || k == "__fcap" { continue }
+    /* 局部具名函数：一律通过共享环境 `__fenv` 取（支持兄弟函数互递归），不进快照。 */
+    if setHas(gLocalFnNames k) { continue }
+    if setHas(gOuterLocalFns k) { continue }
+    val = gVarName(k)
+    if setHas(gCellVars k) {
+      /* cell：把 cell 本身（单元素数组）放进捕获映射，闭包和外层共享同一 cell。 */
+      if setHas(gCaptured k) { val = "sl_v_mapGet(__cap, sl_str(\"" + k + "\"))" }
+      else { val = gVarName(k) }
+    }
+    else if setHas(gCaptured k) { val = "sl_v_mapGet(__cap, sl_str(\"" + k + "\"))" }
+    else if setHas(gParamVars k) { val = gVarName(k) }
+    else if setHas(gCurIntVars k) { val = "sl_int(" + gVarName(k) + ")" }
+    parts = parts + " sl_map_set(_capv, \"" + k + "\", " + val + ");"
+    capCountN = capCountN + 1
+  }
+  if gFenvActive > 0 {
+    parts = parts + " sl_map_set(_capv, \"__fenv\", __fenv);"
+    capCountN = capCountN + 1
+  }
+  /* `this` 也要随闭包传递（箭头函数里的 `this` 指向创建它的对象）。 */
+  if gSelfExpr != null {
+    parts = parts + " sl_map_set(_capv, \"__thisself\", " + gSelfExpr + ");"
+    capCountN = capCountN + 1
+  }
+  if capCountN < 4 { capCountN = 4 }
+  return "sl_box_map(({ SlMap* _capv = sl_map_new(" + toString(capCountN) + ");" + parts + " _capv; }))"
+}
+
+/**
+ * 顶层用户函数**作为值**引用（`trampoline(sumT)`）：包一层统一签名的闭包，
+ * 形参从 `_args` 转给真实函数。每个函数只生成一次（`gWrapNames` 去重）。
+ */
+fn gFuncValue(fnName) {
+  wn = mapGet(gWrapNames fnName)
+  if wn != null { return "sl_v_fn_make(" + wn + ", sl_null())" }
+  wn = "__wrap_" + fnName
+  mapSet(gWrapNames fnName wn)
+  arity = mapGet(gFuncArities fnName)
+  if arity == null { arity = 0 }
+  if arity == 0 {
+    gAnonDefs = gAnonDefs + "SlValue " + wn + "(SlValue __self, SlValue* _args, int _argc) { (void)__self; (void)_args; (void)_argc; return " + gVarName(fnName) + "(); }\n\n"
+    return "sl_v_fn_make(" + wn + ", sl_null())"
+  }
+  /* 单数组实参摊开（`trampoline` 的 `fn(args)`）；标量兜底把该值重复给缺位形参。 */
+  spreadArgs = ""
+  padArgs = ""
+  iW = 0
+  while iW < arity {
+    if iW > 0 {
+      spreadArgs = spreadArgs + ", "
+      padArgs = padArgs + ", "
+    }
+    spreadArgs = spreadArgs + "(_sa->len > " + toString(iW) + " ? sl_arr_getval(_sa, " + toString(iW) + ") : sl_null())"
+    if iW == 0 {
+      padArgs = padArgs + "_n > 0 ? _args[0] : sl_null()"
+    } else {
+      padArgs = padArgs + "_n > " + toString(iW) + " ? _args[" + toString(iW) + "] : sl_null()"
+    }
+    iW = iW + 1
+  }
+  gAnonDefs = gAnonDefs + "SlValue " + wn + "(SlValue __self, SlValue* _args, int _argc) {\n"
+  gAnonDefs = gAnonDefs + "  (void)__self;\n  int _n = _argc - 1;\n"
+  /**
+   * 单数组实参摊开**只对多参函数**生效（`trampoline(add2)` 的 `fn([3 4])`）。
+   * 单参函数不能摊开：`partial(f handler)([1 2])` 里数组本身就是那唯一实参，
+   * 摊开后会变成 `sumArr(3)`（scn_function_composition 的 r3=0）。
+   */
+  if arity > 1 {
+    gAnonDefs = gAnonDefs + "  if (_n == 1 && _args[0].type == SL_ARR && _args[0].aval) { SlArray* _sa = _args[0].aval; return " + gVarName(fnName) + "(" + spreadArgs + "); }\n"
+  }
+  gAnonDefs = gAnonDefs + "  return " + gVarName(fnName) + "(" + padArgs + ");\n}\n\n"
+  return "sl_v_fn_make(" + wn + ", sl_null())"
+}
+
+/**
+ * 匿名函数/箭头函数 → **顶层统一签名函数** + 闭包值（`SL_CLOSURE`）。
+ *
+ * 统一签名 `(SlValue __self, SlValue* _args, int _argc)`：
+ *   - `__self` 是接收者（对象字面量方法的 `this`）；
+ *   - 形参从 `_args[i]` 绑回原名；
+ *   - **捕获映射 `cap` 是最后一个实参** `_args[_argc - 1]`。
+ *
+ * 捕获读写：`x` → `sl_v_mapGet(__cap, "x")`，`x = v` → `sl_v_mapSet(__cap, "x", v)`
+ * （见 gCExpr 的 Identifier 分支与 gCStmt 的 Assignment 分支）。
+ */
+fn gCompileAnon(node: any) {
+  id = gAnonCounter
+  gAnonCounter = gAnonCounter + 1
+  fname = "__anon_" + toString(id)
+  params = node.params
+  body = node.body
+
+  savedParamVars = gParamVars
+  savedDeclared = gDeclaredVars
+  savedCaptured = gCaptured
+
+  /* 捕获表达式要用**外层函数**的整数推断结果，必须先于下面的 `gCurIntVars` 切换。 */
+  capExpr = gSharedCap
+  savedSharedA = gSharedCap
+  /* 方法体内部再创建的闭包**不能**复用外层的 `_ocap`（那个变量不在本函数里）。 */
+  gSharedCap = ""
+  if capExpr == "" {
+    capExpr = gBuildCapExpr()
+  }
+
+  saveAnonSelf = gSelfExpr
+  savedCurIntsA = gCurIntVars
+  gCurIntVars = set()
+  inferIntVarsScoped(body gCurIntVars)
+  savedCharA = gCharVars
+  inferCharVarsScoped(body)
+  savedFinA = mapGet(gActiveFin "d")
+  mapSet(gActiveFin "d" 0)
+  /* 闭包体内的 `this` 从捕获映射取（捕获表达式已在外层求值）。 */
+  if saveAnonSelf != null { gSelfExpr = "sl_v_mapGet(__cap, sl_str(\"__thisself\"))" }
+  savedFnNameA2 = gCurFuncName
+  savedFnParamsA2 = gCurFuncParams
+  savedTcoLblA2 = gTcoLabel
+  gCurFuncName = null
+  gCurFuncParams = null
+  gTcoLabel = null
+
+  gParamVars = set()
+  gDeclaredVars = set()
+  gCaptured = set()
+  setAdd(gParamVars "__self")
+  for p in params {
+    setAdd(gParamVars p)
+    setAdd(gDeclaredVars p)
+  }
+
+  /**
+   * 外层作用域（**所有**词法层）里的名字，在本函数体内即使被赋值也仍是捕获
+   * （Seed 闭包写穿外层 cell，不是声明一个新的局部）。
+   */
+  outer = set()
+  sdO = mapGet(gScopeState "d")
+  siO = 0
+  while siO < sdO {
+    scO = mapGet(gScopeState toString(siO))
+    for k in setToArray(scO.p) { setAdd(outer k) }
+    for k in setToArray(scO.l) { setAdd(outer k) }
+    siO = siO + 1
+  }
+
+  rawLocals = set()
+  gCollectVars(body rawLocals)
+  localVars = set()
+  for k in setToArray(rawLocals) {
+    if isCompilerGlobal(k) { continue }
+    if setHas(outer k) { continue }
+    setAdd(localVars k)
+    setAdd(gDeclaredVars k)
+  }
+
+  for k in setToArray(outer) {
+    if setHas(gParamVars k) { continue }
+    if isCompilerGlobal(k) { continue }
+    if setHas(gActiveGlobals k) { continue }
+    setAdd(gCaptured k)
+  }
+
+  varDecls = "  (void)_argc;\n  jmp_buf* _try_entry = sl_try_cur;\n  SlValue __cap = _argc > 0 ? _args[_argc - 1] : sl_null();\n"
+  /**
+   * **对象字面量方法闭包**里被赋值的捕获变量改成"每次调用从 cap 拷一份的局部量"
+   * （VM 里这类赋值不写穿兄弟方法：LRU 的 `order = newOrder` / 堆的 `heap = slice()`）。
+   */
+  shadowA = set()
+  savedObjModeA = gObjMethodMode
+  gObjMethodMode = 0
+  if savedObjModeA > 0 {
+    assignedObj = set()
+    collectAssignedHere(body assignedObj)
+    for k in setToArray(assignedObj) {
+      if setHas(gCaptured k) { setAdd(shadowA k) }
+    }
+    if len(setToArray(shadowA)) > 0 {
+      newCapObj = set()
+      for k in setToArray(gCaptured) {
+        if !setHas(shadowA k) { setAdd(newCapObj k) }
+      }
+      gCaptured = newCapObj
+      for k in setToArray(shadowA) {
+        setAdd(localVars k)
+        setAdd(gDeclaredVars k)
+      }
+    }
+  }
+  /* cell 变量：继承外层 cell 的捕获名 + 本匿名函数里被更深闭包赋值的局部量。 */
+  savedCellA = gCellVars
+  gCellVars = set()
+  for k in setToArray(gCaptured) {
+    if setHas(savedCellA k) { setAdd(gCellVars k) }
+  }
+  knownA = set()
+  for p in params { setAdd(knownA p) }
+  for k in setToArray(localVars) {
+    if !isCompilerGlobal(k) { setAdd(knownA k) }
+  }
+  assignedA = set()
+  collectAssignedDeep(body 0 assignedA)
+  for k in setToArray(assignedA) {
+    if setHas(knownA k) && !setHas(shadowA k) { setAdd(gCellVars k) }
+  }
+  piA = 0
+  for p in params {
+    argExprA = "(_argc > " + toString(piA + 1) + " ? _args[" + toString(piA) + "] : sl_null())"
+    if setHas(gCellVars p) {
+      varDecls = varDecls + "  SlValue " + gVarName(p) + " = sl_v_push(sl_v_arr_new(), " + argExprA + ");\n"
+    } else {
+      varDecls = varDecls + "  SlValue " + gVarName(p) + " = " + argExprA + ";\n"
+    }
+    piA = piA + 1
+  }
+  for k in setToArray(localVars) {
+    if isCompilerGlobal(k) { continue }
+    if setHas(shadowA k) {
+      varDecls = varDecls + "  SlValue " + gVarName(k) + " = sl_v_shadow_init(sl_v_mapGet(__cap, sl_str(\"" + k + "\")));\n"
+    } else if setHas(gCellVars k) {
+      varDecls = varDecls + "  SlValue " + gVarName(k) + " = sl_v_push(sl_v_arr_new(), sl_null());\n"
+    } else if setHas(gCurIntVars k) {
+      varDecls = varDecls + "  long long " + gVarName(k) + ";\n"
+    } else {
+      /* 必须给 null 初值：闭包创建时会把尚未赋值的局部量拷进 `__cap`（见 dfs 场景），
+         未初始化会读出垃圾指针。 */
+      varDecls = varDecls + "  SlValue " + gVarName(k) + " = sl_null();\n"
+    }
+  }
+
+  scopeLocalsA = set()
+  for k in setToArray(gDeclaredVars) { setAdd(scopeLocalsA k) }
+  savedLocalFnsA = gLocalFnNames
+  savedDefFnsA = gDefinedLocalFns
+  savedOuterFnsA = gOuterLocalFns
+  savedFenvA = gFenvActive
+  /* 本匿名函数能看到的"外层局部具名函数" = 直接外层体的局部函数 + 已捕获链上的那些。 */
+  outerFnsA = set()
+  for k in setToArray(savedLocalFnsA) { setAdd(outerFnsA k) }
+  for k in setToArray(savedOuterFnsA) { setAdd(outerFnsA k) }
+  gOuterLocalFns = outerFnsA
+  gLocalFnNames = set()
+  gDefinedLocalFns = set()
+  fnNamesA = set()
+  gCollectLocalFnNames(body fnNamesA)
+  for k in setToArray(fnNamesA) {
+    setAdd(scopeLocalsA k)
+    setAdd(gLocalFnNames k)
+  }
+  fenvNA = len(setToArray(fnNamesA))
+  if fenvNA > 0 {
+    varDecls = varDecls + "  SlValue __fenv = sl_box_map(({ SlMap* _fv = sl_map_new(" + toString(fenvNA + 1) + "); _fv; }));\n"
+    gFenvActive = gFenvActive + 1
+  } else if gFenvActive > 0 {
+    varDecls = varDecls + "  SlValue __fenv = sl_v_mapGet(__cap, sl_str(\"__fenv\"));\n"
+  }
+  gPushScope(gParamVars scopeLocalsA)
+  bodyCode = ""
+  for s in body {
+    bodyCode = bodyCode + gCStmt(s 1)
+  }
+  gPopScope()
+  gLocalFnNames = savedLocalFnsA
+  gDefinedLocalFns = savedDefFnsA
+  gOuterLocalFns = savedOuterFnsA
+  gFenvActive = savedFenvA
+  gAnonDefs = gAnonDefs + "SlValue " + fname + "(SlValue __self, SlValue* _args, int _argc) {\n" + varDecls + bodyCode + "  return sl_null();\n}\n\n"
+
+  gParamVars = savedParamVars
+  gDeclaredVars = savedDeclared
+  gCaptured = savedCaptured
+  gSharedCap = savedSharedA
+  gCurIntVars = savedCurIntsA
+  gCharVars = savedCharA
+  gSelfExpr = saveAnonSelf
+  gCurFuncName = savedFnNameA2
+  gCurFuncParams = savedFnParamsA2
+  gTcoLabel = savedTcoLblA2
+  gCellVars = savedCellA
+  gObjMethodMode = savedObjModeA
+  mapSet(gActiveFin "d" savedFinA)
+  return "sl_v_fn_make(" + fname + ", " + capExpr + ")"
+}
+
+/** 顶层返回 boolean 的表达式（不能折成 sl_int，否则 `f() == true` 会失败）。 */
+fn isBoolValuedExpr(e: any) {
+  if e == null { return false }
+  if e.type == "BoolLiteral" { return true }
+  if e.type == "UnaryExpr" { return e.op == "!" || e.op == "not" }
+  if e.type == "BinaryExpr" {
+    if e.op == "==" || e.op == "!=" || e.op == "<" || e.op == ">" || e.op == "<=" || e.op == ">=" { return true }
+    if e.op == "&&" || e.op == "and" || e.op == "||" || e.op == "or" { return true }
+  }
+  return false
+}
+
 fn gCExpr(expr: any) {
   if expr.type == "NumberLiteral" {
     v = expr.value
@@ -1592,24 +2928,70 @@ fn gCExpr(expr: any) {
     return "sl_bool(0)"
   }
   if expr.type == "NullLiteral" { return "sl_null()" }
-  if expr.type == "ThisExpr" { return "__self" }
+  if expr.type == "ThisExpr" { if gSelfExpr != null { return gSelfExpr } return "__self" }
+  if expr.type == "FnExpr" { return gCompileAnon(expr) }
   if expr.type == "Identifier" {
     /* `super.field` 读的是实例上的字段（父类 init 把字段写在同一个 __self 上）。 */
     if expr.name == "super" { return "__self" }
-    if setHas(gParamVars expr.name) { return expr.name }
-    if setHas(gIntVars expr.name) { return "sl_int(" + expr.name + ")" }
-    return expr.name
+    /* cell 变量：读 `cell[0]`；闭包里先经捕获映射拿到同一个 cell。 */
+    if setHas(gCellVars expr.name) {
+      if setHas(gCaptured expr.name) { return "sl_v_index(sl_v_mapGet(__cap, sl_str(\"" + expr.name + "\")), sl_int(0))" }
+      return "sl_v_index(" + gVarName(expr.name) + ", sl_int(0))"
+    }
+    /* 工厂函数内部闭包里的 `<工厂名>.field` → 工厂这次创建出来的对象。 */
+    if gCurFuncName == null && gOuterIsFactory && gOuterFuncName != null && expr.name == gOuterFuncName {
+      return "sl_v_mapGet(__cap, sl_str(\"__selffn\"))"
+    }
+    /**
+     * **局部变量/形参优先于同名用户函数**。
+     * `fn maxArea(...)` 与函数内局部量 `maxArea = 0` 同名时，旧顺序先把标识符
+     * 当成函数值（`gFuncValue`），局部量永远读不到（scn_two_pointer）。
+     */
+    if setHas(gParamVars expr.name) { return gVarName(expr.name) }
+    if setHas(gDeclaredVars expr.name) && !setHas(gLocalFnNames expr.name) && !setHas(gCaptured expr.name) && !setHas(gClosureVars expr.name) {
+      if setHas(gCurIntVars expr.name) { return "sl_int(" + gVarName(expr.name) + ")" }
+      return gVarName(expr.name)
+    }
+    /* 顶层用户函数作为**值**（`trampoline(sumT)`）：包一层统一签名闭包。 */
+    if setHas(gUserFuncs expr.name) { return gFuncValue(expr.name) }
+    if setHas(gParamVars expr.name) { return gVarName(expr.name) }
+    /* 同行局部具名函数：运行时从共享环境取（支持互递归）。 */
+    if setHas(gLocalFnNames expr.name) { return "sl_v_mapGet(__fenv, sl_str(\"" + expr.name + "\"))" }
+    /* 捕获变量：从捕获映射读（写入见 gCStmt 的 Assignment 分支）。 */
+    if setHas(gCaptured expr.name) {
+      if setHas(gOuterLocalFns expr.name) { return "sl_v_mapGet(sl_v_mapGet(__cap, sl_str(\"__fenv\")), sl_str(\"" + expr.name + "\"))" }
+      return "sl_v_mapGet(__cap, sl_str(\"" + expr.name + "\"))"
+    }
+    if setHas(gCurIntVars expr.name) { return "sl_int(" + gVarName(expr.name) + ")" }
+    return gVarName(expr.name)
   }
   if expr.type == "BinaryExpr" {
     lInt = gCIntExpr(expr.left)
     rInt = gCIntExpr(expr.right)
-    if expr.op == "+" || expr.op == "-" || expr.op == "*" || expr.op == "/" || expr.op == "%" {
+    /* `/` 不参与整数快路径：SeedLang 的除法是浮点除法（与 TS CLC/VM 一致）。 */
+    if expr.op == "+" || expr.op == "-" || expr.op == "*" || expr.op == "%" {
       if lInt != null && rInt != null {
         return "sl_int((" + lInt + ") " + expr.op + " (" + rInt + "))"
       }
     }
     l = gCExpr(expr.left)
     r = gCExpr(expr.right)
+    /**
+     * 单字符字符串参与数值/位运算时取**字符码**（`charAt(s i) - 48`）。
+     * `+` 是字符串拼接，比较运算保持字符串字典序，均不在此列。
+     */
+    if expr.op == "-" || expr.op == "*" || expr.op == "/" || expr.op == "%" || expr.op == "<<" || expr.op == ">>" || expr.op == ">>>" || expr.op == "&" || expr.op == "|" || expr.op == "^" {
+      if isCharExprC(expr.left) { l = "sl_int(sl_char_code(sl_to_str(" + l + ")))" }
+      if isCharExprC(expr.right) { r = "sl_int(sl_char_code(sl_to_str(" + r + ")))" }
+    }
+    /**
+     * `+` 的字符：仅当另一侧是**明显的数值表达式**（`hash * base + charAt(...)`）
+     * 时按字符码相加；`stringVar + c` / `"x" + c` 仍是字符串拼接。
+     */
+    if expr.op == "+" {
+      if isCharExprC(expr.left) && isNumishExpr(expr.right) { l = "sl_int(sl_char_code(sl_to_str(" + l + ")))" }
+      if isCharExprC(expr.right) && isNumishExpr(expr.left) { r = "sl_int(sl_char_code(sl_to_str(" + r + ")))" }
+    }
     if expr.op == "+" { return "sl_v_add(" + l + ", " + r + ")" }
     if expr.op == "-" { return "sl_v_sub(" + l + ", " + r + ")" }
     if expr.op == "*" { return "sl_v_mul(" + l + ", " + r + ")" }
@@ -1703,6 +3085,9 @@ fn gCExpr(expr: any) {
     if expr.op == "-" { return "sl_v_neg(" + o + ")" }
     return o
   }
+  if expr.type == "ConditionalExpr" {
+    return "(sl_to_bool(" + gCExpr(expr.condition) + ") ? " + gCExpr(expr.thenExpr) + " : " + gCExpr(expr.elseExpr) + ")"
+  }
   if expr.type == "Call" {
     return gCCall(expr)
   }
@@ -1718,6 +3103,34 @@ fn gCExpr(expr: any) {
     return arr
   }
   if expr.type == "ObjectLiteral" {
+    /**
+     * 对象字面量里出现**匿名函数方法**时，所有方法共享同一个捕获映射 `_ocap`
+     * （`this` 由方法分派绑成对象本身）。共享是为了让方法之间对捕获变量的
+     * 赋值互相可见（minHeap 的 `heap = slice(...)`、LRU 的 `order = newOrder`）。
+     */
+    hasFn = false
+    for p in expr.properties {
+      if p.value != null && p.value.type == "FnExpr" { hasFn = true }
+    }
+    if hasFn {
+      capE = gBuildCapExpr()
+      savedShared = gSharedCap
+      gSharedCap = "_ocap"
+      innerObj = "sl_v_map_new()"
+      for p in expr.properties {
+        savedModeO = gObjMethodMode
+        if p.value != null && p.value.type == "FnExpr" { gObjMethodMode = 1 }
+        pv = gCExpr(p.value)
+        gObjMethodMode = savedModeO
+        innerObj = "sl_v_mapSet(" + innerObj + ", sl_str(\"" + p.key + "\"), " + pv + ")"
+      }
+      gSharedCap = savedShared
+      /* 工厂函数里的对象字面量：把对象本身绑进共享捕获，供方法内 `<工厂名>.field` 使用。 */
+    if gCurFuncName != null {
+      return "({ SlValue _ocap = " + capE + "; SlValue _ov = " + innerObj + "; sl_v_mapSet(_ocap, sl_str(\"__selffn\"), _ov); _ov; })"
+    }
+    return "({ SlValue _ocap = " + capE + "; SlValue _ov = " + innerObj + "; _ov; })"
+    }
     obj = "sl_v_map_new()"
     for p in expr.properties {
       obj = "sl_v_mapSet(" + obj + ", sl_str(\"" + p.key + "\"), " + gCExpr(p.value) + ")"
@@ -1730,9 +3143,9 @@ fn gCExpr(expr: any) {
     }
     obj = gCExpr(expr.object)
     if expr.computed {
-      if expr.object.type == "Identifier" && setHas(gIntArrays expr.object.name) {
+      if expr.object.type == "Identifier" && setHas(gIntArrays expr.object.name) && !setHas(gCaptured expr.object.name) {
         /* i64 数组读：越界返回 null（与解释器一致），不再裸读堆。 */
-        avalExpr = expr.object.name + ".aval"
+        avalExpr = gVarName(expr.object.name) + ".aval"
         idx = gCIntExpr(expr.property)
         if idx != null { return "sl_arr_get_i64_checked(" + avalExpr + ", " + idx + ")" }
         return "sl_arr_get_i64_checked(" + avalExpr + ", sl_to_int(" + gCExpr(expr.property) + "))"
@@ -1826,13 +3239,19 @@ fn gWin32Call(prop cArgs) {
  * 用 C 的三元式而不是"先算内置再覆盖"：三元式**只求值被选中的那一支**，
  * 不会白跑内置、也不会重复求值实参。
  */
-fn methodFirst(node: any obj: string prop: string builtinExpr: string mArgs: any) {
-  if node.type != "Identifier" { return builtinExpr }
+fn methodFirst(node: any obj: string prop: string builtinExpr: string mArgs: [any]) {
+  /* `this` / 标识符求值无副作用，可以安全地在三元式里出现两次。 */
+  if node.type != "Identifier" && node.type != "ThisExpr" { return builtinExpr }
   suffix = ""
   for a in mArgs {
     suffix = suffix + ", " + a
   }
-  return "sl_v_has_method(" + obj + ", \"" + prop + "\") ? sl_v_call_method(" + obj + ", sl_str(\"" + prop + "\"), " + toString(len(mArgs)) + suffix + ") : " + builtinExpr
+  /* 实参不足时 `mArgs[i]` 是 null，拼进 C 会变成裸 `null`（非法）。统一换掉。 */
+  fallbackExpr = builtinExpr
+  if includes(fallbackExpr ", null") {
+    fallbackExpr = join(split(fallbackExpr ", null") ", sl_null()")
+  }
+  return "sl_v_has_method(" + obj + ", \"" + prop + "\") ? sl_v_call_method(" + obj + ", sl_str(\"" + prop + "\"), " + toString(len(mArgs)) + suffix + ") : " + fallbackExpr
 }
 
 fn gCCall(expr: any) {
@@ -1864,6 +3283,22 @@ fn gCCall(expr: any) {
     for a in expr.args {
       push(cArgs gCExpr(a))
     }
+    /* C 原生边界：动态上下文只能调用原生函数（结果按标量装箱）；
+       extern 函数必须留在原生函数体内。 */
+    if mapGet(gCNExternFns name) != null {
+      print("Error: extern 函数 " + name + " 只能在原生函数内调用（形参/返回值需标注 C 原生类型）")
+      exit(1)
+    }
+    cNativeInfo = mapGet(gCNNativeFns name)
+    if cNativeInfo != null {
+      return cnCallFromDynamic(cNativeInfo cArgs)
+    }
+    /* 协程工厂：`c = counter()` → `sl_coro_make(__coro_wrap_counter, …)`。 */
+    if setHas(gCoroFns name) {
+      cList = "(SlValue[]){ sl_null() }"
+      if len(cArgs) > 0 { cList = "(SlValue[]){ " + join(cArgs ", ") + " }" }
+      return "sl_coro_make(__coro_wrap_" + name + ", " + cList + ", " + toString(len(cArgs)) + ")"
+    }
 
     if name == "print" {
       if len(cArgs) == 0 { return "sl_null()" }
@@ -1872,19 +3307,22 @@ fn gCCall(expr: any) {
     /* 用户代码里的 `len(x)` 走 `sl_rt_len`：对非数组/非字符串**报运行时错误**，
        与解释器一致。`for-in` 内部仍用 `sl_v_len`（不报错）。 */
     if name == "len" { return "sl_rt_len(" + cArgs[0] + ")" }
+    /* `type(x)` → 运行时类型名；闭包值报 "function"（trampoline 的循环条件）。 */
+    if name == "type" { return "sl_str(sl_type(" + cArgs[0] + "))" }
     if name == "push" {
-      if len(expr.args) >= 2 && expr.args[0].type == "Identifier" && setHas(gIntArrays expr.args[0].name) {
+      if len(cArgs) < 2 { return "sl_null()" }
+      if len(expr.args) >= 2 && expr.args[0].type == "Identifier" && setHas(gIntArrays expr.args[0].name) && !setHas(gCaptured expr.args[0].name) {
         ap = arrPtr(expr.args[0].name)
         ival = gCIntExpr(expr.args[1])
         if ival != null { return "(sl_arr_push_i64(" + ap + ", " + ival + "), sl_int(0))" }
-        return "(sl_arr_push_i64(" + ap + ", sl_to_int(" + cArgs[1] + ")), sl_int(0))"
+        /* 值不是整数（闭包里的 `push(arr "x")` 等）：退回通用 push，让数组升级编码。 */
       }
       return "sl_v_push(" + cArgs[0] + ", " + cArgs[1] + ")"
     }
     if name == "reserve" {
-      if len(expr.args) >= 2 && expr.args[0].type == "Identifier" && setHas(gIntArrays expr.args[0].name) {
+      if len(expr.args) >= 2 && expr.args[0].type == "Identifier" && setHas(gIntArrays expr.args[0].name) && !setHas(gCaptured expr.args[0].name) {
         an = expr.args[0].name
-        ap = an + ".aval"
+        ap = gVarName(an) + ".aval"
         return "(sl_arr_reserve(" + ap + ", (int)sl_to_int(" + cArgs[1] + ")), sl_int(0))"
       }
       return "sl_int(0)"
@@ -1895,15 +3333,34 @@ fn gCCall(expr: any) {
       }
       return "sl_v_arr_new_i32(4)"
     }
-    if name == "charAt" { return "sl_v_charAt(" + cArgs[0] + ", " + cArgs[1] + ")" }
-    if name == "substring" { return "sl_v_substring(" + cArgs[0] + ", " + cArgs[1] + ", " + cArgs[2] + ")" }
-    if name == "includes" { return "sl_v_includes(" + cArgs[0] + ", " + cArgs[1] + ")" }
-    if name == "codePointAt" { return "sl_v_codePointAt(" + cArgs[0] + ", " + cArgs[1] + ")" }
+    if name == "charAt" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_v_charAt(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
+    if name == "substring" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      if len(cArgs) == 2 { return "sl_v_substring(" + cArgs[0] + ", " + cArgs[1] + ", sl_rt_len(" + cArgs[0] + "))" }
+      return "sl_v_substring(" + cArgs[0] + ", " + cArgs[1] + ", " + cArgs[2] + ")"
+    }
+    if name == "includes" {
+      if len(cArgs) < 2 { return "sl_bool(0)" }
+      return "sl_v_includes(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
+    if name == "codePointAt" {
+      if len(cArgs) < 2 { return "sl_int(0)" }
+      return "sl_v_codePointAt(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
     if name == "upper" { return "sl_v_upper(" + cArgs[0] + ")" }
     if name == "lower" { return "sl_v_lower(" + cArgs[0] + ")" }
     if name == "trim" { return "sl_v_trim(" + cArgs[0] + ")" }
-    if name == "split" { return "sl_v_split(" + cArgs[0] + ", " + cArgs[1] + ")" }
-    if name == "join" { return "sl_v_join(" + cArgs[0] + ", " + cArgs[1] + ")" }
+    if name == "split" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_v_split(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
+    if name == "join" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_v_join(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
     if name == "toString" { return "sl_v_toString(" + cArgs[0] + ")" }
     if name == "toInt" { return "sl_int(sl_to_int(" + cArgs[0] + "))" }
     if name == "toFloat" { return "sl_dbl(sl_to_dbl(" + cArgs[0] + "))" }
@@ -1911,28 +3368,202 @@ fn gCCall(expr: any) {
     if name == "sqrt" { return "sl_dbl(sqrt(sl_to_dbl(" + cArgs[0] + ")))" }
     if name == "floor" { return "sl_dbl(floor(sl_to_dbl(" + cArgs[0] + ")))" }
     if name == "ceil" { return "sl_dbl(ceil(sl_to_dbl(" + cArgs[0] + ")))" }
-    if name == "map" { return "sl_v_map_new()" }
+    /* 数学内置（对齐 TS CLC 的 C 映射）；同名用户函数优先。 */
+    if name == "pow" && !setHas(gUserFuncs name) {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_int((long long)pow(sl_to_dbl(" + cArgs[0] + "), sl_to_dbl(" + cArgs[1] + ")))"
+    }
+    if name == "round" && !setHas(gUserFuncs name) { return "sl_int((long long)round(sl_to_dbl(" + cArgs[0] + ")))" }
+    if name == "sin" && !setHas(gUserFuncs name) { return "sl_dbl(sin(sl_to_dbl(" + cArgs[0] + ")))" }
+    if name == "cos" && !setHas(gUserFuncs name) { return "sl_dbl(cos(sl_to_dbl(" + cArgs[0] + ")))" }
+    if name == "tan" && !setHas(gUserFuncs name) { return "sl_dbl(tan(sl_to_dbl(" + cArgs[0] + ")))" }
+    if name == "log" && !setHas(gUserFuncs name) { return "sl_dbl(log(sl_to_dbl(" + cArgs[0] + ")))" }
+    if name == "exp" && !setHas(gUserFuncs name) { return "sl_dbl(exp(sl_to_dbl(" + cArgs[0] + ")))" }
+    if name == "log2" && !setHas(gUserFuncs name) { return "sl_dbl(log2(sl_to_dbl(" + cArgs[0] + ")))" }
+    if name == "log10" && !setHas(gUserFuncs name) { return "sl_dbl(log10(sl_to_dbl(" + cArgs[0] + ")))" }
+    if name == "toBool" { return "sl_bool(sl_to_bool(" + cArgs[0] + "))" }
+    /* `Proxy(target handler)`：暂按 target 原样返回（陷阱未实现，够编译 + 基础读写）。 */
+    if name == "Proxy" && !setHas(gUserFuncs name) {
+      if len(cArgs) >= 1 { return cArgs[0] }
+      return "sl_v_map_new()"
+    }
+    if name == "replace" {
+      if len(cArgs) < 3 { return "sl_null()" }
+      return "sl_v_replace(" + cArgs[0] + ", " + cArgs[1] + ", " + cArgs[2] + ")"
+    }
+    if name == "random" && !setHas(gUserFuncs name) {
+      if len(cArgs) >= 2 {
+        return "sl_int(sl_to_int(" + cArgs[0] + ") + (long long)(rand() % (int)sl_max(1LL, sl_to_int(" + cArgs[1] + ") - sl_to_int(" + cArgs[0] + ") + 1LL)))"
+      }
+      if len(cArgs) == 1 { return "sl_int((long long)(rand() % (int)sl_to_int(" + cArgs[0] + ")))" }
+      return "sl_dbl((double)rand() / RAND_MAX)"
+    }
+    /* `map()` 无参 → 空 map；`map(arr fn)` → 数组映射（与 TS CLC 一致）。 */
+    if name == "map" {
+      if len(cArgs) >= 2 { return "sl_v_map_arr(" + cArgs[0] + ", " + cArgs[1] + ")" }
+      return "sl_v_map_new()"
+    }
     if name == "set" { return "sl_v_set_new()" }
-    if name == "mapSet" { return "sl_v_mapSet(" + cArgs[0] + ", " + cArgs[1] + ", " + cArgs[2] + ")" }
-    if name == "mapGet" { return "sl_v_mapGet(" + cArgs[0] + ", " + cArgs[1] + ")" }
-    if name == "mapHas" { return "sl_v_mapHas(" + cArgs[0] + ", " + cArgs[1] + ")" }
+    if name == "mapSet" {
+      if len(cArgs) < 3 { return "sl_null()" }
+      return "sl_v_mapSet(" + cArgs[0] + ", " + cArgs[1] + ", " + cArgs[2] + ")"
+    }
+    if name == "mapGet" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_v_mapGet(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
+    if name == "mapHas" {
+      if len(cArgs) < 2 { return "sl_bool(0)" }
+      return "sl_v_mapHas(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
     if name == "mapKeys" { return "sl_v_mapKeys(" + cArgs[0] + ")" }
     if name == "mapValues" { return "sl_v_mapValues(" + cArgs[0] + ")" }
     if name == "mapSize" { return "sl_v_mapSize(" + cArgs[0] + ")" }
-    if name == "setAdd" { return "sl_v_setAdd(" + cArgs[0] + ", " + cArgs[1] + ")" }
-    if name == "setHas" { return "sl_v_setHas(" + cArgs[0] + ", " + cArgs[1] + ")" }
+    if name == "setAdd" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_v_setAdd(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
+    if name == "setHas" {
+      if len(cArgs) < 2 { return "sl_bool(0)" }
+      return "sl_v_setHas(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
     if name == "setSize" { return "sl_v_setSize(" + cArgs[0] + ")" }
     if name == "setToArray" { return "sl_v_setToArray(" + cArgs[0] + ")" }
+    if name == "slice" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      if len(cArgs) > 2 { return "sl_v_arr_slice(" + cArgs[0] + ", " + cArgs[1] + ", " + cArgs[2] + ")" }
+      return "sl_v_arr_slice(" + cArgs[0] + ", " + cArgs[1] + ", sl_null())"
+    }
+    if name == "min" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_v_min(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
+    if name == "max" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_v_max(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
+    if name == "keys" { return "sl_v_mapKeys(" + cArgs[0] + ")" }
+    if name == "values" { return "sl_v_mapValues(" + cArgs[0] + ")" }
+    if name == "filter" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_v_filter(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
+    if name == "indexOf" {
+      if len(cArgs) < 2 { return "sl_int(-1)" }
+      return "sl_v_indexOf(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
+    if name == "concat" {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_v_concat(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
+    if name == "jsonStringify" {
+      if len(cArgs) < 1 { return "sl_str(\"null\")" }
+      return "sl_v_jsonStringify(" + cArgs[0] + ")"
+    }
+    if name == "jsonParse" {
+      if len(cArgs) < 1 { return "sl_null()" }
+      return "sl_v_jsonParse(" + cArgs[0] + ")"
+    }
+    if name == "reverse" {
+      if len(cArgs) < 1 { return "sl_null()" }
+      return "sl_v_reverse(" + cArgs[0] + ")"
+    }
+    if name == "sort" {
+      if len(cArgs) < 1 { return "sl_null()" }
+      return "sl_v_sort(" + cArgs[0] + ")"
+    }
+    if name == "pop" {
+      if len(cArgs) < 1 { return "sl_null()" }
+      return "sl_v_pop(" + cArgs[0] + ")"
+    }
+    if name == "shift" {
+      if len(cArgs) < 1 { return "sl_null()" }
+      return "sl_v_shift(" + cArgs[0] + ")"
+    }
+    if name == "entries" {
+      if len(cArgs) < 1 { return "sl_null()" }
+      return "sl_v_entries(" + cArgs[0] + ")"
+    }
+    /* `merge` 可能被用户函数占用，只有没有同名用户函数时才走内置。 */
+    if name == "merge" && !setHas(gUserFuncs name) {
+      if len(cArgs) < 2 { return "sl_null()" }
+      return "sl_v_merge(" + cArgs[0] + ", " + cArgs[1] + ")"
+    }
     if name == "readFile" { return "sl_v_readFile(" + cArgs[0] + ")" }
     if name == "writeFile" { return "sl_v_writeFile(" + cArgs[0] + ", " + cArgs[1] + ")" }
     if name == "exit" { return "(exit(sl_to_int(" + cArgs[0] + ")), sl_null())" }
     if name == "args" { return "sl_v_args(argc, argv)" }
+    if name == "timestamp" { return "sl_int(sl_timestamp())" }
     if name == "fileExists" { return "sl_v_fileExists(" + cArgs[0] + ")" }
 
-    return name + "(" + join(cArgs ", ") + ")"
+    /**
+     * 非内置、非顶层用户函数的名字：可能是**存着闭包的形参/捕获/局部变量**
+     * （`fn(args)`、`double(3)`、`result()`），按动态调用走；
+     * 嵌套具名函数（GCC 嵌套函数）与其余用户函数保持直接 C 调用。
+     */
+    if setHas(gUserFuncs name) {
+      arityU = mapGet(gFuncArities name)
+      if arityU == null { arityU = 0 }
+      /* 单数组实参摊开：`add2([3 4])` → `add2(3, 4)`（与 VM/解释器语义一致）。
+         标量兜底把同一个值重复给缺位形参，避免运行期解引用 NULL 数组。 */
+      if len(cArgs) == 1 && arityU > 1 {
+        spreadU = ""
+        padU = ""
+        iU = 0
+        while iU < arityU {
+          if iU > 0 {
+            spreadU = spreadU + ", "
+            padU = padU + ", "
+          }
+          spreadU = spreadU + "(_sa->len > " + toString(iU) + " ? sl_arr_getval(_sa, " + toString(iU) + ") : sl_null())"
+          /* 标量兜底：第一个缺位给该标量，其余缺位给 null（VM 的缺省实参语义）。 */
+          if iU == 0 { padU = padU + "_spv" } else { padU = padU + "sl_null()" }
+          iU = iU + 1
+        }
+        return "({ SlValue _spv = " + cArgs[0] + "; SlArray* _sa = (_spv.type == SL_ARR && _spv.aval) ? _spv.aval : NULL;"
+          + " _sa ? " + gVarName(name) + "(" + spreadU + ") : " + gVarName(name) + "(" + padU + "); })"
+      }
+      return gVarName(name) + "(" + join(cArgs ", ") + ")"
+    }
+    calleeVal = gVarName(name)
+    isDynCallee = setHas(gParamVars name) || setHas(gCaptured name) || setHas(gClosureVars name)
+    if setHas(gLocalFnNames name) {
+      calleeVal = "sl_v_mapGet(__fenv, sl_str(\"" + name + "\"))"
+      isDynCallee = true
+    } else if setHas(gCaptured name) {
+      if setHas(gOuterLocalFns name) {
+        calleeVal = "sl_v_mapGet(sl_v_mapGet(__cap, sl_str(\"__fenv\")), sl_str(\"" + name + "\"))"
+      } else {
+        calleeVal = "sl_v_mapGet(__cap, sl_str(\"" + name + "\"))"
+      }
+    }
+    if isDynCallee {
+      suffixD = ""
+      for a in cArgs { suffixD = suffixD + ", " + a }
+      return "sl_v_call_value(" + calleeVal + ", " + toString(len(cArgs)) + suffixD + ")"
+    }
+    /**
+     * 剩下的是：值来自调用结果/容器读取、名字无法静态判定 —— 一律按函数值调用。
+     * 顶层用户函数与类在上面已经直接调用（它们不在 gUserFuncs 判断里但名字
+     * 都能从 funcNames / class 表查到，见开始处的 `if` 链与下面的兜底）。
+     */
+    suffixD2 = ""
+    for a in cArgs { suffixD2 = suffixD2 + ", " + a }
+    return "sl_v_call_value(" + gVarName(name) + ", " + toString(len(cArgs)) + suffixD2 + ")"
   }
 
   if expr.callee.type == "Member" {
+    /* `coroutine.resume/done/status/running(c)` → 运行时协程接口。 */
+    if expr.callee.object.type == "Identifier" && expr.callee.object.name == "coroutine" {
+      a0 = "sl_null()"
+      if len(expr.args) > 0 { a0 = gCExpr(expr.args[0]) }
+      prop0 = expr.callee.property
+      if prop0 == "resume" { return "sl_coro_resume(" + a0 + ")" }
+      if prop0 == "done" { return "sl_coro_done(" + a0 + ")" }
+      /* status 返回 C 字符串；本项目表达式统一是 SlValue，包一层。 */
+      if prop0 == "status" { return "sl_str(sl_coro_status(" + a0 + "))" }
+      if prop0 == "running" { return "sl_coro_running(" + a0 + ")" }
+    }
     if expr.callee.object.type == "Identifier" && expr.callee.object.name == "win32" {
       mArgs = []
       for a in expr.args {
@@ -1963,21 +3594,38 @@ fn gCCall(expr: any) {
       return "sl_v_call_fn(sl_v_meth_" + owner2 + "_" + sProp + ", __self, " + toString(len(sArgs)) + suffix2 + ")"
     }
 
+    /* 静态方法：`Cls.m(...)` → 直接调用静态函数（没有实例、没有 this）。 */
+    if expr.callee.object.type == "Identifier" && !expr.callee.computed {
+      smName = mapGet(gStaticMethods expr.callee.object.name + "." + expr.callee.property)
+      if smName != null {
+        smArgs = []
+        for a in expr.args { push(smArgs gCExpr(a)) }
+        return smName + "(" + join(smArgs ", ") + ")"
+      }
+    }
+
     obj = gCExpr(expr.callee.object)
     prop = expr.callee.property
     mArgs = []
     for a in expr.args {
       push(mArgs gCExpr(a))
     }
+    /* 计算成员调用 `obj[key](args)`：按值动态调用（脚本语言语义）。 */
+    if expr.callee.computed {
+      suffixDyn = ""
+      for a in mArgs { suffixDyn = suffixDyn + ", " + a }
+      return "sl_v_call_value(sl_v_index(" + obj + ", " + gCExpr(expr.callee.property) + "), " + toString(len(mArgs)) + suffixDyn + ")"
+    }
 
     if prop == "push" {
+      if len(mArgs) < 1 { return "sl_null()" }
       if expr.callee.object.type == "Identifier" && setHas(gIntArrays expr.callee.object.name) {
         ap = arrPtr(expr.callee.object.name)
         ival = gCIntExpr(expr.args[0])
         if ival != null { return "(sl_arr_push_i64(" + ap + ", " + ival + "), sl_int(0))" }
-        return "(sl_arr_push_i64(" + ap + ", sl_to_int(" + mArgs[0] + ")), sl_int(0))"
       }
-      return "sl_v_push(" + obj + ", " + mArgs[0] + ")"
+      /* 用户类可能自带 `push` 方法（Stack.push），优先动态分派。 */
+      return methodFirst(expr.callee.object, obj, prop, "sl_v_push(" + obj + ", " + mArgs[0] + ")", mArgs)
     }
     /**
      * 以下都是**内置方法名**，但它们同样可能被用户类当作方法名。
@@ -1989,22 +3637,42 @@ fn gCCall(expr: any) {
      * 暂不介入，维持既有语义。
      */
     if prop == "length" { return "sl_v_len(" + obj + ")" }
-    if prop == "set" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapSet(" + obj + ", " + mArgs[0] + ", " + mArgs[1] + ")", mArgs) }
-    if prop == "get" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapGet(" + obj + ", " + mArgs[0] + ")", mArgs) }
-    if prop == "has" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapHas(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    /* 参数个数不足时**不能**退化成内置**：`x.get()` 这类用户对象方法会被编成
+       `sl_v_mapGet(x, null)`（`null` 不是 C 标识符，直接编不过）。 */
+    if prop == "set" && len(mArgs) >= 2 { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapSet(" + obj + ", " + mArgs[0] + ", " + mArgs[1] + ")", mArgs) }
+    if prop == "get" && len(mArgs) >= 1 { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapGet(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "has" && len(mArgs) >= 1 { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapHas(" + obj + ", " + mArgs[0] + ")", mArgs) }
     if prop == "keys" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapKeys(" + obj + ")", mArgs) }
     if prop == "values" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapValues(" + obj + ")", mArgs) }
     if prop == "size" { return methodFirst(expr.callee.object, obj, prop, "sl_v_mapSize(" + obj + ")", mArgs) }
-    if prop == "add" { return methodFirst(expr.callee.object, obj, prop, "sl_v_setAdd(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "add" && len(mArgs) >= 1 { return methodFirst(expr.callee.object, obj, prop, "sl_v_setAdd(" + obj + ", " + mArgs[0] + ")", mArgs) }
     if prop == "toArray" { return methodFirst(expr.callee.object, obj, prop, "sl_v_setToArray(" + obj + ")", mArgs) }
-    if prop == "join" { return methodFirst(expr.callee.object, obj, prop, "sl_v_join(" + obj + ", " + mArgs[0] + ")", mArgs) }
-    if prop == "includes" { return methodFirst(expr.callee.object, obj, prop, "sl_v_includes(" + obj + ", " + mArgs[0] + ")", mArgs) }
-    if prop == "charAt" { return "sl_v_charAt(" + obj + ", " + mArgs[0] + ")" }
-    if prop == "substring" { return "sl_v_substring(" + obj + ", " + mArgs[0] + ", " + mArgs[1] + ")" }
-    if prop == "split" { return "sl_v_split(" + obj + ", " + mArgs[0] + ")" }
+    if prop == "join" && len(mArgs) >= 1 { return methodFirst(expr.callee.object, obj, prop, "sl_v_join(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "includes" && len(mArgs) >= 1 { return methodFirst(expr.callee.object, obj, prop, "sl_v_includes(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "filter" && len(mArgs) >= 1 { return methodFirst(expr.callee.object, obj, prop, "sl_v_filter(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "indexOf" && len(mArgs) >= 1 { return methodFirst(expr.callee.object, obj, prop, "sl_v_indexOf(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "concat" && len(mArgs) >= 1 { return methodFirst(expr.callee.object, obj, prop, "sl_v_concat(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "jsonStringify" { return "sl_v_jsonStringify(" + obj + ")" }
+    if prop == "reverse" { return methodFirst(expr.callee.object, obj, prop, "sl_v_reverse(" + obj + ")", mArgs) }
+    if prop == "map" && len(mArgs) >= 1 { return methodFirst(expr.callee.object, obj, prop, "sl_v_map_arr(" + obj + ", " + mArgs[0] + ")", mArgs) }
+    if prop == "sort" { return methodFirst(expr.callee.object, obj, prop, "sl_v_sort(" + obj + ")", mArgs) }
+    if prop == "pop" { return methodFirst(expr.callee.object, obj, prop, "sl_v_pop(" + obj + ")", mArgs) }
+    if prop == "shift" { return methodFirst(expr.callee.object, obj, prop, "sl_v_shift(" + obj + ")", mArgs) }
+    if prop == "entries" { return methodFirst(expr.callee.object, obj, prop, "sl_v_entries(" + obj + ")", mArgs) }
+    if prop == "slice" && len(mArgs) >= 1 {
+      if len(mArgs) >= 2 { return "sl_v_arr_slice(" + obj + ", " + mArgs[0] + ", " + mArgs[1] + ")" }
+      return "sl_v_arr_slice(" + obj + ", " + mArgs[0] + ", sl_null())"
+    }
+    if prop == "charAt" && len(mArgs) >= 1 { return "sl_v_charAt(" + obj + ", " + mArgs[0] + ")" }
+    if prop == "substring" && len(mArgs) >= 1 {
+      if len(mArgs) >= 2 { return "sl_v_substring(" + obj + ", " + mArgs[0] + ", " + mArgs[1] + ")" }
+      return "sl_v_substring(" + obj + ", " + mArgs[0] + ", sl_rt_len(" + obj + "))"
+    }
+    if prop == "split" && len(mArgs) >= 1 { return "sl_v_split(" + obj + ", " + mArgs[0] + ")" }
     if prop == "upper" { return "sl_v_upper(" + obj + ")" }
     if prop == "lower" { return "sl_v_lower(" + obj + ")" }
     if prop == "trim" { return "sl_v_trim(" + obj + ")" }
+    if prop == "replace" && len(mArgs) >= 2 { return methodFirst(expr.callee.object, obj, prop, "sl_v_replace(" + obj + ", " + mArgs[0] + ", " + mArgs[1] + ")", mArgs) }
 
     /**
      * 走到这里说明 `obj.prop(...)` 不是内置方法 —— 按**用户类方法**做动态分派。
@@ -2017,6 +3685,16 @@ fn gCCall(expr: any) {
       suffix = suffix + ", " + a
     }
     return "sl_v_call_method(" + obj + ", sl_str(\"" + prop + "\"), " + toString(len(mArgs)) + suffix + ")"
+  }
+
+  /* 其余可调用值（`f(1)(2)`、立即调用的箭头函数）：按值动态调用。 */
+  if expr.callee.type == "Call" || expr.callee.type == "FnExpr" {
+    fnVal0 = gCExpr(expr.callee)
+    vArgs0 = []
+    for a in expr.args { push(vArgs0 gCExpr(a)) }
+    suffixV0 = ""
+    for a in vArgs0 { suffixV0 = suffixV0 + ", " + a }
+    return "sl_v_call_value(" + fnVal0 + ", " + toString(len(vArgs0)) + suffixV0 + ")"
   }
 
   return "sl_null()"
@@ -2066,6 +3744,30 @@ fn rangeIterC(iterable: any) {
   return null
 }
 
+/**
+ * 生成"return 之前必须执行的 finally 链"：由内向外逐块展开。
+ * 生成某一块时把深度收到它自己那一层，避免该 finally 体内的 `return`
+ * 再展开自己（只展开**外层** finally）。
+ */
+fn gFinallyChainCode(indent: int) {
+  d = mapGet(gActiveFin "d")
+  code = ""
+  i = d - 1
+  while i >= 0 {
+    savedD = mapGet(gActiveFin "d")
+    mapSet(gActiveFin "d" i)
+    blk = mapGet(gActiveFin toString(i))
+    if blk != null {
+      for s in blk {
+        code = code + gCStmt(s indent)
+      }
+    }
+    mapSet(gActiveFin "d" savedD)
+    i = i - 1
+  }
+  return code
+}
+
 fn gCStmt(stmt: any indent) {
   pad = ""
   i = 0
@@ -2075,11 +3777,42 @@ fn gCStmt(stmt: any indent) {
     return pad + gCExpr(stmt.expr) + ";\n"
   }
   if stmt.type == "Assignment" {
+    /**
+     * **捕获变量写回**：闭包体内对 `x` 的赋值落到捕获映射上
+     * （`x = v` → `sl_v_mapSet(__cap, "x", v)`），复合赋值先读再写。
+     * 这样共享同一 cap 的兄弟闭包立即看到新值（cell 语义）。
+     */
+    if setHas(gCellVars stmt.name) {
+      if stmt.value != null && stmt.value.type == "FnExpr" { setAdd(gClosureVars stmt.name) }
+      if setHas(gCaptured stmt.name) { cellExprC = "sl_v_mapGet(__cap, sl_str(\"" + stmt.name + "\"))" } else { cellExprC = gVarName(stmt.name) }
+      if stmt.op != null && stmt.op != "=" {
+        opFnC2 = "sl_v_add"
+        if stmt.op == "-=" { opFnC2 = "sl_v_sub" }
+        else if stmt.op == "*=" { opFnC2 = "sl_v_mul" }
+        else if stmt.op == "%=" { opFnC2 = "sl_v_mod" }
+        return pad + "sl_v_set_index(" + cellExprC + ", sl_int(0), " + opFnC2 + "(sl_v_index(" + cellExprC + ", sl_int(0)), " + gCExpr(stmt.value) + "));\n"
+      }
+      return pad + "sl_v_set_index(" + cellExprC + ", sl_int(0), " + gCExpr(stmt.value) + ");\n"
+    }
+    if setHas(gCaptured stmt.name) {
+      if stmt.op != null && stmt.op != "=" {
+        opFnC = "sl_v_add"
+        if stmt.op == "-=" { opFnC = "sl_v_sub" }
+        else if stmt.op == "*=" { opFnC = "sl_v_mul" }
+        else if stmt.op == "%=" { opFnC = "sl_v_mod" }
+        return pad + "sl_v_mapSet(__cap, sl_str(\"" + stmt.name + "\"), " + opFnC + "(sl_v_mapGet(__cap, sl_str(\"" + stmt.name + "\")), " + gCExpr(stmt.value) + "));\n"
+      }
+      if stmt.value != null && stmt.value.type == "FnExpr" { setAdd(gClosureVars stmt.name) }
+      return pad + "sl_v_mapSet(__cap, sl_str(\"" + stmt.name + "\"), " + gCExpr(stmt.value) + ");\n"
+    }
+    /* 值里存的是闭包：记录名字，调用点改走 `sl_v_call_value`。 */
+    if stmt.value != null && stmt.value.type == "FnExpr" { setAdd(gClosureVars stmt.name) }
+    if stmt.value != null && stmt.value.type == "Identifier" && setHas(gClosureVars stmt.value.name) { setAdd(gClosureVars stmt.name) }
     if stmt.op != null && stmt.op != "=" {
-      if setHas(gIntVars stmt.name) && !setHas(gParamVars stmt.name) {
+      if setHas(gCurIntVars stmt.name) && !setHas(gParamVars stmt.name) {
         iv = gCIntExpr(stmt.value)
-        if iv != null { return pad + stmt.name + " " + stmt.op + " " + iv + ";\n" }
-        return pad + stmt.name + " " + stmt.op + " sl_to_int(" + gCExpr(stmt.value) + ");\n"
+        if iv != null { return pad + gVarName(stmt.name) + " " + stmt.op + " " + iv + ";\n" }
+        return pad + gVarName(stmt.name) + " " + stmt.op + " sl_to_int(" + gCExpr(stmt.value) + ");\n"
       }
       opFn = ""
       if stmt.op == "+=" { opFn = "sl_v_add" }
@@ -2087,17 +3820,17 @@ fn gCStmt(stmt: any indent) {
       else if stmt.op == "*=" { opFn = "sl_v_mul" }
       else if stmt.op == "%=" { opFn = "sl_v_mod" }
       else { opFn = "sl_v_add" }
-      return pad + stmt.name + " = " + opFn + "(" + stmt.name + ", " + gCExpr(stmt.value) + ");\n"
+      return pad + gVarName(stmt.name) + " = " + opFn + "(" + gVarName(stmt.name) + ", " + gCExpr(stmt.value) + ");\n"
     }
-    if setHas(gIntVars stmt.name) && !setHas(gParamVars stmt.name) {
+    if setHas(gCurIntVars stmt.name) && !setHas(gParamVars stmt.name) {
       iv = gCIntExpr(stmt.value)
-      if iv != null { return pad + stmt.name + " = " + iv + ";\n" }
-      return pad + stmt.name + " = sl_to_int(" + gCExpr(stmt.value) + ");\n"
+      if iv != null { return pad + gVarName(stmt.name) + " = " + iv + ";\n" }
+      return pad + gVarName(stmt.name) + " = sl_to_int(" + gCExpr(stmt.value) + ");\n"
     }
-    if setHas(gIntArrays stmt.name) && stmt.value.type == "ArrayLiteral" {
+    if setHas(gIntArrays stmt.name) && stmt.value.type == "ArrayLiteral" && isIntArrayInit(stmt.value) {
       cap = len(stmt.value.elements)
       if cap < 4 { cap = 4 }
-      code = pad + stmt.name + " = sl_v_arr_new_i64(" + cap + ");\n"
+      code = pad + gVarName(stmt.name) + " = sl_v_arr_new_i64(" + cap + ");\n"
       for el in stmt.value.elements {
         ival = gCIntExpr(el)
         if ival != null {
@@ -2110,14 +3843,14 @@ fn gCStmt(stmt: any indent) {
     }
     if setHas(gIntArrays stmt.name) && stmt.value.type == "Call" && stmt.value.callee.type == "Identifier" && stmt.value.callee.name == "withCapacity" && len(stmt.value.args) >= 1 {
       a0 = gCExpr(stmt.value.args[0])
-      return pad + stmt.name + " = sl_v_arr_new_i32((int)(sl_to_int(" + a0 + ") > 4LL ? sl_to_int(" + a0 + ") : 4LL));\n"
+      return pad + gVarName(stmt.name) + " = sl_v_arr_new_i32((int)(sl_to_int(" + a0 + ") > 4LL ? sl_to_int(" + a0 + ") : 4LL));\n"
     }
-    return pad + stmt.name + " = " + gCExpr(stmt.value) + ";\n"
+    return pad + gVarName(stmt.name) + " = " + gCExpr(stmt.value) + ";\n"
   }
   if stmt.type == "MemberAssignment" {
     val = gCExpr(stmt.value)
     if stmt.computed {
-      if stmt.object.type == "Identifier" && setHas(gIntArrays stmt.object.name) {
+      if stmt.object.type == "Identifier" && setHas(gIntArrays stmt.object.name) && !setHas(gCaptured stmt.object.name) {
         /**
          * i64 数组的 `a[i] = v`：统一走**带边界检查**的 `sl_arr_set_i64_checked`。
          *
@@ -2126,11 +3859,18 @@ fn gCStmt(stmt: any indent) {
          * （实测长度 3 的数组上 `a[5] = 9`，随后 `a[5]` 读到 9、`a[3]` 读到垃圾值）。
          * 解释器对越界写是**忽略**（不改长度），这里保持一致。
          */
-        avalExpr = stmt.object.name + ".aval"
+        avalExpr = gVarName(stmt.object.name) + ".aval"
         ival = gCIntExpr(stmt.value)
         idx = gCIntExpr(stmt.property)
         if ival != null && idx != null {
           return pad + "sl_arr_set_i64_checked(" + avalExpr + ", " + idx + ", " + ival + ");\n"
+        }
+        /* 值不是整数：退回通用下标写（会按需升级数组编码）。 */
+        if ival == null {
+          if idx != null {
+            return pad + "sl_v_set_index(" + gVarName(stmt.object.name) + ", " + idx + ", " + val + ");\n"
+          }
+          return pad + "sl_v_set_index(" + gVarName(stmt.object.name) + ", " + gCExpr(stmt.property) + ", " + val + ");\n"
         }
         if idx != null {
           return pad + "sl_arr_set_i64_checked(" + avalExpr + ", " + idx + ", sl_to_int(" + val + "));\n"
@@ -2202,7 +3942,7 @@ fn gCStmt(stmt: any indent) {
         if oldVal != null {
           mapSet(gHoistedArrPtrs arrName oldVal)
         } else {
-          mapSet(gHoistedArrPtrs arrName "")
+          mapSet(gHoistedArrPtrs arrName null)
         }
       }
     }
@@ -2214,14 +3954,39 @@ fn gCStmt(stmt: any indent) {
     nI = indent + 2
     iterCode = rangeIterC(stmt.iterable)
     if iterCode == null { iterCode = gCExpr(stmt.iterable) }
+    /**
+     * 循环变量只有在**元素可证明是整数**时才用 `long long`（`range(...)` 或已知整型数组）。
+     * 否则必须按 `SlValue` 编译 —— 整数推断是**按名字**的（`gIntVars` 是全局集合），
+     * 别处有个同名整数变量就会让这里生成 `sl_int(<SlValue>)`。
+     * 同时在本循环体编译期间临时把该名字从 `gIntVars` 剔除。
+     */
+    varIsInt = false
+    if setHas(gCurIntVars stmt.variable) {
+      if rangeIterC(stmt.iterable) != null { varIsInt = true }
+      if stmt.iterable.type == "Identifier" && setHas(gIntArrays stmt.iterable.name) { varIsInt = true }
+    }
+    savedIntVars = null
+    if setHas(gCurIntVars stmt.variable) && !varIsInt {
+      kept = set()
+      for k in setToArray(gCurIntVars) {
+        if k != stmt.variable { setAdd(kept k) }
+      }
+      savedIntVars = gCurIntVars
+      gCurIntVars = kept
+    }
     code = pad + "{\n"
     code = code + pad + "  SlValue " + arr + " = " + iterCode + ";\n"
     code = code + pad + "  for (long long " + idx + " = 0; " + idx + " < sl_to_int(sl_v_len(" + arr + ")); " + idx + "++) {\n"
-    code = code + pad + "    SlValue " + stmt.variable + " = sl_v_index(" + arr + ", sl_int(" + idx + "));\n"
+    if varIsInt {
+      code = code + pad + "    long long " + gVarName(stmt.variable) + " = sl_to_int(sl_v_index(" + arr + ", sl_int(" + idx + ")));\n"
+    } else {
+      code = code + pad + "    SlValue " + gVarName(stmt.variable) + " = sl_v_index(" + arr + ", sl_int(" + idx + "));\n"
+    }
     bodyArr = stmt.body
     for s in bodyArr {
       code = code + gCStmt(s nI)
     }
+    if savedIntVars != null { gCurIntVars = savedIntVars }
     code = code + pad + "  }\n"
     code = code + pad + "}\n"
     return code
@@ -2231,7 +3996,7 @@ fn gCStmt(stmt: any indent) {
     if stmt.init != null {
       if stmt.init.type == "LetDecl" {
         initKind = "SlValue"
-        if setHas(gIntVars stmt.init.name) { initKind = "long long" }
+        if setHas(gCurIntVars stmt.init.name) { initKind = "long long" }
         initVal = ""
         if stmt.init.init != null {
           iv2 = gCIntExpr(stmt.init.init)
@@ -2263,9 +4028,27 @@ fn gCStmt(stmt: any indent) {
   if stmt.type == "Try" {
     gTryCounter = gTryCounter + 1
     tid = gTryCounter
+    hasHandler = stmt.handler != null
+    hasFin = stmt.finallyBlock != null
+    /**
+     * 结构（与 VM/TS 语义一致）：
+     *   if (setjmp == 0)             → try 体
+     *   else if (!_had)              → 首次异常：绑定 catch 参数、跑 catch 体
+     *   else                         → catch 内再抛：只记下待传播值
+     *   之后跑 finally（throw 在 finally 里直接交给外层）
+     *   最后若 _had 仍为 1，重新抛给外层（finally 先执行、再外抛）。
+     *
+     * `_had` 必须 volatile：setjmp/longjmp 只保证 volatile 局部量在跳回后可读。
+     */
+    if hasFin {
+      dF0 = mapGet(gActiveFin "d")
+      mapSet(gActiveFin toString(dF0) stmt.finallyBlock)
+      mapSet(gActiveFin "d" (dF0 + 1))
+    }
     code = pad + "{\n"
     code = code + pad + "  jmp_buf _jb" + tid + ";\n"
     code = code + pad + "  jmp_buf* volatile _prev" + tid + " = sl_try_cur;\n"
+    code = code + pad + "  volatile int _had" + tid + " = 0;\n"
     code = code + pad + "  SlValue volatile _err" + tid + ";\n"
     code = code + pad + "  sl_try_cur = &_jb" + tid + ";\n"
     code = code + pad + "  if (setjmp(_jb" + tid + ") == 0) {\n"
@@ -2273,24 +4056,77 @@ fn gCStmt(stmt: any indent) {
       code = code + gCStmt(s indent + 2)
     }
     code = code + pad + "    sl_try_cur = _prev" + tid + ";\n"
-    code = code + pad + "  } else {\n"
-    code = code + pad + "    sl_try_cur = _prev" + tid + ";\n"
-    code = code + pad + "    _err" + tid + " = sl_err_value;\n"
-    code = code + pad + "    SlValue " + stmt.param + " = sl_str(sl_to_str(_err" + tid + "));\n"
-    for s in stmt.handler {
-      code = code + gCStmt(s indent + 2)
+    if hasHandler {
+      code = code + pad + "  } else if (!_had" + tid + ") {\n"
+      code = code + pad + "    _err" + tid + " = sl_err_value;\n"
+      code = code + pad + "    _had" + tid + " = 1;\n"
+      code = code + pad + "    SlValue " + gVarName(stmt.param) + " = sl_str(sl_to_str(_err" + tid + "));\n"
+      for s in stmt.handler {
+        code = code + gCStmt(s indent + 2)
+      }
+      code = code + pad + "    _had" + tid + " = 0;\n"
+      code = code + pad + "    sl_try_cur = _prev" + tid + ";\n"
     }
+    code = code + pad + "  } else {\n"
+    code = code + pad + "    _err" + tid + " = sl_err_value;\n"
+    code = code + pad + "    _had" + tid + " = 1;\n"
     code = code + pad + "  }\n"
+    if hasFin {
+      /* finally 内的 throw 不应再回到本层：先把 try_cur 交还外层。 */
+      code = code + pad + "  sl_try_cur = _prev" + tid + ";\n"
+      mapSet(gActiveFin "d" dF0)
+      for s in stmt.finallyBlock {
+        code = code + gCStmt(s indent + 1)
+      }
+    }
+    code = code + pad + "  if (_had" + tid + ") { sl_try_cur = _prev" + tid + "; sl_throw(_err" + tid + "); }\n"
     code = code + pad + "}\n"
     return code
+  }
+  if stmt.type == "Yield" {
+    /* `yield v` → 切回调用者 fiber；恢复后从下一行继续。 */
+    yv = "sl_null()"
+    if stmt.value != null { yv = gCExpr(stmt.value) }
+    return pad + "sl_coro_yield(" + yv + ");\n"
   }
   if stmt.type == "Return" {
     // 返回会跳过 try 块自己的 handler 恢复 —— 用函数入口记下的 _try_entry 兜底。
     // 否则残留的 handler 指向已销毁的栈帧，后续 throw 会 longjmp 到野帧（静默崩溃）。
     rPad = pad + "sl_try_cur = _try_entry;\n"
+    fd = mapGet(gActiveFin "d")
+    if fd > 0 {
+      /* 有挂起 finally：先求返回值，再跑 finally（由内向外），最后返回。 */
+      if stmt.value == null {
+        return pad + "{\n" + pad + "  " + rPad + gFinallyChainCode(2) + pad + "  return sl_null();\n" + pad + "}\n"
+      }
+      ivR = gCIntExpr(stmt.value)
+      rvR = ""
+      if ivR != null { rvR = "sl_int(" + ivR + ")" } else { rvR = gCExpr(stmt.value) }
+      return pad + "{\n" + pad + "  SlValue _retv = " + rvR + ";\n" + pad + "  " + rPad + gFinallyChainCode(2) + pad + "  return _retv;\n" + pad + "}\n"
+    }
     if stmt.value == null { return rPad + pad + "return sl_null();\n" }
+    /**
+     * **直接自递归尾调用**：`return f(args)` 改成参数赋值 + `goto`，避免 10 万层
+     * 递归把 C 栈打爆（scn_tco_simple / scn_tco_tail_call）。
+     * 新实参先落临时量，防止 `f(n - 1)` 这类被前面的赋值覆盖。
+     */
+    if gCurFuncName != null && stmt.value.type == "Call" && stmt.value.callee.type == "Identifier" && stmt.value.callee.name == gCurFuncName && gCurFuncParams != null && len(stmt.value.args) == len(gCurFuncParams) {
+      tcoCode = pad + "{\n"
+      ti = 0
+      for a in stmt.value.args {
+        tcoCode = tcoCode + pad + "  SlValue __tco" + toString(ti) + " = " + gCExpr(a) + ";\n"
+        ti = ti + 1
+      }
+      ti = 0
+      for p in gCurFuncParams {
+        tcoCode = tcoCode + pad + "  " + gVarName(p) + " = __tco" + toString(ti) + ";\n"
+        ti = ti + 1
+      }
+      tcoCode = tcoCode + pad + "  sl_try_cur = _try_entry;\n" + pad + "  goto " + gTcoLabel + ";\n" + pad + "}\n"
+      return tcoCode
+    }
     iv = gCIntExpr(stmt.value)
-    if iv != null { return rPad + pad + "return sl_int(" + iv + ");\n" }
+    if iv != null && !isBoolValuedExpr(stmt.value) { return rPad + pad + "return sl_int(" + iv + ");\n" }
     return rPad + pad + "return " + gCExpr(stmt.value) + ";\n"
   }
   if stmt.type == "BreakStmt" { return pad + "break;\n" }
@@ -2298,17 +4134,17 @@ fn gCStmt(stmt: any indent) {
   if stmt.type == "LetDecl" {
     initCode = ""
     if stmt.init != null {
-      if setHas(gIntVars stmt.name) {
+      if setHas(gCurIntVars stmt.name) {
         iv = gCIntExpr(stmt.init)
         if iv != null {
           initCode = " = " + iv
         } else {
           initCode = " = sl_to_int(" + gCExpr(stmt.init) + ")"
         }
-      } else if setHas(gIntArrays stmt.name) && stmt.init.type == "ArrayLiteral" {
+      } else if setHas(gIntArrays stmt.name) && stmt.init.type == "ArrayLiteral" && isIntArrayInit(stmt.init) {
         cap = len(stmt.init.elements)
         if cap < 4 { cap = 4 }
-        code = pad + "SlValue " + stmt.name + " = sl_v_arr_new_i64(" + cap + ");\n"
+        code = pad + "SlValue " + gVarName(stmt.name) + " = sl_v_arr_new_i64(" + cap + ");\n"
         for el in stmt.init.elements {
           ival = gCIntExpr(el)
           if ival != null {
@@ -2320,22 +4156,33 @@ fn gCStmt(stmt: any indent) {
         return code
       } else if setHas(gIntArrays stmt.name) && stmt.init.type == "Call" && stmt.init.callee.type == "Identifier" && stmt.init.callee.name == "withCapacity" && len(stmt.init.args) >= 1 {
         a0 = gCExpr(stmt.init.args[0])
-        return pad + "SlValue " + stmt.name + " = sl_v_arr_new_i32((int)(sl_to_int(" + a0 + ") > 4LL ? sl_to_int(" + a0 + ") : 4LL));\n"
+        return pad + "SlValue " + gVarName(stmt.name) + " = sl_v_arr_new_i32((int)(sl_to_int(" + a0 + ") > 4LL ? sl_to_int(" + a0 + ") : 4LL));\n"
       } else {
         initCode = " = " + gCExpr(stmt.init)
       }
     }
-    if setHas(gIntVars stmt.name) {
-      return pad + "long long " + stmt.name + initCode + ";\n"
+    if setHas(gCurIntVars stmt.name) {
+      return pad + "long long " + gVarName(stmt.name) + initCode + ";\n"
     } else {
-      return pad + "SlValue " + stmt.name + initCode + ";\n"
+      return pad + "SlValue " + gVarName(stmt.name) + initCode + ";\n"
     }
   }
   if stmt.type == "ClassDef" {
     return gCompileClass(stmt)
   }
   if stmt.type == "FunctionDef" {
-    return gCompileFunc(stmt)
+    /**
+     * **局部具名函数也按闭包值处理**：它可能被返回/传递，甚至被闭包内部递归调用
+     * （GCC 嵌套函数在这些位置不可见）。生成
+     *   `SlValue name = sl_v_fn_make(__anonK, cap); sl_v_fn_bind_self(name, "name");`
+     * 末尾的 bind_self 让自递归能通过捕获映射找到自己。
+     */
+    setAdd(gClosureVars stmt.name)
+    setAdd(gLocalFnNames stmt.name)
+    val = gCompileAnon(stmt)
+    setAdd(gDefinedLocalFns stmt.name)
+    return pad + "SlValue " + gVarName(stmt.name) + " = " + val + ";\n" + pad + "sl_v_fn_bind_self(" + gVarName(stmt.name) + ", \"" + stmt.name + "\");\n"
+      + pad + "sl_v_mapSet(__fenv, sl_str(\"" + stmt.name + "\"), " + gVarName(stmt.name) + ");\n"
   }
   return pad + "/* unknown stmt: " + stmt.type + " */\n"
 }
@@ -2343,7 +4190,7 @@ fn gCStmt(stmt: any indent) {
 fn gCollectVars(stmts: [any] vars: set) {
   for s in stmts {
     if s.type == "Assignment" {
-      if !setHas(gLetVars s.name) && !setHas(gDeclaredVars s.name) && !setHas(gGlobalVars s.name) && !setHas(gParamVars s.name) {
+      if !setHas(gLetVars s.name) && !setHas(gDeclaredVars s.name) && !setHas(gActiveGlobals s.name) && !setHas(gParamVars s.name) {
         setAdd(vars s.name)
       }
     }
@@ -2368,7 +4215,7 @@ fn gCollectVars(stmts: [any] vars: set) {
         if s.init.type == "LetDecl" {
           setAdd(gDeclaredVars s.init.name)
         } else if s.init.type == "Assignment" {
-          if !setHas(gLetVars s.init.left.name) && !setHas(gDeclaredVars s.init.left.name) && !setHas(gGlobalVars s.init.left.name) && !setHas(gParamVars s.init.left.name) {
+          if !setHas(gLetVars s.init.left.name) && !setHas(gDeclaredVars s.init.left.name) && !setHas(gActiveGlobals s.init.left.name) && !setHas(gParamVars s.init.left.name) {
             setAdd(vars s.init.left.name)
           }
         }
@@ -2561,6 +4408,10 @@ fn markMemoFuncs(ast: any) {
   for stmt in ast.body {
     if stmt.type == "FunctionDef" {
       if stmt.name == "main" { continue }
+      /* 原生函数不走 SlValue 记忆化包装。 */
+      if mapGet(gCNNativeFns stmt.name) != null { continue }
+      /* 协程不能记忆化：yield 会挂起/恢复，结果不是纯函数。 */
+      if stmt.coro == true { continue }
       if len(stmt.params) == 0 { continue }
       if !hasSideEffectStmt(stmt.body) {
         if hasRecursiveCall(stmt.body stmt.name) {
@@ -2582,7 +4433,7 @@ fn genMemoWrapper(funcNode: any) {
 
   allInt = true
   for p in params {
-    if !setHas(gIntVars p) {
+    if !setHas(gCurIntVars p) {
       allInt = false
     }
   }
@@ -2648,14 +4499,13 @@ fn genMemoWrapper(funcNode: any) {
  *
  * 返回 `null` 表示整条链上都没有。
  */
-fn resolveMethodOwner(cls: any meth: any) {
+fn resolveMethodOwner(cls: any meth: string) {
   cur = cls
   while cur != null {
+    /* `gClassOwnMethods` 存的是"类名 -> 自己的方法名集合"（映射）。 */
     ms = mapGet(gClassOwnMethods cur)
     if ms != null {
-      for m in ms {
-        if m == meth { return cur }
-      }
+      if mapGet(ms meth) != null { return cur }
     }
     cur = mapGet(gClassSuper cur)
   }
@@ -2684,10 +4534,13 @@ fn gCompileClass(cNode: any) {
 
   /* ---- 登记类元信息：继承/super 的解析全靠这几张表 ---- */
   if superName != null { mapSet(gClassSuper name superName) }
-  ownMethods = []
+  ownMethods = map()
   hasInit = false
   for m in cNode.body {
-    if m.name == "init" { hasInit = true } else { push(ownMethods m.name) }
+    if m.isStatic == true {
+      continue
+    }
+    if m.name == "init" { hasInit = true } else { mapSet(ownMethods m.name true) }
   }
   mapSet(gClassOwnMethods name ownMethods)
   mapSet(gClassOwnInit name hasInit)
@@ -2702,7 +4555,7 @@ fn gCompileClass(cNode: any) {
    */
   constructorParams = []
   for m in cNode.body {
-    if m.name == "init" { constructorParams = m.params }
+    if m.isStatic != true && m.name == "init" { constructorParams = m.params }
   }
   if len(constructorParams) == 0 && superName != null {
     parentParams = mapGet(gClassCtorParams superName)
@@ -2712,11 +4565,11 @@ fn gCompileClass(cNode: any) {
 
   paramDecls = []
   for p in constructorParams {
-    push(paramDecls "SlValue " + p)
+    push(paramDecls "SlValue " + gVarName(p))
   }
-  header = "SlValue " + name + "(" + join(paramDecls ", ") + ")"
+  header = "SlValue " + gVarName(name) + "(" + join(paramDecls ", ") + ")"
   if len(constructorParams) == 0 {
-    header = "SlValue " + name + "(void)"
+    header = "SlValue " + gVarName(name) + "(void)"
   }
 
   /**
@@ -2734,18 +4587,37 @@ fn gCompileClass(cNode: any) {
   gCurSuperName = superName
 
   methodsCode = ""
+  /* 静态方法：按普通顶层函数编译（无 `__self`），供 `Cls.method(...)` 直接调用。 */
   for m in cNode.body {
+    if m.isStatic == true {
+      staticDef = { type: "FunctionDef" name: "__static_" + name + "_" + m.name params: m.params body: m.body }
+      methodsCode = methodsCode + gCompileFunc(staticDef)
+    }
+  }
+  for m in cNode.body {
+    if m.isStatic == true { continue }
     mHeader = "SlValue sl_v_meth_" + name + "_" + m.name + "(SlValue __self, SlValue* _args, int _argc)"
 
     savedP3 = gParamVars
     savedD3 = gDeclaredVars
+    savedSelfM3 = gSelfExpr
     gParamVars = set()
     gDeclaredVars = set()
     setAdd(gParamVars "__self")
+    /* 方法体里的 `this` 就是当前实例。 */
+    gSelfExpr = "__self"
     for p in m.params {
       setAdd(gParamVars p)
       setAdd(gDeclaredVars p)
     }
+
+    savedCurIntsM2 = gCurIntVars
+    gCurIntVars = set()
+    inferIntVarsScoped(m.body gCurIntVars)
+    savedCharM2 = gCharVars
+    inferCharVarsScoped(m.body)
+    savedFinM2 = mapGet(gActiveFin "d")
+    mapSet(gActiveFin "d" 0)
 
     mLocalVars = set()
     gCollectVars(m.body mLocalVars)
@@ -2756,29 +4628,80 @@ fn gCompileClass(cNode: any) {
     mVarDecls = "  (void)_argc;\n"
     if len(m.params) == 0 { mVarDecls = mVarDecls + "  (void)_args;\n" }
     mVarDecls = mVarDecls + "  jmp_buf* _try_entry = sl_try_cur;\n"
+    /* cell 变量：方法内被嵌套闭包赋值的形参/局部量。 */
+    savedCellM2 = gCellVars
+    knownM = set()
+    for p in m.params { setAdd(knownM p) }
+    for k2 in setToArray(mLocalVars) {
+      if !isCompilerGlobal(k2) { setAdd(knownM k2) }
+    }
+    computeCellVars(m.body knownM)
     pi = 0
     for p in m.params {
-      mVarDecls = mVarDecls + "  SlValue " + p + " = _args[" + toString(pi) + "];\n"
+      if setHas(gCellVars p) {
+        mVarDecls = mVarDecls + "  SlValue " + gVarName(p) + " = sl_v_push(sl_v_arr_new(), _args[" + toString(pi) + "]);\n"
+      } else {
+        mVarDecls = mVarDecls + "  SlValue " + gVarName(p) + " = _args[" + toString(pi) + "];\n"
+      }
       pi = pi + 1
     }
     for k2 in setToArray(mLocalVars) {
       if isCompilerGlobal(k2) { continue }
-      if setHas(gIntVars k2) {
-        mVarDecls = mVarDecls + "  long long " + k2 + ";\n"
+      if setHas(gCellVars k2) {
+        mVarDecls = mVarDecls + "  SlValue " + gVarName(k2) + " = sl_v_push(sl_v_arr_new(), sl_null());\n"
+      } else if setHas(gCurIntVars k2) {
+        mVarDecls = mVarDecls + "  long long " + gVarName(k2) + ";\n"
       } else {
-        mVarDecls = mVarDecls + "  SlValue " + k2 + ";\n"
+        mVarDecls = mVarDecls + "  SlValue " + gVarName(k2) + " = sl_null();\n"
       }
     }
 
+    scopeLocalsM = set()
+    for k in setToArray(gDeclaredVars) { setAdd(scopeLocalsM k) }
+    savedLocalFnsM = gLocalFnNames
+    savedDefFnsM = gDefinedLocalFns
+    gLocalFnNames = set()
+    gDefinedLocalFns = set()
+    fnNamesM = set()
+    gCollectLocalFnNames(m.body fnNamesM)
+    for k in setToArray(fnNamesM) {
+      setAdd(scopeLocalsM k)
+      setAdd(gLocalFnNames k)
+    }
+    /* 方法体里也可能有**同行局部具名函数**（`fn next() { … }`），与 gCompileFunc 一致：
+       声明共享环境 `__fenv`，兄弟函数通过它互递归。 */
+    fenvNM = len(setToArray(fnNamesM))
+    savedFenvM2 = gFenvActive
+    savedSharedM2b = gSharedCap
+    if fenvNM > 0 {
+      mVarDecls = mVarDecls + "  SlValue __fenv = sl_box_map(({ SlMap* _fv = sl_map_new(" + toString(fenvNM + 1) + "); _fv; }));\n"
+      mVarDecls = mVarDecls + "  SlValue __fcap = sl_null();\n"
+      gFenvActive = gFenvActive + 1
+    }
+    gPushScope(gParamVars scopeLocalsM)
+    if fenvNM > 0 {
+      capScopeM = gBuildCapExpr()
+      gSharedCap = "(__fcap.type == SL_NULL ? (__fcap = " + capScopeM + ") : __fcap)"
+    }
     mBodyCode = ""
     for s in m.body {
       mBodyCode = mBodyCode + gCStmt(s 1)
     }
+    if fenvNM > 0 { gSharedCap = savedSharedM2b }
+    gPopScope()
+    gFenvActive = savedFenvM2
+    gLocalFnNames = savedLocalFnsM
+    gDefinedLocalFns = savedDefFnsM
 
     methodsCode = methodsCode + mHeader + " {\n" + mVarDecls + mBodyCode + "}\n\n"
 
     gParamVars = savedP3
     gDeclaredVars = savedD3
+    gSelfExpr = savedSelfM3
+    gCellVars = savedCellM2
+    gCurIntVars = savedCurIntsM2
+    gCharVars = savedCharM2
+    mapSet(gActiveFin "d" savedFinM2)
   }
   code = code + methodsCode
 
@@ -2796,7 +4719,7 @@ fn gCompileClass(cNode: any) {
     methBody = methBody + "  sl_v_class_meth_" + superName + "(__self);\n"
   }
   for m in cNode.body {
-    if m.name != "init" {
+    if m.isStatic != true && m.name != "init" {
       methBody = methBody + "  sl_v_mapSet(__self, sl_str(\"" + m.name + "\"), sl_fn(sl_v_meth_" + name + "_" + m.name + "));\n"
     }
   }
@@ -2868,7 +4791,7 @@ fn gCompileClass(cNode: any) {
  * `gIntArrays` / `gNonIntArrays` / `gHoistedArrPtrs` / `gIntParamVars` / `gTryCounter`。
  * 现在统一走这个函数：新增顶层全局量，只需在这里加一行。
  */
-fn isCompilerGlobal(name: any) {
+fn isCompilerGlobal(name: string) {
   if name == "pTokens" { return true }
   if name == "pPos" { return true }
   if name == "gKeywordsMap" { return true }
@@ -2877,20 +4800,60 @@ fn isCompilerGlobal(name: any) {
   if name == "gDeclaredVars" { return true }
   if name == "gMemoFuncs" { return true }
   if name == "gIntVars" { return true }
+  if name == "gCurIntVars" { return true }
+  if name == "gGlobalIntVars" { return true }
+  if name == "gCharVars" { return true }
+  if name == "gSelfExpr" { return true }
+  if name == "gCurFuncName" { return true }
+  if name == "gCurFuncParams" { return true }
+  if name == "gTcoLabel" { return true }
+  if name == "gCellVars" { return true }
+  if name == "gOuterFuncName" { return true }
+  if name == "gOuterIsFactory" { return true }
+  if name == "gObjMethodMode" { return true }
   if name == "gLetVars" { return true }
   if name == "gParamVars" { return true }
   if name == "gIntParamVars" { return true }
   if name == "gHoistedArrPtrs" { return true }
   if name == "gGlobalVars" { return true }
+  if name == "gActiveGlobals" { return true }
+  if name == "gActiveFin" { return true }
+  if name == "gActiveFinDepth" { return true }
   if name == "gIntArrays" { return true }
   if name == "gNonIntArrays" { return true }
   if name == "gTryCounter" { return true }
   if name == "gClassSuper" { return true }
   if name == "gClassOwnMethods" { return true }
+  if name == "gStaticMethods" { return true }
   if name == "gClassOwnInit" { return true }
   if name == "gClassCtorParams" { return true }
   if name == "gCurClassName" { return true }
   if name == "gCurSuperName" { return true }
+  if name == "gAnonCounter" { return true }
+  if name == "gAnonDefs" { return true }
+  if name == "gCaptured" { return true }
+  if name == "gClosureVars" { return true }
+  if name == "gLocalFnNames" { return true }
+  if name == "gWrapNames" { return true }
+  if name == "gFuncArities" { return true }
+  if name == "gMainIsCalled" { return true }
+  if name == "gCoroFns" { return true }
+  if name == "gScopeState" { return true }
+  if name == "gDefinedLocalFns" { return true }
+  if name == "gSharedCap" { return true }
+  if name == "gCNParseStructs" { return true }
+  if name == "gCNStructs" { return true }
+  if name == "gCNEnums" { return true }
+  if name == "gCNInterfaces" { return true }
+  if name == "gCNExternFns" { return true }
+  if name == "gCNNativeFns" { return true }
+  if name == "gCNStructOrder" { return true }
+  if name == "gCNEnumOrder" { return true }
+  if name == "gCNIfaceOrder" { return true }
+  if name == "gCNExternOrder" { return true }
+  if name == "gCNNativeOrder" { return true }
+  if name == "gCNImports" { return true }
+  if name == "gCNLinks" { return true }
   return false
 }
 
@@ -2899,14 +4862,36 @@ fn gCompileFunc(funcNode: any) {
   params = funcNode.params
   body = funcNode.body
 
+  savedCurIntsF = gCurIntVars
+  gCurIntVars = set()
+  inferIntVarsScoped(body gCurIntVars)
+  savedCharF = gCharVars
+  inferCharVarsScoped(body)
+  /* 普通函数没有 `this`。 */
+  savedSelfF = gSelfExpr
+  gSelfExpr = null
+  savedFnNameT = gCurFuncName
+  savedFnParamsT = gCurFuncParams
+  savedTcoLblT = gTcoLabel
+  gCurFuncName = name
+  gCurFuncParams = params
+  gTcoLabel = "__tco_lbl"
+  savedOuterFnF = gOuterFuncName
+  savedOuterFacF = gOuterIsFactory
+  gOuterFuncName = name
+  gOuterIsFactory = hasReturnObjectLiteral(body)
+  /* 函数边界清空挂起 finally：函数体内的 return 与外层的 finally 无关。 */
+  savedFinF = mapGet(gActiveFin "d")
+  mapSet(gActiveFin "d" 0)
+
   paramDecls = []
   for p in params {
-    push(paramDecls "SlValue " + p)
+    push(paramDecls "SlValue " + gVarName(p))
   }
 
-  header = "SlValue " + name + "(" + join(paramDecls ", ") + ")"
+  header = "SlValue " + gVarName(name) + "(" + join(paramDecls ", ") + ")"
   if len(params) == 0 {
-    header = "SlValue " + name + "(void)"
+    header = "SlValue " + gVarName(name) + "(void)"
   }
 
   savedDeclared = gDeclaredVars
@@ -2931,34 +4916,968 @@ fn gCompileFunc(funcNode: any) {
     setAdd(gDeclaredVars k)
   }
 
+  /* cell 变量：本函数内被嵌套闭包赋值的形参/局部量。 */
+  savedCellF = gCellVars
+  knownF = set()
+  for p in params { setAdd(knownF p) }
+  for k in setToArray(localVars) {
+    if !isCompilerGlobal(k) { setAdd(knownF k) }
+  }
+  computeCellVars(body knownF)
+
   varDecls = "  jmp_buf* _try_entry = sl_try_cur;\n"
+  for p in params {
+    if setHas(gCellVars p) {
+      varDecls = varDecls + "  " + gVarName(p) + " = sl_v_push(sl_v_arr_new(), " + gVarName(p) + ");\n"
+    }
+  }
   for k in setToArray(localVars) {
     if isCompilerGlobal(k) {
       continue
     }
-    if setHas(gIntVars k) {
-      varDecls = varDecls + "  long long " + k + ";\n"
+    if setHas(gCellVars k) {
+      varDecls = varDecls + "  SlValue " + gVarName(k) + " = sl_v_push(sl_v_arr_new(), sl_null());\n"
+    } else if setHas(gCurIntVars k) {
+      varDecls = varDecls + "  long long " + gVarName(k) + ";\n"
     } else {
-      varDecls = varDecls + "  SlValue " + k + ";\n"
+      /* 同匿名函数：闭包捕获可能读到尚未赋值的局部量。 */
+      varDecls = varDecls + "  SlValue " + gVarName(k) + " = sl_null();\n"
     }
   }
 
+  scopeLocalsF = set()
+  for k in setToArray(gDeclaredVars) { setAdd(scopeLocalsF k) }
+  savedLocalFnsF = gLocalFnNames
+  savedDefFnsF = gDefinedLocalFns
+  savedOuterFnsF = gOuterLocalFns
+  savedFenvF = gFenvActive
+  gLocalFnNames = set()
+  gDefinedLocalFns = set()
+  gOuterLocalFns = set()
+  fnNamesF = set()
+  gCollectLocalFnNames(body fnNamesF)
+  for k in setToArray(fnNamesF) {
+    setAdd(scopeLocalsF k)
+    setAdd(gLocalFnNames k)
+  }
+  fenvN = len(setToArray(fnNamesF))
+  if fenvN > 0 {
+    varDecls = varDecls + "  SlValue __fenv = sl_box_map(({ SlMap* _fv = sl_map_new(" + toString(fenvN + 1) + "); _fv; }));\n"
+    varDecls = varDecls + "  SlValue __fcap = sl_null();\n"
+    gFenvActive = gFenvActive + 1
+  }
+  gPushScope(gParamVars scopeLocalsF)
+  savedSharedF = gSharedCap
+  if fenvN > 0 {
+    /* 同一函数体里创建的闭包**共享**一份捕获映射（`pos` 这类跨闭包可变状态要能互相看见）。 */
+    capScopeF = gBuildCapExpr()
+    gSharedCap = "(__fcap.type == SL_NULL ? (__fcap = " + capScopeF + ") : __fcap)"
+  }
   bodyCode = ""
   for s in body {
     bodyCode = bodyCode + gCStmt(s 1)
   }
+  if fenvN > 0 { gSharedCap = savedSharedF }
+  gPopScope()
+  gLocalFnNames = savedLocalFnsF
+  gDefinedLocalFns = savedDefFnsF
+  gOuterLocalFns = savedOuterFnsF
+  gFenvActive = savedFenvF
 
-  code = header + " {\n" + varDecls + bodyCode + "}\n\n"
+  tailF = ""
+  if funcNode.coro == true {
+    /* 协程体可能没有显式 return：补一个，避免返回类型 SlValue 的函数落空。 */
+    tailF = "  return sl_null();\n"
+  }
+  code = header + " {\n" + varDecls + "  __tco_lbl: ;\n" + bodyCode + tailF + "}\n\n"
+  if funcNode.coro == true {
+    /* 统一 ABI 包装器，供运行时在 fiber 里调用。 */
+    wArgs = ""
+    wi = 0
+    for p in params {
+      if wi > 0 { wArgs = wArgs + ", " }
+      wArgs = wArgs + "(_argc > " + toString(wi) + " ? _args[" + toString(wi) + "] : sl_null())"
+      wi = wi + 1
+    }
+    code = code + "static inline SlValue __coro_wrap_" + name + "(SlValue __self, SlValue* _args, int _argc) { (void)__self; return " + gVarName(name) + "(" + wArgs + "); }\n\n"
+  }
 
   gDeclaredVars = savedDeclared
   gParamVars = savedParamVars
   gIntParamVars = set()
+  gCurIntVars = savedCurIntsF
+  gCharVars = savedCharF
+  gSelfExpr = savedSelfF
+  gCurFuncName = savedFnNameT
+  gCurFuncParams = savedFnParamsT
+  gTcoLabel = savedTcoLblT
+  gCellVars = savedCellF
+  gOuterFuncName = savedOuterFnF
+  gOuterIsFactory = savedOuterFacF
+  mapSet(gActiveFin "d" savedFinF)
   return code
+}
+
+/* ============================================================
+ * C 原生互操作：声明收集与代码生成（CLC-only）
+ *
+ * 设计边界与 TS CLC（src/cli/c_native.ts）一致：
+ *   - 原生函数的形参/返回值必须是显式原生类型，函数体只允许原生构造；
+ *   - extern 符号保持原名，用户原生函数保持 gVarName（不加 sl_ 前缀）；
+ *   - 动态上下文只能调用原生函数并拿到**标量装箱**结果，结构体返回值直接报错。
+ * ============================================================ */
+
+fn cnErr(msg: string) {
+  print("C native error: " + msg)
+  exit(1)
+  return ""
+}
+
+fn cnEndsStar(s: string) {
+  if s == null { return false }
+  if len(s) == 0 { return false }
+  return charAt(s len(s) - 1) == "*"
+}
+
+fn cnCName(name: string) {
+  if isCKeyword(name) { return name + "_" }
+  return name
+}
+
+fn cnIntT(bits: int uns) {
+  nm = "i" + toString(bits)
+  if uns == true { nm = "u" + toString(bits) }
+  return { kind: "cnum" name: nm bits: bits unsigned: uns isFloat: false }
+}
+
+fn cnF64T() {
+  return { kind: "cnum" name: "f64" bits: 64 unsigned: false isFloat: true }
+}
+
+fn cnPtrT() {
+  return { kind: "pointer" to: { kind: "named" name: "void" } }
+}
+
+fn cnCnumName(t: any) {
+  if t.isFloat == true {
+    if t.name == "f32" { return "float" }
+    return "double"
+  }
+  if t.name == "u8" { return "uint8_t" }
+  if t.name == "u16" { return "uint16_t" }
+  if t.name == "u32" { return "uint32_t" }
+  if t.name == "u64" { return "uint64_t" }
+  if t.name == "i8" { return "int8_t" }
+  if t.name == "i16" { return "int16_t" }
+  if t.name == "i32" { return "int32_t" }
+  if t.name == "i64" { return "int64_t" }
+  return "int64_t"
+}
+
+fn cnTypeName(t: any) {
+  if t == null { return null }
+  if t.kind == "cnum" { return cnCnumName(t) }
+  if t.kind == "pointer" {
+    b = cnTypeName(t.to)
+    if b == null { return null }
+    return b + "*"
+  }
+  if t.kind == "fixed" { return cnTypeName(t.elem) }
+  if t.kind == "function" {
+    r = cnTypeName(t.returnType)
+    if r == null { return null }
+    ps = ""
+    for fp in t.params {
+      pc = cnTypeName(fp)
+      if pc == null { return null }
+      if ps != "" { ps = ps + ", " }
+      ps = ps + pc
+    }
+    if ps == "" { ps = "void" }
+    return r + " (*)(" + ps + ")"
+  }
+  if t.kind == "named" {
+    st = mapGet(gCNStructs t.name)
+    if st != null { return st.cname }
+    en = mapGet(gCNEnums t.name)
+    if en != null { return en.cname }
+    it = mapGet(gCNInterfaces t.name)
+    if it != null { return it.cname }
+    if t.name == "void" { return "void" }
+    if t.name == "string" { return "char*" }
+    if t.name == "number" { return "long long" }
+    if t.name == "boolean" { return "int" }
+    return null
+  }
+  return null
+}
+
+fn cnDecl(t: any name: string) {
+  if t == null { return null }
+  if t.kind == "fixed" {
+    et = cnTypeName(t.elem)
+    if et == null { return null }
+    return et + " " + name + "[" + toString(t.len) + "]"
+  }
+  if t.kind == "function" {
+    r = cnTypeName(t.returnType)
+    if r == null { return null }
+    ps = ""
+    for fp in t.params {
+      pc = cnTypeName(fp)
+      if pc == null { return null }
+      if ps != "" { ps = ps + ", " }
+      ps = ps + pc
+    }
+    if ps == "" { ps = "void" }
+    return r + " (*" + name + ")(" + ps + ")"
+  }
+  ct = cnTypeName(t)
+  if ct == null { return null }
+  return ct + " " + name
+}
+
+fn cnIsNative(t: any) {
+  if t == null { return false }
+  if t.kind == "cnum" { return true }
+  if t.kind == "pointer" { return true }
+  if t.kind == "fixed" { return true }
+  if t.kind == "function" { return true }
+  if t.kind == "named" {
+    if mapGet(gCNStructs t.name) != null { return true }
+    if mapGet(gCNEnums t.name) != null { return true }
+    if mapGet(gCNInterfaces t.name) != null { return true }
+  }
+  return false
+}
+
+/**
+ * 原生函数里允许的**局部**类型：原生类型 + 三个映射到 C 标量的内建名
+ * （`string`→`char*` / `number`→`long long` / `boolean`→`int`）。
+ *
+ * 不能再把这些名字算进 `cnIsNative`：那个判定同时决定"用户函数是否按原生函数
+ * 编译"，把 `string` 算成原生会让大量动态函数误入原生路径。这里只放宽**局部声明**。
+ */
+fn cnIsNativeLocal(t: any) {
+  if cnIsNative(t) { return true }
+  if t.kind == "named" && (t.name == "string" || t.name == "number" || t.name == "boolean") { return true }
+  return false
+}
+
+fn cnStructOf(t: any) {
+  if t == null { return null }
+  if t.kind == "pointer" { return cnStructOf(t.to) }
+  if t.kind == "named" { return mapGet(gCNStructs t.name) }
+  return null
+}
+
+fn cnIfaceOf(t: any) {
+  if t == null { return null }
+  if t.kind != "pointer" { return null }
+  b = t.to
+  if b == null { return null }
+  if b.kind == "named" { return mapGet(gCNInterfaces b.name) }
+  return null
+}
+
+fn cnFieldOf(st: any fname: string) {
+  if st == null { return null }
+  for f in st.fields {
+    if f.name == fname { return f }
+    if f.cname == fname { return f }
+  }
+  return null
+}
+
+fn cnNumResult(a: any b: any) {
+  if a == null { return b }
+  if b == null { return a }
+  if a.kind == "cnum" && b.kind == "cnum" {
+    if a.isFloat == true || b.isFloat == true {
+      bitsR = a.bits
+      if b.bits > bitsR { bitsR = b.bits }
+      if bitsR >= 64 { return cnF64T() }
+      return { kind: "cnum" name: "f32" bits: bitsR unsigned: false isFloat: true }
+    }
+    bitsR2 = a.bits
+    if b.bits > bitsR2 { bitsR2 = b.bits }
+    unsR = false
+    if a.unsigned == true && b.unsigned == true { unsR = true }
+    return cnIntT(bitsR2 unsR)
+  }
+  return a
+}
+
+fn cnExprType(expr: any env: any) {
+  if expr == null { return null }
+  et = expr.type
+  if et == "NumberLiteral" {
+    if includes(expr.value ".") { return cnF64T() }
+    return cnIntT(64 false)
+  }
+  if et == "StringLiteral" { return { kind: "named" name: "string" } }
+  if et == "BoolLiteral" { return cnIntT(32 false) }
+  if et == "NullLiteral" { return cnPtrT() }
+  if et == "Identifier" {
+    vt = mapGet(env expr.name)
+    if vt != null { return vt }
+    en = mapGet(gCNEnums expr.name)
+    if en != null { return { kind: "named" name: expr.name } }
+    return null
+  }
+  if et == "Cast" { return expr.typeExpr }
+  if et == "Sizeof" || et == "Offsetof" { return cnIntT(64 true) }
+  if et == "UnaryExpr" {
+    innerT = cnExprType(expr.operand env)
+    if expr.op == "&" {
+      if innerT == null { return cnPtrT() }
+      return { kind: "pointer" to: innerT }
+    }
+    if expr.op == "*" {
+      if innerT != null && innerT.kind == "pointer" { return innerT.to }
+      return innerT
+    }
+    return innerT
+  }
+  if et == "BinaryExpr" {
+    op = expr.op
+    if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" || op == "&&" || op == "||" {
+      return cnIntT(32 false)
+    }
+    lt = cnExprType(expr.left env)
+    rt = cnExprType(expr.right env)
+    if lt != null && lt.kind == "pointer" { return lt }
+    return cnNumResult(lt rt)
+  }
+  if et == "Member" {
+    objT = cnExprType(expr.object env)
+    if objT == null { return null }
+    if expr.computed == true {
+      if objT.kind == "pointer" { return objT.to }
+      if objT.kind == "fixed" { return objT.elem }
+      return cnExprType(expr.property env)
+    }
+    st = cnStructOf(objT)
+    if st != null {
+      f = cnFieldOf(st toString(expr.property))
+      if f != null { return f.type }
+    }
+    return null
+  }
+  if et == "Call" || et == "FunctionCall" { return cnCallType(expr env) }
+  if et == "StructLiteral" {
+    if mapGet(gCNStructs expr.typeName) != null { return { kind: "named" name: expr.typeName } }
+    return null
+  }
+  return null
+}
+
+fn cnCallType(expr: any env: any) {
+  callee = expr.callee
+  if callee == null { return null }
+  if callee.type == "Identifier" {
+    nm = callee.name
+    ext = mapGet(gCNExternFns nm)
+    if ext != null { return ext.returnType }
+    nf = mapGet(gCNNativeFns nm)
+    if nf != null { return nf.returnType }
+    if nm == "c_alloc" { return cnPtrT() }
+    if nm == "toInt" { return cnIntT(64 false) }
+    if nm == "toFloat" { return cnF64T() }
+    return null
+  }
+  if callee.type == "Member" {
+    objT = cnExprType(callee.object env)
+    it = cnIfaceOf(objT)
+    if it != null {
+      m = mapGet(it.all toString(callee.property))
+      if m != null { return m.returnType }
+    }
+    st = cnStructOf(objT)
+    if st != null {
+      f = cnFieldOf(st toString(callee.property))
+      if f != null && f.type.kind == "function" { return f.type.returnType }
+    }
+  }
+  return null
+}
+
+fn cnMakeSig(fnx: any) {
+  cparams = []
+  j = 0
+  while j < len(fnx.params) {
+    pt = fnx.paramTypes[j]
+    pct = cnTypeName(pt)
+    if pct == null { cnErr("extern 函数 " + fnx.name + " 的形参 " + fnx.params[j] + " 类型无法映射到 C") }
+    push(cparams { name: fnx.params[j] cname: gVarName(fnx.params[j]) type: pt ctype: pct })
+    j = j + 1
+  }
+  rct = "void"
+  if fnx.returnType != null {
+    rct = cnTypeName(fnx.returnType)
+    if rct == null { cnErr("extern 函数 " + fnx.name + " 的返回类型无法映射到 C") }
+  }
+  return { name: fnx.name params: cparams returnType: fnx.returnType returnCtype: rct }
+}
+
+fn cnAddExtern(fnx: any) {
+  sg = cnMakeSig(fnx)
+  if mapGet(gCNExternFns sg.name) != null { cnErr("重复的 extern 函数声明: " + sg.name) }
+  if mapGet(gCNNativeFns sg.name) != null { cnErr("extern 函数与原生函数重名: " + sg.name) }
+  mapSet(gCNExternFns sg.name sg)
+  push(gCNExternOrder sg.name)
+}
+
+fn cnMaybeNative(fd: any) {
+  isNat = false
+  if fd.returnType != null && cnIsNative(fd.returnType) { isNat = true }
+  for ptt in fd.paramTypes {
+    if cnIsNative(ptt) { isNat = true }
+  }
+  if !isNat { return }
+  if len(fd.paramTypes) != len(fd.params) { cnErr("原生函数 " + fd.name + " 的每个形参都必须标注原生类型") }
+  cparams = []
+  j = 0
+  while j < len(fd.params) {
+    ptt2 = fd.paramTypes[j]
+    if !cnIsNative(ptt2) { cnErr("原生函数 " + fd.name + " 的形参 " + fd.params[j] + " 必须是原生类型") }
+    push(cparams { name: fd.params[j] cname: gVarName(fd.params[j]) type: ptt2 ctype: cnTypeName(ptt2) })
+    j = j + 1
+  }
+  rct = "void"
+  if fd.returnType != null {
+    isVoid = false
+    if fd.returnType.kind == "named" && fd.returnType.name == "void" { isVoid = true }
+    if !isVoid && !cnIsNative(fd.returnType) { cnErr("原生函数 " + fd.name + " 的返回类型必须是原生类型或 void") }
+    rct = cnTypeName(fd.returnType)
+  }
+  if mapGet(gCNNativeFns fd.name) != null { cnErr("重复的原生函数声明: " + fd.name) }
+  if mapGet(gCNExternFns fd.name) != null { cnErr("原生函数与 extern 函数重名: " + fd.name) }
+  mapSet(gCNNativeFns fd.name { name: fd.name cname: gVarName(fd.name) def: fd params: cparams returnType: fd.returnType returnCtype: rct })
+  push(gCNNativeOrder fd.name)
+}
+
+fn cnResolveIfaces() {
+  for nm in gCNIfaceOrder {
+    it = mapGet(gCNInterfaces nm)
+    if it != null {
+      all = map()
+      if it.superName != null {
+        par = mapGet(gCNInterfaces it.superName)
+        if par != null {
+          for mk in mapKeys(par.all) {
+            pm = mapGet(par.all mk)
+            np = ["base"]
+            for seg in pm.path { push(np seg) }
+            mapSet(all mk { name: pm.name params: pm.params returnType: pm.returnType returnCtype: pm.returnCtype owner: pm.owner path: np })
+          }
+        }
+      }
+      for m in it.methods { mapSet(all m.name m) }
+      it.all = all
+      mapSet(gCNInterfaces nm it)
+    }
+  }
+}
+
+fn cnCollect(stmts: [any]) {
+  gCNStructs = map()
+  gCNEnums = map()
+  gCNInterfaces = map()
+  gCNExternFns = map()
+  gCNNativeFns = map()
+  gCNStructOrder = []
+  gCNEnumOrder = []
+  gCNIfaceOrder = []
+  gCNExternOrder = []
+  gCNNativeOrder = []
+  gCNImports = []
+  gCNLinks = []
+  for st in stmts {
+    if st.type == "CImport" {
+      for h in st.headers { push(gCNImports h) }
+    }
+    if st.type == "CLink" {
+      for l in st.libs { push(gCNLinks l) }
+    }
+    if st.type == "StructDef" {
+      cnm = "SlS_" + st.name
+      if st.isUnion == true { cnm = "SlU_" + st.name }
+      mapSet(gCNStructs st.name { name: st.name cname: cnm isUnion: st.isUnion fields: [] })
+      push(gCNStructOrder st.name)
+    }
+    if st.type == "EnumDef" {
+      cnMembers = []
+      nextV = 0
+      for m in st.members {
+        vv = nextV
+        if m.value != null { vv = toInt(m.value) }
+        push(cnMembers { name: m.name value: vv cname: "SlE_" + st.name + "_" + m.name })
+        nextV = vv + 1
+      }
+      byName = map()
+      for m2 in cnMembers { mapSet(byName m2.name m2) }
+      mapSet(gCNEnums st.name { name: st.name cname: "SlE_" + st.name members: cnMembers byName: byName })
+      push(gCNEnumOrder st.name)
+    }
+    if st.type == "ExternInterfaceDef" {
+      mapSet(gCNInterfaces st.name { name: st.name cname: "SlI_" + st.name vtable: "SlI_" + st.name + "Vtbl" superName: st.superName methods: [] all: map() })
+      push(gCNIfaceOrder st.name)
+    }
+  }
+  for st2 in stmts {
+    if st2.type == "StructDef" {
+      sdef = mapGet(gCNStructs st2.name)
+      if sdef != null {
+        for f in st2.fields {
+          fct = cnTypeName(f.typeExpr)
+          if fct == null { cnErr("结构体 " + st2.name + " 字段 " + f.name + " 的类型无法映射到 C") }
+          arrLen = null
+          if f.typeExpr.kind == "fixed" { arrLen = f.typeExpr.len }
+          push(sdef.fields { name: f.name cname: cnCName(f.name) type: f.typeExpr ctype: fct arrLen: arrLen })
+        }
+        mapSet(gCNStructs st2.name sdef)
+      }
+    }
+    if st2.type == "ExternBlock" {
+      for fx in st2.fns { cnAddExtern(fx) }
+    }
+    if st2.type == "ExternFn" { cnAddExtern(st2) }
+    if st2.type == "ExternInterfaceDef" {
+      idef = mapGet(gCNInterfaces st2.name)
+      if idef != null {
+        if st2.superName != null {
+          if mapGet(gCNInterfaces st2.superName) == null { cnErr("interface " + st2.name + " 的父接口不存在: " + st2.superName) }
+        }
+        for m3 in st2.methods {
+          sg = cnMakeSig(m3)
+          push(idef.methods { name: sg.name params: sg.params returnType: sg.returnType returnCtype: sg.returnCtype owner: st2.name path: [] })
+        }
+        mapSet(gCNInterfaces st2.name idef)
+      }
+    }
+    if st2.type == "FunctionDef" { cnMaybeNative(st2) }
+  }
+  cnResolveIfaces()
+}
+
+fn cnParamsText(params: [any]) {
+  if len(params) == 0 { return "void" }
+  out = ""
+  j = 0
+  while j < len(params) {
+    if j > 0 { out = out + ", " }
+    p = params[j]
+    d = cnDecl(p.type p.cname)
+    if d == null { cnErr("参数 " + p.name + " 的类型无法映射到 C") }
+    out = out + d
+    j = j + 1
+  }
+  return out
+}
+
+fn cnArgsText(args: [any] env: any) {
+  out = ""
+  j = 0
+  while j < len(args) {
+    if j > 0 { out = out + ", " }
+    out = out + cnExpr(args[j] env)
+    j = j + 1
+  }
+  return out
+}
+
+fn cnProto(info: any) {
+  return info.returnCtype + " " + info.cname + "(" + cnParamsText(info.params) + ");\n"
+}
+
+fn cnDef(info: any) {
+  env = map()
+  for p in info.params { mapSet(env p.name p.type) }
+  body = ""
+  for s in info.def.body { body = body + cnStmt(s env "  ") }
+  return info.returnCtype + " " + info.cname + "(" + cnParamsText(info.params) + ") {\n" + body + "}\n\n"
+}
+
+fn cnEmitDecls() {
+  anyDecl = false
+  if mapSize(gCNStructs) > 0 { anyDecl = true }
+  if mapSize(gCNEnums) > 0 { anyDecl = true }
+  if mapSize(gCNInterfaces) > 0 { anyDecl = true }
+  if mapSize(gCNExternFns) > 0 { anyDecl = true }
+  /* 即使没有任何原生声明，只要存在原生函数体，也需要 stdint/stddef 等头文件。 */
+  if mapSize(gCNNativeFns) > 0 { anyDecl = true }
+  if !anyDecl { return "" }
+  out = "/* ===== Seed C native interop ===== */\n"
+  out = out + "#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdio.h>\n#include <math.h>\n"
+  for h in gCNImports { out = out + "#include \"" + h + "\"\n" }
+  out = out + "\n"
+  for enNm in gCNEnumOrder {
+    en = mapGet(gCNEnums enNm)
+    out = out + "typedef enum " + en.cname + " {\n"
+    for m in en.members {
+      out = out + "  " + m.cname + " = " + toString(m.value) + ",\n"
+    }
+    out = out + "} " + en.cname + ";\n"
+  }
+  for stNm in gCNStructOrder {
+    st = mapGet(gCNStructs stNm)
+    kw = "struct"
+    if st.isUnion == true { kw = "union" }
+    out = out + "typedef " + kw + " " + st.cname + " " + st.cname + ";\n"
+  }
+  for stNm2 in gCNStructOrder {
+    st2 = mapGet(gCNStructs stNm2)
+    kw2 = "struct"
+    if st2.isUnion == true { kw2 = "union" }
+    out = out + kw2 + " " + st2.cname + " {\n"
+    for f in st2.fields {
+      fd = cnDecl(f.type f.cname)
+      if fd == null { cnErr("结构体 " + st2.name + " 字段 " + f.name + " 的类型无法映射到 C") }
+      out = out + "  " + fd + ";\n"
+    }
+    out = out + "};\n"
+  }
+  for itNm in gCNIfaceOrder {
+    it = mapGet(gCNInterfaces itNm)
+    out = out + "typedef struct " + it.cname + " " + it.cname + ";\n"
+    out = out + "typedef struct " + it.vtable + " " + it.vtable + ";\n"
+  }
+  for itNm2 in gCNIfaceOrder {
+    it2 = mapGet(gCNInterfaces itNm2)
+    out = out + "struct " + it2.vtable + " {\n"
+    if it2.superName != null {
+      par = mapGet(gCNInterfaces it2.superName)
+      if par != null { out = out + "  " + par.vtable + " base;\n" }
+    }
+    for m in it2.methods {
+      plist = it2.cname + "* self"
+      for p in m.params {
+        pd = cnDecl(p.type p.cname)
+        if pd == null { cnErr("接口方法 " + m.name + " 的形参类型无法映射到 C") }
+        plist = plist + ", " + pd
+      }
+      out = out + "  " + m.returnCtype + " (*" + cnCName(m.name) + ")(" + plist + ");\n"
+    }
+    out = out + "};\n"
+    out = out + "struct " + it2.cname + " { " + it2.vtable + "* lpVtbl; };\n"
+  }
+  for exNm in gCNExternOrder {
+    ex = mapGet(gCNExternFns exNm)
+    out = out + ex.returnCtype + " " + ex.name + "(" + cnParamsText(ex.params) + ");\n"
+  }
+  out = out + "\n"
+  return out
+}
+
+fn cnPrint(args: [any] env: any) {
+  if len(args) == 0 { return "printf(\"\\n\")" }
+  fmts = ""
+  vals = ""
+  j = 0
+  while j < len(args) {
+    a = args[j]
+    at = cnExprType(a env)
+    act = null
+    if at != null { act = cnTypeName(at) }
+    f = "%lld"
+    v = "(long long)(" + cnExpr(a env) + ")"
+    if act == "float" || act == "double" {
+      f = "%g"
+      v = "(double)(" + cnExpr(a env) + ")"
+    } else if act != null && cnEndsStar(act) && act != "char*" {
+      f = "%p"
+      v = "(void*)(" + cnExpr(a env) + ")"
+    } else if act == "char*" {
+      f = "%s"
+      v = cnExpr(a env)
+    }
+    if j > 0 {
+      fmts = fmts + " "
+      vals = vals + ", "
+    }
+    fmts = fmts + f
+    vals = vals + v
+    j = j + 1
+  }
+  return "printf(\"" + fmts + "\\n\", " + vals + ")"
+}
+
+fn cnCall(expr: any env: any) {
+  callee = expr.callee
+  args = expr.args
+  if callee.type == "Identifier" {
+    nm = callee.name
+    if nm == "c_alloc" { return "malloc((size_t)(" + cnExpr(args[0] env) + "))" }
+    if nm == "c_free" { return "free(" + cnExpr(args[0] env) + ")" }
+    if nm == "print" { return cnPrint(args env) }
+    if nm == "toInt" { return "((long long)(" + cnExpr(args[0] env) + "))" }
+    if nm == "toFloat" { return "((double)(" + cnExpr(args[0] env) + "))" }
+    if nm == "sqrt" || nm == "fabs" || nm == "floor" || nm == "ceil" || nm == "sin" || nm == "cos" || nm == "tan" || nm == "pow" || nm == "exp" || nm == "log" {
+      return nm + "(" + cnArgsText(args env) + ")"
+    }
+    nf = mapGet(gCNNativeFns nm)
+    if nf != null { return nf.cname + "(" + cnArgsText(args env) + ")" }
+    ext = mapGet(gCNExternFns nm)
+    if ext != null { return ext.name + "(" + cnArgsText(args env) + ")" }
+    /* 函数指针变量：`let cb: (i32) -> i32 = …; cb(1)`。 */
+    vt = mapGet(env nm)
+    if vt != null && vt.kind == "function" { return gVarName(nm) + "(" + cnArgsText(args env) + ")" }
+    cnErr("原生上下文中未知函数: " + nm)
+  }
+  if callee.type == "Member" {
+    prop = toString(callee.property)
+    objT = cnExprType(callee.object env)
+    it = cnIfaceOf(objT)
+    if it != null {
+      m = mapGet(it.all prop)
+      if m == null { cnErr("接口 " + it.name + " 没有方法 " + prop) }
+      obj = cnExpr(callee.object env)
+      acc = obj + "->lpVtbl"
+      if len(m.path) == 0 {
+        acc = acc + "->" + cnCName(m.name)
+      } else {
+        for seg in m.path { acc = acc + "->" + seg }
+        acc = acc + "." + cnCName(m.name)
+      }
+      owner = mapGet(gCNInterfaces m.owner)
+      callArgs = "(" + owner.cname + "*)(" + obj + ")"
+      j = 0
+      while j < len(args) {
+        callArgs = callArgs + ", " + cnExpr(args[j] env)
+        j = j + 1
+      }
+      return acc + "(" + callArgs + ")"
+    }
+    st = cnStructOf(objT)
+    if st != null {
+      f = cnFieldOf(st prop)
+      if f != null && f.type.kind == "function" {
+        obj2 = cnExpr(callee.object env)
+        arrow = false
+        if objT != null && objT.kind == "pointer" { arrow = true }
+        fld = "(" + obj2 + ")." + f.cname
+        if arrow { fld = "(" + obj2 + ")->" + f.cname }
+        return fld + "(" + cnArgsText(args env) + ")"
+      }
+    }
+    cnErr("原生上下文中无法解析成员调用: " + prop)
+  }
+  cnErr("原生上下文只支持标识符或接口成员作为调用目标")
+  return "0"
+}
+
+fn cnExpr(expr: any env: any) {
+  if expr == null { return "0" }
+  et = expr.type
+  if et == "NumberLiteral" { return expr.value }
+  if et == "StringLiteral" {
+    if expr.wide == true { return "L\"" + escapeCStr(expr.value) + "\"" }
+    return "\"" + escapeCStr(expr.value) + "\""
+  }
+  if et == "BoolLiteral" {
+    if expr.value == "true" { return "1" }
+    return "0"
+  }
+  if et == "NullLiteral" { return "NULL" }
+  if et == "Identifier" {
+    vt = mapGet(env expr.name)
+    if vt != null { return gVarName(expr.name) }
+    ext = mapGet(gCNExternFns expr.name)
+    if ext != null { return ext.name }
+    en = mapGet(gCNEnums expr.name)
+    if en != null && len(en.members) == 1 { return en.members[0].cname }
+    for nm in gCNEnumOrder {
+      e2 = mapGet(gCNEnums nm)
+      mm = mapGet(e2.byName expr.name)
+      if mm != null { return mm.cname }
+    }
+    return gVarName(expr.name)
+  }
+  if et == "UnaryExpr" {
+    inner = cnExpr(expr.operand env)
+    if expr.op == "&" { return "(&(" + inner + "))" }
+    if expr.op == "*" { return "(*(" + inner + "))" }
+    return "(" + expr.op + "(" + inner + "))"
+  }
+  if et == "BinaryExpr" {
+    return "((" + cnExpr(expr.left env) + ") " + expr.op + " (" + cnExpr(expr.right env) + "))"
+  }
+  if et == "Cast" {
+    ct = cnTypeName(expr.typeExpr)
+    if ct == null { cnErr("无法映射转换目标类型") }
+    return "((" + ct + ")(" + cnExpr(expr.expr env) + "))"
+  }
+  if et == "Sizeof" {
+    ct2 = cnTypeName(expr.typeExpr)
+    if ct2 == null { cnErr("sizeof 的类型无法映射到 C") }
+    return "sizeof(" + ct2 + ")"
+  }
+  if et == "Offsetof" {
+    st = mapGet(gCNStructs expr.typeName)
+    if st == null { cnErr("offsetof 的目标不是结构体/联合: " + expr.typeName) }
+    f = cnFieldOf(st expr.field)
+    if f == null { cnErr("offsetof 字段不存在: " + expr.typeName + "." + expr.field) }
+    return "offsetof(" + st.cname + ", " + f.cname + ")"
+  }
+  if et == "Member" {
+    if expr.computed != true {
+      on = expr.object
+      if on != null && on.type == "Identifier" {
+        en3 = mapGet(gCNEnums on.name)
+        if en3 != null {
+          mm3 = mapGet(en3.byName toString(expr.property))
+          if mm3 != null { return mm3.cname }
+        }
+      }
+    }
+    obj = cnExpr(expr.object env)
+    if expr.computed == true { return "(" + obj + ")[" + cnExpr(expr.property env) + "]" }
+    objT = cnExprType(expr.object env)
+    st2 = cnStructOf(objT)
+    fnm = toString(expr.property)
+    if st2 != null {
+      f2 = cnFieldOf(st2 fnm)
+      if f2 != null { fnm = f2.cname }
+    }
+    arrow = false
+    if expr.arrow == true { arrow = true }
+    if objT != null && objT.kind == "pointer" { arrow = true }
+    if arrow { return "(" + obj + ")->" + fnm }
+    return "(" + obj + ")." + fnm
+  }
+  if et == "StructLiteral" {
+    st3 = mapGet(gCNStructs expr.typeName)
+    if st3 == null { cnErr("未知结构体字面量: " + expr.typeName) }
+    parts = ""
+    for f3 in expr.fields {
+      fd3 = cnFieldOf(st3 f3.name)
+      if fd3 == null { cnErr("结构体 " + st3.name + " 没有字段 " + f3.name) }
+      if parts != "" { parts = parts + ", " }
+      parts = parts + "." + fd3.cname + " = " + cnExpr(f3.value env)
+    }
+    return "(" + st3.cname + "){ " + parts + " }"
+  }
+  if et == "ArrayLiteral" {
+    parts2 = ""
+    for el in expr.elements {
+      if parts2 != "" { parts2 = parts2 + ", " }
+      parts2 = parts2 + cnExpr(el env)
+    }
+    return "{ " + parts2 + " }"
+  }
+  if et == "Call" || et == "FunctionCall" { return cnCall(expr env) }
+  cnErr("原生上下文中暂不支持的表达式: " + et)
+  return "0"
+}
+
+fn cnStmt(stmt: any env: any pad: string) {
+  if stmt.type == "LetDecl" {
+    lt = stmt.typeExpr
+    if lt == null && stmt.init != null { lt = cnExprType(stmt.init env) }
+    if lt == null || !cnIsNativeLocal(lt) { cnErr("原生局部变量 " + stmt.name + " 需要显式类型标注") }
+    mapSet(env stmt.name lt)
+    d = cnDecl(lt gVarName(stmt.name))
+    if d == null { cnErr("无法映射局部变量 " + stmt.name + " 的类型") }
+    if stmt.init != null { return pad + d + " = " + cnExpr(stmt.init env) + ";\n" }
+    return pad + d + " = {0};\n"
+  }
+  if stmt.type == "Assignment" {
+    if mapGet(env stmt.name) == null { cnErr("原生变量 " + stmt.name + " 未声明（请先 let 并标注类型）") }
+    op = "="
+    if stmt.op != null { op = stmt.op }
+    return pad + gVarName(stmt.name) + " " + op + " " + cnExpr(stmt.value env) + ";\n"
+  }
+  if stmt.type == "MemberAssignment" {
+    lv = { type: "Member" object: stmt.object property: stmt.property computed: stmt.computed }
+    return pad + cnExpr(lv env) + " = " + cnExpr(stmt.value env) + ";\n"
+  }
+  if stmt.type == "ExprStmt" { return pad + cnExpr(stmt.expr env) + ";\n" }
+  if stmt.type == "Return" {
+    if stmt.value == null { return pad + "return;\n" }
+    return pad + "return " + cnExpr(stmt.value env) + ";\n"
+  }
+  if stmt.type == "If" {
+    out = pad + "if (" + cnExpr(stmt.condition env) + ") {\n"
+    for s in stmt.then { out = out + cnStmt(s env pad + "  ") }
+    out = out + pad + "}"
+    if stmt.alt != null {
+      out = out + " else {\n"
+      for s2 in stmt.alt { out = out + cnStmt(s2 env pad + "  ") }
+      out = out + pad + "}"
+    }
+    return out + "\n"
+  }
+  if stmt.type == "While" {
+    out2 = pad + "while (" + cnExpr(stmt.condition env) + ") {\n"
+    for s3 in stmt.body { out2 = out2 + cnStmt(s3 env pad + "  ") }
+    out2 = out2 + pad + "}\n"
+    return out2
+  }
+  if stmt.type == "BreakStmt" { return pad + "break;\n" }
+  if stmt.type == "ContinueStmt" { return pad + "continue;\n" }
+  cnErr("原生上下文暂不支持的语句: " + stmt.type)
+  return ""
+}
+
+fn cnCallFromDynamic(info: any cArgs: [any]) {
+  callArgs = ""
+  j = 0
+  pc = len(info.params)
+  while j < pc {
+    p = info.params[j]
+    if j > 0 { callArgs = callArgs + ", " }
+    if j < len(cArgs) {
+      if p.ctype == "float" || p.ctype == "double" {
+        callArgs = callArgs + "(double)(" + cArgs[j] + ")"
+      } else if cnEndsStar(p.ctype) {
+        callArgs = callArgs + "((void*)(" + cArgs[j] + "))"
+      } else {
+        callArgs = callArgs + "(long long)(" + cArgs[j] + ")"
+      }
+    } else {
+      callArgs = callArgs + "0"
+    }
+    j = j + 1
+  }
+  callCode = info.cname + "(" + callArgs + ")"
+  rc = info.returnCtype
+  if rc == "void" { return "((void)(" + callCode + "), sl_null())" }
+  if rc == "float" || rc == "double" { return "sl_dbl(" + callCode + ")" }
+  if cnEndsStar(rc) { return "sl_ptr((void*)(" + callCode + "))" }
+  if includes(rc "SlS_") || includes(rc "SlU_") {
+    print("Error: 原生函数 " + info.name + " 返回结构体/联合体，不能直接用于动态上下文")
+    exit(1)
+  }
+  return "sl_int((long long)(" + callCode + "))"
 }
 
 fn compileToC(source subsystem basePath) {
   initKeywords()
   gTryCounter = 0
+  gAnonCounter = 0
+  gAnonDefs = ""
+  gCaptured = set()
+  gClosureVars = set()
+  gLocalFnNames = set()
+  gWrapNames = map()
+  gScopeState = map()
+  mapSet(gScopeState "d" 0)
+  gDefinedLocalFns = set()
+  gSharedCap = ""
+  gFenvActive = 0
+  gOuterLocalFns = set()
+  gActiveGlobals = set()
+  gCurIntVars = set()
+  gGlobalIntVars = set()
+  gActiveFin = map()
+  mapSet(gActiveFin "d" 0)
+  gActiveFinDepth = 0
+  gCharVars = set()
+  gStaticMethods = map()
+  gSelfExpr = null
+  /* 结构体字面量判定依赖"解析期已声明的 struct/union 名"，每次编译前清空。 */
+  gCNParseStructs = set()
   tokens = tokenize(source)
   pTokens = tokens
   pPos = 0
@@ -2968,6 +5887,24 @@ fn compileToC(source subsystem basePath) {
   // Resolve `import` statements by inlining the referenced files' top-level
   // definitions (compile-time module resolution; CLC emits a single .c file).
   ast = expandImports(ast basePath set())
+
+  /* 先收集 C 原生声明：后面的类型推断/记忆化都要跳过原生函数体。 */
+  cnCollect(ast.body)
+
+  /**
+   * `fn main` 有两种写法：
+   *   - **入口式**：只声明 `fn main() { ... }`，由 C 入口把它内联执行（历史行为）；
+   *   - **普通函数**：源码里显式 `main()` 调用（解释器/VM 语义）。
+   * 后者若仍走内联，显式调用会找不到函数（`__fn_main` 未定义）。
+   * 因此先看有没有对 `main` 的调用：有就按普通函数编译，没有才内联。
+   */
+  gMainIsCalled = hasRecursiveCall(ast.body "main")
+
+  /* 协程名单：调用点改走 `sl_coro_make`（body 仍是普通函数）。 */
+  gCoroFns = set()
+  for stmt0 in ast.body {
+    if stmt0.type == "FunctionDef" && stmt0.coro == true { setAdd(gCoroFns stmt0.name) }
+  }
 
   markMemoFuncs(ast)
 
@@ -2988,7 +5925,11 @@ fn compileToC(source subsystem basePath) {
     }
   }
 
-  code = "#include <stdio.h>\n#include <string.h>\n#include \"sl_runtime.h\"\nvoid exit(int);\nlong long llabs(long long);\ndouble sqrt(double);\ndouble floor(double);\ndouble ceil(double);\n"
+  code = "#include <stdio.h>\n#include <string.h>\n#include \"sl_runtime.h\"\nvoid exit(int);\nint rand(void);\nlong long llabs(long long);\ndouble sqrt(double);\ndouble floor(double);\ndouble ceil(double);\ndouble round(double);\ndouble pow(double, double);\ndouble sin(double);\ndouble cos(double);\ndouble tan(double);\ndouble log(double);\ndouble exp(double);\ndouble log2(double);\ndouble log10(double);\ndouble fabs(double);\n"
+  /* 协程需要运行时启用 fiber 实现（避免无协程程序引入 windows.h）。 */
+  if len(setToArray(gCoroFns)) > 0 {
+    code = "#define SL_NEED_CORO 1\n" + code
+  }
   if subsystem == "windows" {
     code = code + "#include <windows.h>\n"
     code = code + "#include \"sl_win32_public.h\"\n"
@@ -2997,13 +5938,23 @@ fn compileToC(source subsystem basePath) {
   code = code + "#define abs sl_abs\n"
   code = code + "\n"
 
+  /* C 原生声明与原生函数：必须排在动态 SlValue 函数之前。 */
+  code = code + cnEmitDecls()
+  for cnNameP in gCNNativeOrder {
+    code = code + cnProto(mapGet(gCNNativeFns cnNameP))
+  }
+  for cnNameD in gCNNativeOrder {
+    code = code + cnDef(mapGet(gCNNativeFns cnNameD))
+  }
+
   funcNames = []
-  funcArities = map()
+  gFuncArities = map()
   for stmt in ast.body {
     if stmt.type == "FunctionDef" {
+      if mapGet(gCNNativeFns stmt.name) != null { continue }
       setAdd(gUserFuncs stmt.name)
       push(funcNames stmt.name)
-      mapSet(funcArities stmt.name len(stmt.params))
+      mapSet(gFuncArities stmt.name len(stmt.params))
     }
     if stmt.type == "ClassDef" {
       setAdd(gUserFuncs stmt.name)
@@ -3026,15 +5977,24 @@ fn compileToC(source subsystem basePath) {
         if parentParams0 != null { ownParams = parentParams0 }
       }
       mapSet(gClassCtorParams stmt.name ownParams)
-      mapSet(funcArities stmt.name len(ownParams))
+      mapSet(gFuncArities stmt.name len(ownParams))
+      /* 静态方法登记：调用点 `Cls.m(...)` → 直接调用 `__static_Cls_m`。 */
+      for m in stmt.body {
+        if m.isStatic == true {
+          sn = "__static_" + stmt.name + "_" + m.name
+          mapSet(gStaticMethods stmt.name + "." + m.name sn)
+          push(funcNames sn)
+          mapSet(gFuncArities sn len(m.params))
+        }
+      }
     }
   }
 
   for name in funcNames {
-    if name == "main" { continue }
-    arity = mapGet(funcArities name)
+    if name == "main" && !gMainIsCalled { continue }
+    arity = mapGet(gFuncArities name)
     if arity == 0 {
-      code = code + "SlValue " + name + "(void);\n"
+      code = code + "SlValue " + gVarName(name) + "(void);\n"
     } else {
       params = ""
       j = 0
@@ -3043,14 +6003,14 @@ fn compileToC(source subsystem basePath) {
         params = params + "SlValue"
         j = j + 1
       }
-      code = code + "SlValue " + name + "(" + params + ");\n"
+      code = code + "SlValue " + gVarName(name) + "(" + params + ");\n"
     }
   }
 
   for name in funcNames {
-    if name == "main" { continue }
+    if name == "main" && !gMainIsCalled { continue }
     if setHas(gMemoFuncs name) {
-      arity = mapGet(funcArities name)
+      arity = mapGet(gFuncArities name)
       implName = name + "_memo_impl"
       if arity == 0 {
         code = code + "static SlValue " + implName + "(void);\n"
@@ -3075,38 +6035,68 @@ fn compileToC(source subsystem basePath) {
       setAdd(gDeclaredVars stmt.name)
     }
   }
+  /* 顶层全局变量的整数性来自**全程序并集**（它就是全局的，不存在串味问题）。 */
+  nonIntGlobals = set()
+  collectNonIntAssigns(ast.body nonIntGlobals)
+  gGlobalIntVars = set()
   for k in setToArray(globalVars) {
-    if setHas(gIntVars k) {
-      code = code + "long long " + k + ";\n"
+    if setHas(gIntVars k) && !setHas(nonIntGlobals k) { setAdd(gGlobalIntVars k) }
+  }
+  for k in setToArray(globalVars) {
+    if setHas(gGlobalIntVars k) {
+      code = code + "long long " + gVarName(k) + ";\n"
     } else {
-      code = code + "SlValue " + k + ";\n"
+      code = code + "SlValue " + gVarName(k) + ";\n"
     }
   }
   code = code + "\n"
 
+  funcBodies = ""
   mainCode = ""
   mainBodyStmts = []
+  /* 按**源码顺序**累积"已经定义过的顶层全局"，函数只看得到它前面的那些。 */
+  seenGlobals = set()
   for stmt in ast.body {
     if stmt.type == "FunctionDef" {
-      if stmt.name == "main" {
+      /* 原生函数已由 cnDef 单独发射，不能走 SlValue 动态编译。 */
+      if mapGet(gCNNativeFns stmt.name) != null { continue }
+      if stmt.name == "main" && !gMainIsCalled {
         for s in stmt.body {
           push(mainBodyStmts s)
         }
       } else {
+        activeG = set()
+        for k in setToArray(seenGlobals) { setAdd(activeG k) }
+        gActiveGlobals = activeG
         if setHas(gMemoFuncs stmt.name) {
-          code = code + genMemoWrapper(stmt)
+          funcBodies = funcBodies + genMemoWrapper(stmt)
         } else {
-          code = code + gCompileFunc(stmt)
+          funcBodies = funcBodies + gCompileFunc(stmt)
         }
       }
     } else if stmt.type == "ClassDef" {
-      code = code + gCompileClass(stmt)
+      activeG2 = set()
+      for k in setToArray(seenGlobals) { setAdd(activeG2 k) }
+      gActiveGlobals = activeG2
+      funcBodies = funcBodies + gCompileClass(stmt)
     } else {
+      /* 原生声明只影响 C 头部，不进入顶层动态主流程。 */
+      if stmt.type == "StructDef" || stmt.type == "EnumDef" || stmt.type == "CImport" || stmt.type == "CLink" || stmt.type == "ExternBlock" || stmt.type == "ExternFn" || stmt.type == "ExternInterfaceDef" { continue }
+      if stmt.type == "Assignment" || stmt.type == "LetDecl" {
+        setAdd(seenGlobals stmt.name)
+      }
       push(mainBodyStmts stmt)
     }
   }
+  /* 匿名函数定义要排在**调用它的用户函数体之前**（C 需要先看到定义）。 */
+  code = code + gAnonDefs + funcBodies
+  gAnonDefs = ""
 
   gParamVars = set()
+  /* 顶层主流程里，所有全局都是"可见全局"（写入即写全局）。 */
+  activeGMain = set()
+  for k in setToArray(globalVars) { setAdd(activeGMain k) }
+  gActiveGlobals = activeGMain
 
   mainLocalVars = set()
   gCollectVars(mainBodyStmts mainLocalVars)
@@ -3115,21 +6105,73 @@ fn compileToC(source subsystem basePath) {
       setAdd(gDeclaredVars k)
     }
   }
+  savedCurIntsM = gCurIntVars
+  gCurIntVars = set()
+  inferIntVarsScoped(mainBodyStmts gCurIntVars)
+  savedCharM = gCharVars
+  inferCharVarsScoped(mainBodyStmts)
+  /* 顶层 `let` 保持 SlValue（自举回归用例要求 `SlValue x`，也避免 i64 快路径改变语义）。 */
+  mainLetVars = set()
+  for stmt in ast.body {
+    if stmt.type == "LetDecl" { setAdd(mainLetVars stmt.name) }
+  }
+  keptMainInts = set()
+  for k in setToArray(gCurIntVars) {
+    if !setHas(mainLetVars k) { setAdd(keptMainInts k) }
+  }
+  gCurIntVars = keptMainInts
+
+  /* 顶层局部量的 cell（被顶层箭头/局部函数赋值的那些）。 */
+  gCellVars = set()
+  knownMain = set()
+  for k in setToArray(mainLocalVars) {
+    if !setHas(globalVars k) && !isCompilerGlobal(k) { setAdd(knownMain k) }
+  }
+  computeCellVars(mainBodyStmts knownMain)
 
   mainVarDecls = "  jmp_buf* _try_entry = sl_try_cur;\n"
   for k in setToArray(mainLocalVars) {
     if !setHas(globalVars k) {
-      if setHas(gIntVars k) {
-        mainVarDecls = mainVarDecls + "  long long " + k + ";\n"
+      if setHas(gCellVars k) {
+        mainVarDecls = mainVarDecls + "  SlValue " + gVarName(k) + " = sl_v_push(sl_v_arr_new(), sl_null());\n"
+      } else if setHas(gCurIntVars k) {
+        mainVarDecls = mainVarDecls + "  long long " + gVarName(k) + ";\n"
       } else {
-        mainVarDecls = mainVarDecls + "  SlValue " + k + ";\n"
+        /* 同函数体：局部量可能先被闭包捕获、后赋值。 */
+        mainVarDecls = mainVarDecls + "  SlValue " + gVarName(k) + " = sl_null();\n"
       }
     }
+  }
+
+  /* 顶层（main）里也可能声明局部具名函数：同样需要共享环境 `__fenv`。 */
+  savedLocalFnsM = gLocalFnNames
+  savedDefFnsM = gDefinedLocalFns
+  savedOuterFnsM = gOuterLocalFns
+  savedFenvM = gFenvActive
+  gLocalFnNames = set()
+  gDefinedLocalFns = set()
+  gOuterLocalFns = set()
+  mainFnNames = set()
+  gCollectLocalFnNames(mainBodyStmts mainFnNames)
+  for k in setToArray(mainFnNames) { setAdd(gLocalFnNames k) }
+  mainFenvN = len(setToArray(mainFnNames))
+  if mainFenvN > 0 {
+    mainVarDecls = mainVarDecls + "  SlValue __fenv = sl_box_map(({ SlMap* _fv = sl_map_new(" + toString(mainFenvN + 1) + "); _fv; }));\n"
+    gFenvActive = gFenvActive + 1
   }
 
   for s in mainBodyStmts {
     mainCode = mainCode + gCStmt(s 1)
   }
+  gLocalFnNames = savedLocalFnsM
+  gDefinedLocalFns = savedDefFnsM
+  gOuterLocalFns = savedOuterFnsM
+  gFenvActive = savedFenvM
+  gCurIntVars = savedCurIntsM
+  gCharVars = savedCharM
+
+  /* 匿名函数/箭头函数编出来的顶层函数（统一签名 + 捕获映射） */
+  code = code + gAnonDefs
 
   if subsystem == "windows" {
     code = code + "int sl_user_main(int argc, char** argv) {\n"

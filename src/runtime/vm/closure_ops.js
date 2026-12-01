@@ -84,11 +84,20 @@ function prepareCallCapturedVars(fn) {
     const hasCapturedLocals = Array.isArray(capturedLocals) && capturedLocals.length > 0;
     if (!hasCapturedLocals && !hasScopedNames) return src;
     const next = src ? { ...src } : Object.create(null);
-    if (capturedLocals.length === 1) {
-        const localName = capturedLocals[0];
+    /**
+     * **被内部闭包捕获的局部量需要"盒子"**：外层函数自己也通过 captured 读写
+     * 访问它们（编译期 `capturedLocals`），盒子不存在时 SET_CAPTURED 只能写进
+     * 调用帧的取值表，内部闭包构造时再拷贝一份值 —— 两边不再共享。
+     * 这里在进入函数时把每个 capturedLocal 的盒子准备好；已有盒子按
+     * call-scoped 语义复制一份（保持每次调用独立）。
+     */
+    for (let ci = 0; ci < capturedLocals.length; ci++) {
+        const localName = capturedLocals[ci];
         const box = next[localName];
         if (box && typeof box === 'object' && Object.prototype.hasOwnProperty.call(box, 'value')) {
             next[localName] = { value: box.value, scope: null };
+        } else {
+            next[localName] = { value: box, scope: null };
         }
     }
     for (let i = 0; i < scopedNames.length; i++) {
@@ -113,24 +122,51 @@ function resolveCallSharedCaptured(fn, callCapturedVars) {
     return fn.sharedCaptured || callCapturedVars || null;
 }
 
+function getCapturedLocalsMeta(fn) {
+    if (!fn || fn._noCapture) return null;
+    const funcRef = fn._funcRef || fn;
+    const capturedNames = funcRef?.capturedVars;
+    const capturedLocals = funcRef?.capturedLocals;
+    if (!Array.isArray(capturedNames) || capturedNames.length === 0) return null;
+    if (!Array.isArray(capturedLocals) || capturedLocals.length === 0) return null;
+    const cached = funcRef._capturedLocalsMeta;
+    if (cached && cached.capturedNamesRef === capturedNames) return cached;
+    const indexes = [];
+    const names = [];
+    for (let i = 0; i < capturedLocals.length; i++) {
+        const name = capturedLocals[i];
+        const idx = capturedNames.indexOf(name);
+        if (idx >= 0) {
+            indexes.push(idx);
+            names.push(name);
+        }
+    }
+    const meta = indexes.length > 0 ? { capturedNamesRef: capturedNames, indexes, names } : null;
+    funcRef._capturedLocalsMeta = meta;
+    return meta;
+}
+
 function resolveCallCvArr(fn, callCapturedVars, frameCache = null) {
     if (!fn || fn._noCapture) return null;
     const base = fn._cvArr;
     if (!Array.isArray(base) || base.length === 0) return base || null;
     if (!callCapturedVars || Array.isArray(callCapturedVars)) return base;
     const capturedNames = fn?._funcRef?.capturedVars;
-    if (
-        frameCache &&
-        frameCache.fn === fn &&
-        frameCache.callCapturedVars === callCapturedVars &&
-        frameCache.base === base &&
-        frameCache.noScoped === true &&
-        frameCache.capturedNamesRef === capturedNames
-    ) {
-        return base;
+    const localsMeta = getCapturedLocalsMeta(fn);
+    if (!localsMeta) {
+        if (
+            frameCache &&
+            frameCache.fn === fn &&
+            frameCache.callCapturedVars === callCapturedVars &&
+            frameCache.base === base &&
+            frameCache.noScoped === true &&
+            frameCache.capturedNamesRef === capturedNames
+        ) {
+            return base;
+        }
     }
     if (!Array.isArray(capturedNames) || capturedNames.length === 0) {
-        if (frameCache) {
+        if (frameCache && !localsMeta) {
             frameCache.fn = fn;
             frameCache.callCapturedVars = callCapturedVars;
             frameCache.base = base;
@@ -141,7 +177,8 @@ function resolveCallCvArr(fn, callCapturedVars, frameCache = null) {
         return base;
     }
     const scopedMeta = getCallScopedCapturedMeta(fn);
-    if (!scopedMeta || scopedMeta.indexes.length === 0) {
+    const hasScoped = !!(scopedMeta && scopedMeta.indexes.length > 0);
+    if (!hasScoped && !localsMeta) {
         if (frameCache) {
             frameCache.fn = fn;
             frameCache.callCapturedVars = callCapturedVars;
@@ -153,8 +190,8 @@ function resolveCallCvArr(fn, callCapturedVars, frameCache = null) {
         return base;
     }
     let cloned = null;
-    const scopedIndexes = scopedMeta.indexes;
-    const scopedNames = scopedMeta.names;
+    const scopedIndexes = scopedMeta ? scopedMeta.indexes : _EMPTY_SCOPED_CAPTURED_INDEXES;
+    const scopedNames = scopedMeta ? scopedMeta.names : _EMPTY_SCOPED_CAPTURED_NAMES;
     for (let i = 0; i < scopedIndexes.length; i++) {
         const idx = scopedIndexes[i];
         if (idx < 0 || idx >= base.length) continue;
@@ -163,6 +200,22 @@ function resolveCallCvArr(fn, callCapturedVars, frameCache = null) {
         if (box && typeof box === 'object' && Object.prototype.hasOwnProperty.call(box, 'value')) {
             if (!cloned) cloned = base.slice();
             cloned[idx] = box;
+        }
+    }
+    /**
+     * 函数自身「被内部闭包捕获的局部量」：本次调用由 `prepareCallCapturedVars`
+     * 新建了盒子（每次调用独立），必须替换掉闭包创建时的旧盒子，否则
+     * 内部闭包写、外层函数读会落到两个不同的盒子上（`make()` 返回 null）。
+     */
+    if (localsMeta) {
+        for (let i = 0; i < localsMeta.indexes.length; i++) {
+            const idx = localsMeta.indexes[i];
+            if (idx < 0 || idx >= base.length) continue;
+            const box = callCapturedVars[localsMeta.names[i]];
+            if (box && typeof box === 'object' && Object.prototype.hasOwnProperty.call(box, 'value')) {
+                if (!cloned) cloned = base.slice();
+                cloned[idx] = box;
+            }
         }
     }
     return cloned || base;
@@ -198,6 +251,7 @@ module.exports = {
     prepareCallCapturedVars,
     resolveCallSharedCaptured,
     getCallScopedCapturedMeta,
+    getCapturedLocalsMeta,
     resolveCallCvArr,
     getCallScopedCapturedNames,
     hasCallScopedCaptured,

@@ -1,0 +1,109 @@
+// SeedLang 实现的系列求和模式识别 —— Phase 4 任务 B 第十五刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的三个纯函数：
+//   _isSeriesSumFuncAstNode(node)           -> kind "sum_i"          acc = acc + i
+//   _isSeriesSquareFuncAstNode(node)        -> kind "sum_i2"         acc = acc + i*i
+//   _isSeriesSquareMinusFuncAstNode(node)   -> kind "sum_i2_minus_i" acc = (acc + i*i) - i
+//
+// 三者前 80% 完全相同（0 参校验 + 3 句 body + acc=0 + forC(i=0; i<p; i=i+1) +
+// return acc），只有循环体累加式的形状不同。用 kind 参数合成一个实现。
+//
+// 注入：isArr / isIdType / isNumValue（isNumValue(n, null) 表示只查类型不查具体值）
+// ⚠️ 分支内首次赋值的变量必须在函数顶层初始化，否则不会登记到外层 let。
+
+fn seriesUnwrapAssignSeed(stmt) {
+  if stmt == null { return null }
+  if stmt.type == "assign" { return stmt }
+  if stmt.type == "expr" && stmt.expr != null && stmt.expr.type == "assign" { return stmt.expr }
+  if stmt.type == "varDecl" && stmt.pattern != null && stmt.pattern.type == "id" && stmt.init != null {
+    return { type: "assign", left: stmt.pattern, right: stmt.init }
+  }
+  return null
+}
+
+fn isSeriesFuncSeed(node, kind, isArr, isIdType, isNumValue) {
+  // 先在顶层初始化所有后续赋值的变量。
+  p = null
+  body = null
+  s0 = null
+  loop = null
+  ret = null
+  s0Assign = null
+  acc = null
+  init = null
+  cond = null
+  upd = null
+  b0 = null
+  idx = null
+
+  if node == null || node.type != "function" { return false }
+  if !node.name || !isArr(node.params) || len(node.params) != 1 { return false }
+  p = node.params[0]
+  body = node.body
+  if !isArr(body) || len(body) != 3 { return false }
+
+  s0 = body[0]
+  loop = body[1]
+  ret = body[2]
+  s0Assign = seriesUnwrapAssignSeed(s0)
+  if s0Assign == null || s0Assign.left == null || !isIdType(s0Assign.left.type) { return false }
+  if !isNumValue(s0Assign.right, 0) { return false }
+  acc = s0Assign.left.name
+
+  if loop == null || loop.type != "forC" { return false }
+  if loop.init == null || loop.condition == null || loop.update == null { return false }
+  if !isArr(loop.body) || len(loop.body) != 1 { return false }
+
+  if loop.init.expr != null { init = loop.init.expr }
+  if loop.update.expr != null { upd = loop.update.expr }
+  cond = loop.condition
+  b0 = seriesUnwrapAssignSeed(loop.body[0])
+
+  if init == null || init.type != "assign" || init.left == null || !isIdType(init.left.type) { return false }
+  if !isNumValue(init.right, 0) { return false }
+  idx = init.left.name
+
+  if cond == null || cond.type != "binary" || cond.op != "<" { return false }
+  if cond.left == null || !isIdType(cond.left.type) || cond.left.name != idx { return false }
+  if cond.right == null || !isIdType(cond.right.type) || cond.right.name != p { return false }
+
+  if upd == null || upd.type != "assign" || upd.left == null || !isIdType(upd.left.type) { return false }
+  if upd.left.name != idx { return false }
+  if upd.right == null || upd.right.type != "binary" || upd.right.op != "+" { return false }
+  if upd.right.left == null || !isIdType(upd.right.left.type) || upd.right.left.name != idx { return false }
+  if !isNumValue(upd.right.right, 1) { return false }
+
+  if b0 == null || b0.type != "assign" || b0.left == null || !isIdType(b0.left.type) { return false }
+  if b0.left.name != acc { return false }
+  if b0.right == null || b0.right.type != "binary" { return false }
+
+  if kind == "sum" {
+    if b0.right.op != "+" { return false }
+    if b0.right.left == null || !isIdType(b0.right.left.type) || b0.right.left.name != acc { return false }
+    if b0.right.right == null || !isIdType(b0.right.right.type) || b0.right.right.name != idx { return false }
+  } else if kind == "square" {
+    if b0.right.op != "+" { return false }
+    if b0.right.left == null || !isIdType(b0.right.left.type) || b0.right.left.name != acc { return false }
+    if !isSquareOfSeed(b0.right.right, idx, isIdType) { return false }
+  } else if kind == "squareMinus" {
+    if b0.right.op != "-" { return false }
+    if b0.right.right == null || !isIdType(b0.right.right.type) || b0.right.right.name != idx { return false }
+    left = b0.right.left
+    if left == null || left.type != "binary" || left.op != "+" { return false }
+    if left.left == null || !isIdType(left.left.type) || left.left.name != acc { return false }
+    if !isSquareOfSeed(left.right, idx, isIdType) { return false }
+  } else {
+    return false
+  }
+
+  if ret == null || ret.type != "return" || ret.value == null { return false }
+  if !isIdType(ret.value.type) || ret.value.name != acc { return false }
+  return true
+}
+
+fn isSquareOfSeed(n, idx, isIdType) {
+  if n == null || n.type != "binary" || n.op != "*" { return false }
+  if n.left == null || n.right == null { return false }
+  if !isIdType(n.left.type) || !isIdType(n.right.type) { return false }
+  return n.left.name == idx && n.right.name == idx
+}

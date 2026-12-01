@@ -1,0 +1,31 @@
+// SeedLang 实现的变量槽位分配 —— Phase 4 任务 B 第五刀
+//
+// 语义基准：src/runtime/vm/compiler.js:5001-5004 的 Compiler.var()：
+//   if (!hasOwnProperty(vars, name)) {
+//     vars[name] = (idx !== undefined) ? idx : varCount++;
+//   }
+//   return vars[name];
+//
+// 这个函数的难点是**两个可变状态**：vars 对象（引用，可直接改）和 varCount
+// （number 按值传参，JS 版 ++ 无法回传）。所以种子函数返回
+//   { value: 槽位号, varCount: 更新后的计数器 }
+// 由桥接层/Compiler.var() 把 varCount 写回 this.varCount。
+//
+// hasOwnProperty 也用宿主注入的函数参数，避免 CLC 把形参对象上的方法调用
+// 编成未定义的 sl_unknown（全语料符号扫描实测会拦）。
+
+fn varSeed(vars, hasOwn, name, idx, varCount) {
+  v = 0
+  if !hasOwn(vars, name) {
+    if idx != undefined {
+      v = idx
+    } else {
+      v = varCount
+      varCount = varCount + 1
+    }
+    vars[name] = v
+  } else {
+    v = vars[name]
+  }
+  return { value: v, varCount: varCount }
+}

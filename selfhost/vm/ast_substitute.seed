@@ -1,0 +1,40 @@
+// SeedLang 实现的 AST 参数替换 —— Phase 4 任务 B 第六刀（AST 遍历层第一刀）
+//
+// 语义基准：src/runtime/vm/compiler.js:1353-1382 的 Compiler.substituteParams()：
+//   数组 -> 逐元素递归；非对象原样返回；
+//   id/identifier/Identifier 且 paramMap[name] 为真 -> 返回映射值；
+//   其余节点 -> 浅拷贝后对所有"对象型"字段递归替换。
+//
+// 这是第一个深入 AST 树内部的自举块。泛型原语（Array.isArray / typeof object /
+// Object.keys）由宿主注入函数参数，因为：
+//   - SeedLang 的 __type__ 把数组单列为 'array'，而 JS 的 typeof [] === 'object'；
+//   - CLC 运行时没有 sl_keys，直接写 keys() 会被全语料符号扫描拦下。
+// 遍历顺序用 Object.keys 的原顺序，保证生成节点字段顺序与 JS 版一致。
+
+fn substituteSeed(node, paramMap, isArr, isObj, keysOf) {
+  if isArr(node) {
+    out = []
+    for i in range(0, len(node)) {
+      push(out, substituteSeed(node[i], paramMap, isArr, isObj, keysOf))
+    }
+    return out
+  }
+
+  if node == null || !isObj(node) { return node }
+
+  t = node.type
+  if t == "id" || t == "identifier" || t == "Identifier" {
+    if paramMap[node.name] { return paramMap[node.name] }
+  }
+
+  result = { ...node }
+  ks = keysOf(result)
+  for i in range(0, len(ks)) {
+    k = ks[i]
+    v = result[k]
+    if v != null && isObj(v) {
+      result[k] = substituteSeed(v, paramMap, isArr, isObj, keysOf)
+    }
+  }
+  return result
+}

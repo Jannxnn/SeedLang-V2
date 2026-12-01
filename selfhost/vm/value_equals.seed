@@ -1,0 +1,29 @@
+// Phase 4 任务 C 第一刀：core 层的值相等语义（`value_ops.seedEquals`）。
+//
+// 为什么只挑这一个：core 层不是方法集合，而是「runFull 巨型 switch + 一堆纯逻辑模块」。
+// `tools/probe-core-modules.js` 量过 65 个导出函数（317 语料），35 个可达，但：
+//   - 最热的 `frame_limits.ensureOperandHeadroom`（950 万次）只有 3 行，且在最热路径上，
+//     搬过去只会多一层 ABI 开销；
+//   - `closure_ops.resolveCallCvArr`（789K 次）73 行全是 `_cvArr` / `frameCache` /
+//     `hasOwnProperty` 的宿主对象记账，搬过去是一串回调；
+//   - `value_ops.normalizeNumericOperand`（135 万次）用正则 + `charCodeAt`，
+//     而 SeedLang 没有 `charCodeAt`、`toNumber("a")` 返回 0 而不是 NaN，
+//     无法保证非 ASCII 场景逐例一致。
+//
+// `seedEquals` 是唯一一个**语义可证对齐**的：SeedLang 的 `==` 除 null/undefined
+// 松散相等外等同 `===`，而松散那一步的最终结果与下面的 nullish 分支一致
+// （见 `tools/verify-vm-core-seed.js` 的 900 对穷举矩阵）。
+//
+// 语义（注意这不是 JS 的 `==`）：nullish 互等，且 nullish 与 false 相等。
+
+fn seedEqualsSeed(a: value, b: value): boolean {
+  // 数值/字符串/布尔走 ===；null 与 undefined 在这一步就会相等（SeedLang 特例），
+  // 与 JS 原版「先 === 再 nullish 双检」的最终结果相同。
+  if a == b { return true }
+
+  aNullish = a == null
+  bNullish = b == null
+  if aNullish && bNullish { return true }
+  if (aNullish && b == false) || (bNullish && a == false) { return true }
+  return false
+}

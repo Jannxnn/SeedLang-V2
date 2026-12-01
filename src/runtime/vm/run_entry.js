@@ -1,6 +1,7 @@
 'use strict';
 
 const { HARDENED_ARRAY_MARK, hardenArrayObject } = require('./runtime_safety');
+const { maybeInstall } = require('./clc_jit');
 
 function run(bc) {
     try {
@@ -80,6 +81,23 @@ function run(bc) {
         this._outputCache = null;
         this._jitFastPath = null;
         this._initConsts = null;
+        /**
+         * 换程序时清空 loop-JIT 缓存。
+         *
+         * 缓存键是**字节码偏移**（run_fast 的 `cacheKey = ip - 4`、
+         * `_precompileLoops` 的 `cacheKey = ip`），只在「同一份字节码」内唯一。
+         * 不清空的话，同一 VM 依次执行两个不同程序时，第二条程序会复用上一条
+         * 程序同偏移处的循环函数——实测 method 程序之后跑 ctor 程序静默得到
+         * 19900（正确 19999900000）。
+         *
+         * 重复执行**同一**程序走上面的 `bc === this._lastBc` 分支，不受影响。
+         */
+        this._loopJitCache = null;
+        /**
+         * for-in 融合循环缓存（run_fast 的 JUMP_FALSE 处构建），键同为字节码偏移，
+         * 换程序时必须一起清空，否则会复用上一条程序同偏移处的循环函数。
+         */
+        this._forInJitCache = null;
         this._globalValsDirty = true;
         
         const varsLen = bc.vars.length;
@@ -144,6 +162,8 @@ function run(bc) {
             this._outputCache = null;
             this._globalValsDirty = false;
         }
+        // 函数级 CLC-JIT 需要在全局槽填充后安装 hook，并强制走 run_fast 调用点。
+        maybeInstall(this);
         this.locals = this._emptyLocals;
         this._frameTop = 0;
         this.stack = this._stackBuf;
@@ -181,9 +201,13 @@ function run(bc) {
             return this._cachedResult;
         }
         this._precompileLoops(bc);
-        if (!this._jitFastPath && this._loopJitCache) {
-            this._buildJitFastPath(bc);
-        }
+        // 整程序 JIT 暂停启用（2026-11-18）：safeNewFunction 变参修复使其首次真正可运行，
+        // 但其算术发射未保留 runFast 的运行时检查（实测 `x = 1 / 0` 被静默算成 Infinity，
+        // 丢失 division error 语义），语义保真度未经测试。热循环由 loop-JIT
+        //（case 95/96/61 的 _loopJitCache）覆盖；恢复本层前需先补三后端语义对照测试。
+        // if (!this._jitFastPath && this._loopJitCache) {
+        //     this._buildJitFastPath(bc);
+        // }
         let runResult;
         runResult = this.runFast(bc);
         if (!runResult?.success) {

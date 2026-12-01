@@ -1,0 +1,31 @@
+// SeedLang 实现的类型判定 builtins —— VM 自举（Phase 4，任务 A）
+//
+// 语义基准：src/runtime/vm/builtins/collection.js:312-320：
+//   isNumber(v)  = typeof v === 'number' && !isNaN(v)
+//   isString(v)  = typeof v === 'string'
+//   isBoolean(v) = typeof v === 'boolean'
+//   isNaN(v)     = Number.isNaN(v)   ← 不是全局 isNaN，字符串一律 false
+//
+// 编译器把 type(v) 编成 __type__(v)（array/map/set/null 单列，其余 typeof），
+// 所以 type(v) == "number" 与 JS 的 typeof 判定逐例一致。
+// 严格语义的写法是 type(v) == "number" && isNaN(v)：全局 isNaN 会先做
+// Number() 强制转换（isNaN("abc") 为 true），类型闸门把它挡掉，与
+// Number.isNaN("abc") === false 一致。CLC 路径不能写 Number.isNaN（会生成
+// 未定义的 sl_unknown），所以种子统一用这条等价式。
+
+fn isNumberSeed(v) {
+  if type(v) != "number" { return false }
+  return !isNaN(v)
+}
+
+fn isNaNSeed(v) {
+  return type(v) == "number" && isNaN(v)
+}
+
+fn isStringSeed(v) {
+  return type(v) == "string"
+}
+
+fn isBooleanSeed(v) {
+  return type(v) == "boolean"
+}

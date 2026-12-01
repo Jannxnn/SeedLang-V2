@@ -1,0 +1,126 @@
+// SeedLang 实现的函数局部变量收集 —— Phase 4 任务 B 第八刀
+//
+// 语义基准：src/runtime/vm/compiler.js:2254-2345 的 Compiler._collectLocalVars()。
+// 这是 AST 层第一块**有宿主状态依赖**的函数：globalVars / globals 顺序 / locals /
+// funcASTs / _containsIdentifier 都由宿主谓词注入，种子负责遍历与登记逻辑。
+//
+// 注入的 8 个函数参数（顺序见 compiler.js 的转发）：
+//   isArr, isObj, keysOf, hasIn,
+//   hasVisibleGlobal, existsInOuterScopes, isKnownFunctionName, containsIdentifier
+//
+// 输出：更新后的 localCount（localScope 是对象，原地改写，与 JS 版一致）。
+// function/lambda 节点登记名字后立即返回，不递归进函数体——JS 版如此。
+
+fn declName(node, isObj) {
+  t = node.type
+  if t == "varDecl" {
+    p = node.pattern
+    if p == null { return null }
+    if isObj(p) {
+      if p.name != undefined { return p.name }
+      return p
+    }
+    return p
+  }
+  return node.name
+}
+
+fn shouldLocal(name, rhs, existsInOuterScopes, hasVisibleGlobal, isKnownFunctionName, containsIdentifier) {
+  if existsInOuterScopes(name) { return false }
+  if hasVisibleGlobal(name) {
+    if isKnownFunctionName(name) && !containsIdentifier(rhs, name) { return true }
+    return false
+  }
+  return true
+}
+
+fn collectSeed(node, localScope, localCount, isArr, isObj, keysOf, hasIn, hasVisibleGlobal, existsInOuterScopes, isKnownFunctionName, containsIdentifier) {
+  // CLC 证据锚点：这四个形参只被转发给 shouldLocal，没有直接调用时
+  // CLC 推成 long long，实参/签名类型不匹配。死代码分支无运行时副作用。
+  if false {
+    existsInOuterScopes("")
+    hasVisibleGlobal("")
+    isKnownFunctionName("")
+    containsIdentifier(null, "")
+  }
+  if node == null || !isObj(node) { return localCount }
+
+  t = node.type
+  registered = false
+
+  if t == "varDecl" || t == "VarDecl" || t == "LetDecl" {
+    name = declName(node, isObj)
+    if type(name) == "string" && name != "" && !hasIn(localScope, name) {
+      localScope[name] = localCount
+      localCount = localCount + 1
+    }
+    registered = true
+  }
+
+  if !registered && t == "Action" && node.action == "expr" && node.target != null && isObj(node.target) && node.target.type == "Assignment" {
+    target = node.target
+    name = null
+    if target.target != null && isObj(target.target) { name = target.target.name }
+    rhs = null
+    if target.value { rhs = target.value }
+    if rhs == null && target.right { rhs = target.right }
+    if type(name) == "string" && name != "" && !hasIn(localScope, name) {
+      if shouldLocal(name, rhs, existsInOuterScopes, hasVisibleGlobal, isKnownFunctionName, containsIdentifier) {
+        localScope[name] = localCount
+        localCount = localCount + 1
+      }
+    }
+    registered = true
+  }
+
+  if !registered && t == "expr" && node.expr != null && isObj(node.expr) && node.expr.type == "assign" {
+    e = node.expr
+    name = null
+    if e.left != null && isObj(e.left) { name = e.left.name }
+    rhs = e.right
+    if type(name) == "string" && name != "" && !hasIn(localScope, name) {
+      if shouldLocal(name, rhs, existsInOuterScopes, hasVisibleGlobal, isKnownFunctionName, containsIdentifier) {
+        localScope[name] = localCount
+        localCount = localCount + 1
+      }
+    }
+    registered = true
+  }
+
+  if !registered && t == "assign" {
+    name = null
+    if node.left != null && isObj(node.left) { name = node.left.name }
+    rhs = node.right
+    if type(name) == "string" && name != "" && !hasIn(localScope, name) {
+      if shouldLocal(name, rhs, existsInOuterScopes, hasVisibleGlobal, isKnownFunctionName, containsIdentifier) {
+        localScope[name] = localCount
+        localCount = localCount + 1
+      }
+    }
+    registered = true
+  }
+
+  if !registered && (t == "function" || t == "FunctionDef" || t == "lambda") {
+    name = node.name
+    if type(name) == "string" && name != "" && name != "anonymous" && !hasIn(localScope, name) {
+      localScope[name] = localCount
+      localCount = localCount + 1
+    }
+    return localCount
+  }
+
+  ks = keysOf(node)
+  for i in range(0, len(ks)) {
+    k = ks[i]
+    if k == "type" { continue }
+    v = node[k]
+    if isArr(v) {
+      for j in range(0, len(v)) {
+        localCount = collectSeed(v[j], localScope, localCount, isArr, isObj, keysOf, hasIn, hasVisibleGlobal, existsInOuterScopes, isKnownFunctionName, containsIdentifier)
+      }
+    } else if v != null && isObj(v) {
+      localCount = collectSeed(v, localScope, localCount, isArr, isObj, keysOf, hasIn, hasVisibleGlobal, existsInOuterScopes, isKnownFunctionName, containsIdentifier)
+    }
+  }
+  return localCount
+}

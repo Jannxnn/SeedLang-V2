@@ -1,0 +1,49 @@
+// Phase 4 任务 B 第二十五刀：expr() 的 and/or 短路代码生成。
+//
+// 这是 expr() 里第一块真正搬走的**代码生成**逻辑。选它的理由：
+//   - 12 行纯控制流（emit + POP + patch），没有 findLocal / globalVars /
+//     currentFuncConst 这类宿主作用域状态——而 expr() 剩下的 550 行几乎全是作用域分派。
+//   - 必然可达：任何 `a && b` / `a || b` 都走这里。
+//
+// 驱动式 ABI（与 stmt_if.seed 同型）：种子管控制流，宿主注入 6 个能力。
+// 三条硬约束照旧：不传带方法的宿主对象、每个形参只用一种 arity、只被转发的闭包
+// 形参要放 `if false { ... }` 证据锚点。
+//
+// emit 的 arity 拆成两个形参（emit1 / emit2）：`emit(OP.POP)` 与
+// `emit(OP.JUMP_FALSE_PEEK, 0)` 混用同一个形参会让 CLC 生成
+// SlClosure / SlClosure2 互转，编译失败。
+
+fn shortCircuitSeed(kind: string, left: map, right: map,
+                    exprFn, emit1, emit2, patchFn, codeLen, op) {  // CLC 证据锚点：这些形参只被转发/间接使用，没有直接调用点会被推成 long long。
+  // 死代码分支仍参与类型推断，运行时零副作用。
+  if false { exprFn(left) }
+  if false { emit1(0) }
+  if false { emit2(0, 0) }
+  if false { patchFn(0, 0) }
+  if false { codeLen() }
+
+  opJF = int(op[0])
+  opJ = int(op[1])
+  opPop = int(op[2])
+
+  if kind == "and" {
+    // 左值留在栈上；假时直接跳过去（JUMP_FALSE_PEEK 不弹栈），真时才 POP 再算右边。
+    // 注意 JUMP_FALSE_PEEK 是**两字节**指令（操作码 + 偏移占位），必须用 emit2；
+    // 用 emit1 只会压操作码，随后 patch 会踩掉紧跟的 POP。
+    exprFn(left)
+    falseJump = emit2(opJF, 0)
+    emit1(opPop)
+    exprFn(right)
+    patchFn(falseJump, codeLen() - falseJump - 2)
+    return
+  }
+
+  // or：左值真时跳到末尾（保留左值），假时才 POP 再算右边。
+  exprFn(left)
+  falseJump = emit2(opJF, 0)
+  skipJump = emit2(opJ, 0)
+  patchFn(falseJump, codeLen() - falseJump - 2)
+  emit1(opPop)
+  exprFn(right)
+  patchFn(skipJump, codeLen() - skipJump - 2)
+}

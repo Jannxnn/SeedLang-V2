@@ -13,9 +13,26 @@ const { consumeExecutionBudget, consumeExecutionBudgetBatch } = require('./execu
 const { _decodeAmpCompressedString } = require('./amp');
 const { isClassicFibFuncRef: _isClassicFibFuncRef, canUseFastFib: _canUseFastFib, tryFastBuiltinUnaryCall: _tryFastBuiltinUnaryCall, hydrateBuiltinGlobals: _hydrateBuiltinGlobals, NO_FAST_BUILTIN: _NO_FAST_BUILTIN } = require('./fast_builtin_ops');
 const { createCoroutineFromClosure: _createCoroutineFromClosure, isFiberClosure: _isFiberClosure, createCoroutineFromMethod: _createCoroutineFromMethod } = require('../../../dist/core/coroutine.js');
+const { promiseMethod: _promiseMethod } = require('./promise_ops');
 
 const { MAX_FRAME_DEPTH, MAX_OPERAND_STACK_SLOTS, enforceAggregateCount, enforceAggregateMerge } = require('./frame_limits');
 const _EXEC_BUDGET_TIME_SLICE = 4096;
+const _NO_NATIVE_METHOD = Symbol('seed.noNativeMethod');
+
+/**
+ * 简单方法体的原生编译快速通道（与 run_fast 的 CALL 分支同源）。
+ * 返回 `_NO_NATIVE_METHOD` 表示未命中，调用方继续走解释路径——不能用 null 表示未命中，
+ * 因为方法本身合法返回值就可能是 null。
+ */
+function _tryNativeSimpleMethod(vm, fn, args) {
+    if (vm._executionGuardEnabled) return _NO_NATIVE_METHOD;
+    const method = fn && fn.method;
+    if (!method || method.fiber || method.isStatic || !fn.instance) return _NO_NATIVE_METHOD;
+    if (typeof vm._compileSimpleMethod !== 'function') return _NO_NATIVE_METHOD;
+    const native = vm._compileSimpleMethod(method);
+    if (!native) return _NO_NATIVE_METHOD;
+    return native(fn.instance, ...(args || []));
+}
 function _runFullStackOverflow(vm, sp, fp, ip, frameTop, stack, vmLocals, vmCapturedVars, vmSharedCaptured) {
     vm._sp = sp; vm._fp = fp; vm.ip = ip; vm._frameTop = frameTop;
     vm.stack = stack; vm.locals = vmLocals; vm.capturedVars = vmCapturedVars; vm.sharedCaptured = vmSharedCaptured;
@@ -67,7 +84,7 @@ function runFull(bc) {
         vmCallScopedMetaClosure = r.vmCallScopedMetaClosure;
         vmCallScopedMeta = r.vmCallScopedMeta;
         jit = r.jit; jitEnabled = r.jitEnabled; execBudget = r.execBudget;
-        debugTrace = [];
+        debugTrace = (this._debugger && this._debugger.isEnabled()) || process.env.SEED_VM_TRACE === '1' ? [] : null;
         isSameBc = true;
         this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured;
         this.code = code; this.consts = consts; this.vars = vars;
@@ -159,27 +176,35 @@ function runFull(bc) {
     jit = this.jit;
     jitEnabled = jit?.enabled;
     execBudget = this._createExecutionBudget();
-    debugTrace = [];
+    debugTrace = (this._debugger && this._debugger.isEnabled()) || process.env.SEED_VM_TRACE === '1' ? [] : null;
     }
     
+    const profilerOn = !!(this._profiler && this._profiler.isEnabled());
+    const debuggerOn = !!(this._debugger && this._debugger.isEnabled());
+    const collectTrace = debugTrace !== null;
     while (true) {
-        const budgetError = this._consumeExecutionBudget(execBudget);
-        if (budgetError) {
-            this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop;
-            this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured;
-            return { success: false, error: budgetError, output: this.output };
+        // 预算检查内联：execBudget 为 null（executionGuard 关闭，CLI 默认）时零成本
+        if (execBudget) {
+            const budgetError = this._consumeExecutionBudget(execBudget);
+            if (budgetError) {
+                this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop;
+                this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured;
+                return { success: false, error: budgetError, output: this.output };
+            }
         }
         if (sp > MAX_OPERAND_STACK_SLOTS || fp >= MAX_OPERAND_STACK_SLOTS) {
             return _runFullOperandOverflow(this, sp, fp, ip, frameTop, stack, vmLocals, vmCapturedVars, vmSharedCaptured);
         }
         const op = code[ip++];
-        if (debugTrace && debugTrace.length < 200) {
+        // debugTrace 仅在显式开启时收集（此前每个 op 白白构建模板字符串——
+        // 只被罕见错误诊断路径消费）
+        if (collectTrace && debugTrace.length < 200) {
             debugTrace.push(`${code?.length ?? -1}@${ip - 1}:${op}`);
         }
-        if (this._profiler && this._profiler.isEnabled()) {
+        if (profilerOn) {
             this._profiler.recordOpcode(op, ip - 1);
         }
-        if (this._debugger && this._debugger.isEnabled() && this._debugger.shouldPause(ip - 1)) {
+        if (debuggerOn && this._debugger.shouldPause(ip - 1)) {
             this._sp = sp; this._fp = fp; this.ip = ip; this._frameTop = frameTop;
             this.stack = stack; this.locals = vmLocals; this.capturedVars = vmCapturedVars; this.sharedCaptured = vmSharedCaptured;
             this.code = code; this.consts = consts; this.vars = vars;
@@ -240,6 +265,8 @@ function runFull(bc) {
                 case OP.SUB_NUM_SET_GLOBAL: { const b = stack[--sp]; const a = stack[--sp]; ip++; const gi = code[ip++]; if (typeof gi === 'number') globalVals[gi] = a - b; break; }
                 case OP.MUL_NUM_SET_GLOBAL: { const b = normalizeNumericOperand(stack[--sp]); const a = normalizeNumericOperand(stack[--sp]); ip++; const gi = code[ip++]; if (typeof gi === 'number') globalVals[gi] = a * b; break; }
                 case OP.LOOP_LT_GLOBAL: { const gi = code[ip++]; const ci = code[ip++]; const offset = code[ip++]; if (!(globalVals[gi] < consts[ci])) ip += offset; break; }
+                case OP.LOOP_LT_GLOBAL2: { const gi = code[ip++]; const gj = code[ip++]; const offset = code[ip++]; if (!(globalVals[gi] < globalVals[gj])) ip += offset; break; }
+                case OP.LOOP_LT_LOCAL2: { const li = code[ip++]; const lj = code[ip++]; const offset = code[ip++]; if (!(stack[fp + li] < stack[fp + lj])) ip += offset; break; }
                 case OP.LOOP_INC_GLOBAL: {
                     const idxGi = code[ip++], targetGi = code[ip++], ci = code[ip++], offset = code[ip++];
                     if (globalVals[idxGi] < consts[ci]) {
@@ -1085,7 +1112,7 @@ function runFull(bc) {
                             const handler = tryStack[tryStack.length - 1];
                             if (handler.catchIp !== null && !handler.used) {
                                 handler.used = true;
-                                stack[sp++] = 'division error';
+                                stack[sp++] = 'Division by zero';
                                 ip = handler.catchIp;
                                 break;
                             }
@@ -1100,13 +1127,36 @@ function runFull(bc) {
                     this.locals = vmLocals;
                     this.capturedVars = vmCapturedVars;
                     this.sharedCaptured = vmSharedCaptured;
-                    return { success: false, error: 'division error', output: this.output };
+                    return { success: false, error: 'Division by zero', output: this.output };
                 }
                 stack[sp++] = a / b; 
                 break; 
             }
             case OP.MOD: { 
                 const b = normalizeNumericOperand(stack[--sp]), a = normalizeNumericOperand(stack[--sp]);
+                if (b === 0) {
+                    if (tryStack.length) {
+                        while (tryStack.length > 0) {
+                            const handler = tryStack[tryStack.length - 1];
+                            if (handler.catchIp !== null && !handler.used) {
+                                handler.used = true;
+                                stack[sp++] = 'Division by zero';
+                                ip = handler.catchIp;
+                                break;
+                            }
+                            tryStack.pop();
+                        }
+                        if (tryStack.length > 0) break;
+                    }
+                    this._sp = sp;
+                    this._fp = fp;
+                    this.ip = ip;
+                    this._frameTop = frameTop;
+                    this.locals = vmLocals;
+                    this.capturedVars = vmCapturedVars;
+                    this.sharedCaptured = vmSharedCaptured;
+                    return { success: false, error: 'Division by zero', output: this.output };
+                }
                 stack[sp++] = a % b; 
                 break; 
             }
@@ -1216,6 +1266,15 @@ function runFull(bc) {
             }
             case OP.GET: {
                 const k = stack[--sp], o = stack[--sp];
+                if (typeof Promise !== 'undefined' && o instanceof Promise) {
+                    if (k === 'then' || k === 'catch') {
+                        stack[sp++] = (args) => _promiseMethod(this, o, k, args);
+                    } else {
+                        const pv = o[k];
+                        stack[sp++] = typeof pv === 'function' ? (args) => pv.call(o, ...args) : (pv !== undefined ? pv : null);
+                    }
+                    break;
+                }
                 if (o?._type === 'coroutine' && o._values && typeof k === 'number') {
                     const v = o._values[k];
                     stack[sp++] = v !== undefined ? v : null;
@@ -1234,7 +1293,7 @@ function runFull(bc) {
                 if (o && o._type === undefined && typeof k === 'number') {
                     let v = o[k];
                     if (v === undefined) v = o[String(k)];
-                    if (typeof v === 'function') stack[sp++] = (args) => v.call(o, args);
+                    if (typeof v === 'function') stack[sp++] = (args) => v.call(o, ...args);
                     else stack[sp++] = v !== undefined ? v : null;
                     break;
                 }
@@ -1258,7 +1317,7 @@ function runFull(bc) {
                     if (typeof k === 'number') {
                         stack[sp++] = v !== undefined ? v : null;
                     } else if (typeof v === 'function') {
-                        stack[sp++] = (args) => v.call(o, args);
+                        stack[sp++] = (args) => v.call(o, ...args);
                     } else {
                         stack[sp++] = v !== undefined ? v : null;
                     }
@@ -1268,7 +1327,7 @@ function runFull(bc) {
                 } else if (o._type === undefined) {
                     const v = o[k];
                     if (typeof v === 'function') {
-                        stack[sp++] = (args) => v.call(o, args);
+                        stack[sp++] = (args) => v.call(o, ...args);
                     } else {
                         stack[sp++] = v !== undefined ? v : null;
                     }
@@ -1306,7 +1365,7 @@ function runFull(bc) {
                 } else {
                     const v = o[k];
                     if (typeof v === 'function') {
-                        stack[sp++] = (args) => v.call(o, args);
+                        stack[sp++] = (args) => v.call(o, ...args);
                     } else {
                         stack[sp++] = v !== undefined ? v : null;
                     }
@@ -1316,6 +1375,15 @@ function runFull(bc) {
             case OP.GET_CONST: {
                 const k = consts[code[ip++]];
                 const o = stack[--sp];
+                if (typeof Promise !== 'undefined' && o instanceof Promise) {
+                    if (k === 'then' || k === 'catch') {
+                        stack[sp++] = (args) => _promiseMethod(this, o, k, args);
+                    } else {
+                        const pv = o[k];
+                        stack[sp++] = typeof pv === 'function' ? (args) => pv.call(o, ...args) : (pv !== undefined ? pv : null);
+                    }
+                    break;
+                }
                 if (Array.isArray(o) && typeof k === 'number') {
                     const v = o[k];
                     stack[sp++] = v !== undefined ? v : null;
@@ -1329,7 +1397,7 @@ function runFull(bc) {
                 if (o && o._type === undefined && typeof k === 'number') {
                     let v = o[k];
                     if (v === undefined) v = o[String(k)];
-                    if (typeof v === 'function') stack[sp++] = (args) => v.call(o, args);
+                    if (typeof v === 'function') stack[sp++] = (args) => v.call(o, ...args);
                     else stack[sp++] = v !== undefined ? v : null;
                     break;
                 }
@@ -1344,7 +1412,7 @@ function runFull(bc) {
                     if (typeof k === 'number') {
                         stack[sp++] = v !== undefined ? v : null;
                     } else if (typeof v === 'function') {
-                        stack[sp++] = (args) => v.call(o, args);
+                        stack[sp++] = (args) => v.call(o, ...args);
                     } else {
                         stack[sp++] = v !== undefined ? v : null;
                     }
@@ -1354,7 +1422,7 @@ function runFull(bc) {
                 } else if (o._type === undefined) {
                     const v = o[k];
                     if (typeof v === 'function') {
-                        stack[sp++] = (args) => v.call(o, args);
+                        stack[sp++] = (args) => v.call(o, ...args);
                     } else {
                         stack[sp++] = v !== undefined ? v : null;
                     }
@@ -1398,7 +1466,7 @@ function runFull(bc) {
                 } else {
                     const v = o[k];
                     if (typeof v === 'function') {
-                        stack[sp++] = (args) => v.call(o, args);
+                        stack[sp++] = (args) => v.call(o, ...args);
                     } else {
                         stack[sp++] = v !== undefined ? v : null;
                     }
@@ -1918,6 +1986,8 @@ function runFull(bc) {
                     } else if (fn?._type === 'method') {
                         const method = fn.method;
                         const methodName = fn.methodName || 'unknown';
+                        const nativeMethodResult = _tryNativeSimpleMethod(this, fn, args);
+                        if (nativeMethodResult !== _NO_NATIVE_METHOD) { stack[sp++] = nativeMethodResult; break; }
                         this._lastMethodBranch = `runFast:callGC:${methodName}`;
                         this.callStack.push({ name: methodName, line: this.lineMap[ip] || 0 });
                         const savedCode = this.code;
@@ -2417,6 +2487,8 @@ function runFull(bc) {
                     } else if (fn?._type === 'method') {
                         const method = fn.method;
                         const methodName = fn.methodName || 'unknown';
+                        const nativeMethodResult = _tryNativeSimpleMethod(this, fn, args);
+                        if (nativeMethodResult !== _NO_NATIVE_METHOD) { stack[sp++] = nativeMethodResult; break; }
                         this._lastMethodBranch = `runFull:call:${methodName}`;
                         this.callStack.push({ name: methodName, line: this.lineMap[ip] || 0 });
                         const savedCode = this.code;
@@ -2755,6 +2827,8 @@ function runFull(bc) {
                         const method = fn.method;
                         const methodName = fn.methodName || 'unknown';
                         const isStaticMethod = fn.isStatic === true || method.isStatic === true;
+                        const nativeMethodResult = _tryNativeSimpleMethod(this, fn, args);
+                        if (nativeMethodResult !== _NO_NATIVE_METHOD) { stack[sp++] = nativeMethodResult; break; }
                         this.callStack.push({ name: methodName, line: this.lineMap[ip] || 0 });
                         
                         const savedCode = this.code;
@@ -3200,9 +3274,29 @@ function runFull(bc) {
                         captured = {};
                         if (hasLocalScopes) {
                             const scope = vmLocals[0];
+                            const curCapturedLocals = vmCurrentClosure?._funcRef?.capturedLocals;
                             for (const varName in scope) {
                                 const idx = scope[varName];
                                 if (idx !== undefined) {
+                                    const isCurCapturedLocal = Array.isArray(curCapturedLocals)
+                                        && curCapturedLocals.indexOf(varName) >= 0;
+                                    /**
+                                     * 当前函数自己"被内部闭包捕获的局部量"：值以盒子为准，
+                                     * 栈槽可能是 undefined（读写都走了 captured），
+                                     * 必须直接把盒子交给新闭包，不能跳过、也不能用栈槽覆盖。
+                                     */
+                                    if (isCurCapturedLocal && vmCapturedVars && !Array.isArray(vmCapturedVars)) {
+                                        const inheritedBox = vmCapturedVars[varName];
+                                        if (inheritedBox && typeof inheritedBox === 'object'
+                                            && Object.prototype.hasOwnProperty.call(inheritedBox, 'value')) {
+                                            vmCapturedVars[varName] = inheritedBox;
+                                            if (!vmSharedCaptured) vmSharedCaptured = {};
+                                            vmSharedCaptured[varName] = inheritedBox;
+                                            captured[varName] = inheritedBox;
+                                            capturedCount++;
+                                            continue;
+                                        }
+                                    }
                                     const val = stack[fp + idx];
                                     if (val !== undefined) {
                                         let box = null;
@@ -4219,7 +4313,10 @@ function runFull(bc) {
                 }
                 if (typeof idx === 'number') {
                     if (Array.isArray(arr) || typeof arr === 'string') {
-                        stack[sp - 1] = arr[idx] ?? null;
+                        /** 负索引回溯，与解释器 `effectiveIndex` 一致（见 execute_op_inline.js 同处）。 */
+                        let _ni = idx;
+                        if (_ni < 0) _ni += arr.length;
+                        stack[sp - 1] = (_ni >= 0 ? arr[_ni] : undefined) ?? null;
                         break;
                     }
                     if (arr && arr._type === undefined) {
@@ -4317,7 +4414,7 @@ function runFull(bc) {
                     if (debugTrace) this._lastSmallTrace = debugTrace.join(' ');
                     const inlineFrames = this.frames ? this.frames.length : 0;
                     const f0CodeLen = fr.codes[0] ? fr.codes[0].length : -1;
-                    return { success: false, error: `Unexpected end of bytecode stream (fn=${fnName}, ip=${ip}, codeLen=${code?.length ?? -1}, frameTop=${frameTop}, inlineFrames=${inlineFrames}, f0CodeLen=${f0CodeLen}, f0Simple=${frSimple[0]}, lastSwitch=${this._lastCodeSwitch || 'none'}, f0Push=${this._lastFrame0Push || 'none'}, f0Pop=${this._lastFrame0Pop || 'none'}, callPush27=${this._lastCallPush27 || 'none'}, traceTail=${debugTrace.slice(-20).join(' ')})`, output: this.output };
+                    return { success: false, error: `Unexpected end of bytecode stream (fn=${fnName}, ip=${ip}, codeLen=${code?.length ?? -1}, frameTop=${frameTop}, inlineFrames=${inlineFrames}, f0CodeLen=${f0CodeLen}, f0Simple=${frSimple[0]}, lastSwitch=${this._lastCodeSwitch || 'none'}, f0Push=${this._lastFrame0Push || 'none'}, f0Pop=${this._lastFrame0Pop || 'none'}, callPush27=${this._lastCallPush27 || 'none'}, traceTail=${(debugTrace || []).slice(-20).join(' ')})`, output: this.output };
                 }
                 this._sp = sp;
                 this._fp = fp;

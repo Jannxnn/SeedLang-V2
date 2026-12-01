@@ -1,0 +1,54 @@
+// SeedLang 实现的循环体控制语句检测 —— Phase 4 任务 B 第十八刀
+//
+// 语义基准：src/runtime/vm/compiler.js 的 Compiler._containsLoopControlStmt(stmts)。
+//
+// 判据：把 whileStmt 的短循环前提从 LOOP_LT 快路径降级为三段式，字节码直接不同。
+// 只有满足「body 里没有 break/continue」才能用融合指令，所以这个谓词一错，
+// 生成的循环就是错的（continue 语义会被吞掉）。
+//
+// 为什么它能自举：纯 AST 遍历，只读节点、返回布尔，不碰 code/consts/作用域。
+//
+// ⚠️ 必须用 `found` 标志而不是 `return true`：
+//   SeedLang 把 for 体包成 __forIn_N 辅助函数，在循环体里 `return true`
+//   只退出辅助函数，外层仍继续遍历（更糟的是在部分路径上吞掉后面的检查）。
+//   这和第十四刀的 fib 判定是同一个坑。
+
+/**
+ * @param stmts  语句数组（可为 null / 非数组，此时返回 false）
+ * @param self   递归回调（宿主注入 this._containsLoopControlStmt），
+ *               避免种子代码里用 this.
+ */
+fn hasLoopControlSeed(stmts, self, isArr) {
+  // 循环体里赋值的变量必须先在函数顶层初始化，否则 SeedLang 编译器不会
+  // 把它登记到外层 let，递归调用会覆盖这个隐式全局变量。
+  found = false
+  s = null
+  t = null
+  i = 0
+  one = null
+
+  if !isArr(stmts) { return false }
+
+  i = 0
+  while i < len(stmts) {
+    s = stmts[i]
+    i = i + 1
+    if s == null { continue }
+    t = s.type
+    if t == "Break" || t == "break" || t == "Continue" || t == "continue" {
+      found = true
+      continue
+    }
+    // 四处嵌套：then / else / body / alternate。
+    // 注意 alternate 在原实现里被包成 [s.alternate] 再递归，
+    // 这里保持同样口径（单元素数组），不要图省事直接递归对象。
+    if self(s.then) { found = true }
+    if self(s.else) { found = true }
+    if self(s.body) { found = true }
+    if s.alternate {
+      one = [s.alternate]
+      if self(one) { found = true }
+    }
+  }
+  return found
+}

@@ -1,0 +1,56 @@
+// SeedLang 实现的数值转换 builtins —— VM 自举（Phase 4，任务 A）
+//
+// 语义基准：
+//   collection.js:312  toNumber(v) = parseFloat(v) || 0
+//   collection.js:335  int(v)      = parseInt(v) || 0
+//   collection.js:336  float(v)    = parseFloat(v) || 0
+//   collection.js:338  num(v)      = parseFloat(v) || 0
+//   collection.js:321  number(v)   = 数字原样返回（含 NaN），字符串 parseFloat||0，其余 0
+//   collection.js:329  bool(v)     = null/undefined/0/""/false/空数组 -> false，其余 true
+//   data.js:58-59      toInt/toFloat = parseInt/parseFloat || 0
+//
+// ⚠️ 口径：`parseFloat(x) || 0` 而不是 `Number(x) || 0`。
+//   "12px" -> 12（Number 会给 NaN）、"" -> 0、Infinity 保留 Infinity。
+//   SeedLang 的 || 编译成 JS 短路 ||，NaN 自然归 0，无需手写 isNaN 分支。
+// ⚠️ number() 的 NaN 必须原样返回：类型判定优先于数值归一。
+
+fn toNumberSeed(v) {
+  return parseFloat(v) || 0
+}
+
+fn intSeed(v) {
+  return parseInt(v) || 0
+}
+
+fn floatSeed(v) {
+  return parseFloat(v) || 0
+}
+
+fn numSeed(v) {
+  return parseFloat(v) || 0
+}
+
+fn toIntSeed(v) {
+  return parseInt(v) || 0
+}
+
+fn toFloatSeed(v) {
+  return parseFloat(v) || 0
+}
+
+fn numberSeed(v) {
+  t = type(v)
+  if t == "number" { return v }
+  if t == "string" { return parseFloat(v) || 0 }
+  return 0.0
+}
+
+fn boolSeed(v) {
+  t = type(v)
+  if t == "null" { return false }
+  if t == "number" && v == 0 { return false }
+  if t == "string" && v == "" { return false }
+  if t == "boolean" && v == false { return false }
+  if t == "array" && len(v) == 0 { return false }
+  return true
+}

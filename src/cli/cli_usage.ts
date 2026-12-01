@@ -36,18 +36,35 @@ Run Options:
 Output Options:
   --output, -o   Specify output file
   --ast          Output AST (Abstract Syntax Tree)
+  --ast-db       Persist the AST into a SQLite file (e.g. --ast-db .seedlang_ast.db)
   --tokens       Output lexer tokens
-  --format       Format code output
+  --format       Format code output (line-based; add --ast for AST-normalized output without comments)
   --lint        Run code linting
   --stats       Show code statistics
 
 Dev Tools:
   --watch, -w    Watch file changes and re-run
   --compile, -c  Compile to JavaScript
+  --js-cache     With --compile: cache generated JS and per-function snippets in a SQLite file (e.g. --js-cache .seedlang_ast.db)
   --minify       Minify output
   --source-map   Write <out>.js.map (line-clamped .seed mapping; disables --minify when both are set)
   --no-memo      Disable auto-memoization optimization
   --compile-c    Compile to C (native via clang/gcc)
+  --compile-cu   Compile to CUDA .cu (GPU backend; needs nvcc to build the result).
+                 Same codegen as --compile-c, then a CUDA rewrite pass: read-only
+                 globals become __constant__, globals written by device functions
+                 become per-thread state, and the per-pixel work becomes a
+                 __global__ kernel (one thread per pixel). See --cu-kernel.
+  --cu-precision With compile-cu: float (default) | double.
+                 Consumer GeForce runs FP64 at 1/64 of FP32 — double costs ~4x.
+  --cu-kernel    With compile-cu: name of the seed function to run once per pixel,
+                 e.g. --cu-kernel=pixel for "fn pixel(x, y) { ... }". The function
+                 must take (x, y) and assign the three output globals (see --cu-out).
+                 Without it, the backend auto-detects main's per-pixel while-loop.
+  --cu-out       With compile-cu: the three globals holding R,G,B (default ri,gi,bi).
+  --cu-window    With compile-cu: generate a Win32 window host that renders every
+                 frame to a GDI framebuffer (ESC quits) instead of writing one PPM.
+  --clc-cache    With compile-c: cache generated C in a SQLite file (e.g. --clc-cache .seedlang_ast.db)
   --subsystem    With compile-c: windows | console (windows: win32.pollEvents / perfMillis / present / setPixel / width / height)
   (Win32: SEED_WIN32_AUTOCLOSE=1 exits after ~300ms; non-TTY compile-c run sets it automatically)
   --parallel     Emit OpenMP parallel loops where safe (compile-c)
