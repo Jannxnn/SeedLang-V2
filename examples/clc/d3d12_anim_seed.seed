@@ -1,0 +1,1495 @@
+﻿// M6 第九步：语言级 COM 驱动 D3D12 —— 轨道相机动画 + 多帧输出。
+//
+// 在第八步（法线 + 方向光）基础上：
+//   1. 共 4 帧，第 f 帧相机绕 Y 轴 15*f 度环绕原点，eye=(3.2*sin,1.2,3.2*cos)
+//   2. 两个立方体模型固定（rot_y ±30 + 平移 x=±1.2），每帧重算 view/mvp
+//   3. 每帧独立 512 字节 UPLOAD CBV（两槽 0/256）+ 独立 CommandAllocator/CommandList
+//   4. 描述符堆 = 1 SRV + 8 CBV（2 对象 x 4 帧）= 9，CBV 槽 = 1 + f*2 + obj
+//   5. 4 条 list 预录制后一次 ExecuteCommandLists(4)，回读到 4*65536 字节缓冲
+//   6. 每帧写一个 BMP：d3d12_anim_seed_<f>.bmp
+//
+// 生成/运行：
+//   node dist/cli.js examples/clc/d3d12_anim_seed.seed --compile-c
+//
+// 与 C 参考实现逐字节对拍：
+//   node tools/clc-d3d12-anim-acceptance.js
+c_link "d3d12" "d3dcompiler"
+c_import "cn_io.h"
+
+// ---------------------------------------------------------------- C 布局
+struct Guid {
+  Data1: u32
+  Data2: u16
+  Data3: u16
+  Data4: [u8; 8]
+}
+
+struct CpuHandle {
+  ptr: u64
+}
+
+struct GpuHandle {
+  ptr: u64
+}
+
+struct CommandQueueDesc {
+  Type: i32
+  Priority: i32
+  Flags: i32
+  NodeMask: u32
+}
+
+struct HeapProperties {
+  Type: i32
+  CPUPageProperty: i32
+  MemoryPoolPreference: i32
+  CreationNodeMask: u32
+  VisibleNodeMask: u32
+}
+
+struct SampleDesc {
+  Count: u32
+  Quality: u32
+}
+
+struct ResourceDesc {
+  Dimension: i32
+  Alignment: u64
+  Width: u64
+  Height: u32
+  DepthOrArraySize: u16
+  MipLevels: u16
+  Format: i32
+  SampleDesc: SampleDesc
+  Layout: i32
+  Flags: i32
+}
+
+struct DescriptorHeapDesc {
+  Type: i32
+  NumDescriptors: u32
+  Flags: i32
+  NodeMask: u32
+}
+
+struct ResourceTransition {
+  pResource: *void
+  subresource: u32
+  stateBefore: u32
+  stateAfter: u32
+}
+
+struct ResourceBarrierUnion {
+  Transition: ResourceTransition
+}
+
+struct ResourceBarrier {
+  Type: i32
+  Flags: i32
+  u: ResourceBarrierUnion
+}
+
+struct SubresourceFootprint {
+  Format: i32
+  Width: u32
+  Height: u32
+  Depth: u32
+  RowPitch: u32
+}
+
+struct PlacedFootprint {
+  Offset: u64
+  Footprint: SubresourceFootprint
+}
+
+struct TextureCopyUnion {
+  PlacedFootprint: PlacedFootprint
+  SubresourceIndex: u32
+}
+
+struct TextureCopyLocation {
+  pResource: *void
+  Type: i32
+  u: TextureCopyUnion
+}
+
+// 根签名（一个 32BIT_CONSTANTS 参数）。D3D12_ROOT_PARAMETER 里 union 占 16 字节
+// （最大成员 DescriptorTable 带指针），用 pad 显式补齐，保证 ShaderVisibility 在 24。
+struct RootConstants {
+  ShaderRegister: u32
+  RegisterSpace: u32
+  Num32BitValues: u32
+}
+
+struct RootParameterUnion {
+  Constants: RootConstants
+  pad0: u32
+}
+
+struct RootParameter {
+  ParameterType: i32
+  pad0: u32
+  u: RootParameterUnion
+  ShaderVisibility: i32
+  pad1: u32
+}
+
+// 根签名：UINT + 指针 + UINT + 指针 + 枚举。
+struct RootSignatureDesc {
+  NumParameters: u32
+  pParameters: *void
+  NumStaticSamplers: u32
+  pStaticSamplers: *void
+  Flags: i32
+}
+
+struct ShaderBytecode {
+  pShaderBytecode: *void
+  BytecodeLength: u64
+}
+
+struct StreamOutputDesc {
+  pSODeclaration: *void
+  NumEntries: u32
+  pBufferStrides: *void
+  NumStrides: u32
+  RasterizedStream: u32
+}
+
+struct RenderTargetBlendDesc {
+  BlendEnable: i32
+  LogicOpEnable: i32
+  SrcBlend: i32
+  DestBlend: i32
+  BlendOp: i32
+  SrcBlendAlpha: i32
+  DestBlendAlpha: i32
+  BlendOpAlpha: i32
+  LogicOp: i32
+  RenderTargetWriteMask: u8
+}
+
+struct BlendDesc {
+  AlphaToCoverageEnable: i32
+  IndependentBlendEnable: i32
+  RenderTarget: [RenderTargetBlendDesc; 8]
+}
+
+struct RasterizerDesc {
+  FillMode: i32
+  CullMode: i32
+  FrontCounterClockwise: i32
+  DepthBias: i32
+  DepthBiasClamp: f32
+  SlopeScaledDepthBias: f32
+  DepthClipEnable: i32
+  MultisampleEnable: i32
+  AntialiasedLineEnable: i32
+  ForcedSampleCount: u32
+  ConservativeRaster: i32
+}
+
+struct DepthStencilOpDesc {
+  StencilFailOp: i32
+  StencilDepthFailOp: i32
+  StencilPassOp: i32
+  StencilFunc: i32
+}
+
+struct DepthStencilDesc {
+  DepthEnable: i32
+  DepthWriteMask: i32
+  DepthFunc: i32
+  StencilEnable: i32
+  StencilReadMask: u8
+  StencilWriteMask: u8
+  FrontFace: DepthStencilOpDesc
+  BackFace: DepthStencilOpDesc
+}
+
+struct InputElementDesc {
+  SemanticName: *void
+  SemanticIndex: u32
+  Format: i32
+  InputSlot: u32
+  AlignedByteOffset: u32
+  InputSlotClass: i32
+  InstanceDataStepRate: u32
+}
+
+struct InputLayoutDesc {
+  pInputElementDescs: *void
+  NumElements: u32
+}
+
+struct CachedPipelineState {
+  pCachedBlob: *void
+  CachedBlobSizeInBytes: u64
+}
+
+// 字段顺序/类型与 d3d12.h 的 D3D12_GRAPHICS_PIPELINE_STATE_DESC 完全一致。
+struct GraphicsPipelineStateDesc {
+  pRootSignature: *void
+  VS: ShaderBytecode
+  PS: ShaderBytecode
+  DS: ShaderBytecode
+  HS: ShaderBytecode
+  GS: ShaderBytecode
+  StreamOutput: StreamOutputDesc
+  BlendState: BlendDesc
+  SampleMask: u32
+  RasterizerState: RasterizerDesc
+  DepthStencilState: DepthStencilDesc
+  InputLayout: InputLayoutDesc
+  IBStripCutValue: i32
+  PrimitiveTopologyType: i32
+  NumRenderTargets: u32
+  RTVFormats: [i32; 8]
+  DSVFormat: i32
+  SampleDesc: SampleDesc
+  NodeMask: u32
+  CachedPSO: CachedPipelineState
+  Flags: i32
+}
+
+struct Viewport {
+  TopLeftX: f32
+  TopLeftY: f32
+  Width: f32
+  Height: f32
+  MinDepth: f32
+  MaxDepth: f32
+}
+
+struct Rect {
+  left: i32
+  top: i32
+  right: i32
+  bottom: i32
+}
+
+struct VertexBufferView {
+  BufferLocation: u64
+  SizeInBytes: u32
+  StrideInBytes: u32
+}
+
+struct IndexBufferView {
+  BufferLocation: u64
+  SizeInBytes: u32
+  Format: i32
+}
+
+// ---------------------------------------------------------------- 描述符 / 采样器 / SRV 布局
+// sizeof(D3D12_DESCRIPTOR_RANGE) = 20
+struct DescriptorRange {
+  RangeType: i32
+  NumDescriptors: u32
+  BaseShaderRegister: u32
+  RegisterSpace: u32
+  OffsetInDescriptorsFromTableStart: u32
+}
+
+// D3D12_ROOT_DESCRIPTOR_TABLE = { UINT NumDescriptorRanges; const D3D12_DESCRIPTOR_RANGE* pDescriptorRanges; }
+// 因指针 8 字节对齐，pad0 补到偏移 8，总长 16。
+struct RootDescriptorTable {
+  NumDescriptorRanges: u32
+  pad0: u32
+  pDescriptorRanges: *void
+}
+
+// 与 RootParameter 同尺寸（32）、同 ShaderVisibility 偏移（24）的“常量参数”视图。
+// D3D12_ROOT_PARAMETER 的 union 区在偏移 8（16 字节），用两种视图分别写入。
+struct RootParameterConstants {
+  ParameterType: i32
+  pad0: u32
+  ShaderRegister: u32
+  RegisterSpace: u32
+  Num32BitValues: u32
+  pad2: u32
+  ShaderVisibility: i32
+  pad3: u32
+}
+
+struct RootParameterTable {
+  ParameterType: i32
+  pad0: u32
+  DescriptorTable: RootDescriptorTable
+  ShaderVisibility: i32
+  pad1: u32
+}
+
+// sizeof(D3D12_STATIC_SAMPLER_DESC) = 52
+struct StaticSamplerDesc {
+  Filter: i32
+  AddressU: i32
+  AddressV: i32
+  AddressW: i32
+  MipLODBias: f32
+  MaxAnisotropy: u32
+  ComparisonFunc: i32
+  BorderColor: i32
+  MinLOD: f32
+  MaxLOD: f32
+  ShaderRegister: u32
+  RegisterSpace: u32
+  ShaderVisibility: i32
+}
+
+// D3D12_TEX2D_SRV = { MostDetailedMip, MipLevels, PlaneSlice, ResourceMinLODClamp } = 16
+struct Tex2DSrv {
+  MostDetailedMip: u32
+  MipLevels: u32
+  PlaneSlice: u32
+  ResourceMinLODClamp: f32
+}
+
+// sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) = 40：Format@0 ViewDimension@4 4Comp@8 pad@12
+// union@16（最大 24 字节）。Texture2D 视图占 16，补 8 字节到 union 大小。
+struct ShaderResourceViewDesc {
+  Format: i32
+  ViewDimension: i32
+  Shader4ComponentMapping: u32
+  pad0: u32
+  Texture2D: Tex2DSrv
+  pad1: u32
+  pad2: u32
+}
+
+// D3D12_CONSTANT_BUFFER_VIEW_DESC = { D3D12_GPU_VIRTUAL_ADDRESS BufferLocation; UINT SizeInBytes; }
+// 因 8 字节对齐，SizeInBytes 在偏移 8，末尾补齐到 16。
+struct ConstantBufferViewDesc {
+  BufferLocation: u64
+  SizeInBytes: u32
+  pad0: u32
+}
+
+// ---------------------------------------------------------------- 接口（vtable 顺序必须与 d3d12.h 完全一致）
+extern interface IUnknown {
+  fn QueryInterface(riid: *Guid out: **void): i32
+  fn AddRef(): u32
+  fn Release(): u32
+}
+
+extern interface ID3D12Object : IUnknown {
+  fn GetPrivateData(guid: *Guid dataSize: *u32 data: *void): i32
+  fn SetPrivateData(guid: *Guid dataSize: u32 data: *void): i32
+  fn SetPrivateDataInterface(guid: *Guid data: *void): i32
+  fn SetName(name: *u16): i32
+}
+
+// 槽位：GetNodeCount 7，CreateCommandQueue 8，CreateCommandAllocator 9，
+// CreateGraphicsPipelineState 10，CreateCommandList 12，CreateDescriptorHeap 14，
+// GetDescriptorHandleIncrementSize 15，CreateRootSignature 16，
+// CreateRenderTargetView 20，CreateCommittedResource 27，CreateFence 36。
+extern interface ID3D12Device : ID3D12Object {
+  fn GetNodeCount(): u32
+  fn CreateCommandQueue(desc: *CommandQueueDesc riid: *Guid out: **void): i32
+  fn CreateCommandAllocator(listType: i32 riid: *Guid out: **void): i32
+  fn CreateGraphicsPipelineState(desc: *GraphicsPipelineStateDesc riid: *Guid out: **void): i32
+  fn CreateComputePipelineState()
+  fn CreateCommandList(nodeMask: u32 listType: i32 allocator: *void pso: *void riid: *Guid out: **void): i32
+  fn CheckFeatureSupport()
+  fn CreateDescriptorHeap(desc: *DescriptorHeapDesc riid: *Guid out: **void): i32
+  fn GetDescriptorHandleIncrementSize(heapType: i32): u32
+  fn CreateRootSignature(nodeMask: u32 blob: *void blobSize: u64 riid: *Guid out: **void): i32
+  fn CreateConstantBufferView(desc: *void handle: CpuHandle)
+  fn CreateShaderResourceView(resource: *void desc: *void handle: CpuHandle)
+  fn CreateUnorderedAccessView()
+  fn CreateRenderTargetView(resource: *void desc: *void handle: CpuHandle)
+  fn CreateDepthStencilView(resource: *void desc: *void handle: CpuHandle)
+  fn CreateSampler()
+  fn CopyDescriptors()
+  fn CopyDescriptorsSimple()
+  fn GetResourceAllocationInfo()
+  fn GetCustomHeapProperties()
+  fn CreateCommittedResource(heapProps: *HeapProperties heapFlags: i32 desc: *ResourceDesc initialState: i32 clearValue: *void riid: *Guid out: **void): i32
+  fn CreateHeap()
+  fn CreatePlacedResource()
+  fn CreateReservedResource()
+  fn CreateSharedHandle()
+  fn OpenSharedHandle()
+  fn OpenSharedHandleByName()
+  fn MakeResident()
+  fn Evict()
+  fn CreateFence(initialValue: u64 flags: i32 riid: *Guid out: **void): i32
+}
+
+// 槽位：GetDevice 7，ExecuteCommandLists 10，Signal 14。
+extern interface ID3D12CommandQueue : ID3D12Object {
+  fn GetDevice(riid: *Guid out: **void): i32
+  fn UpdateTileMappings()
+  fn CopyTileMappings()
+  fn ExecuteCommandLists(count: u32 lists: **void)
+  fn SetMarker()
+  fn BeginEvent()
+  fn EndEvent()
+  fn Signal(fence: *void value: u64): i32
+  fn Wait()
+  fn GetTimestampFrequency()
+  fn GetClockCalibration()
+  fn GetDesc()
+}
+
+// 槽位：GetDevice 7，Reset 8。
+extern interface ID3D12CommandAllocator : ID3D12Object {
+  fn GetDevice(riid: *Guid out: **void): i32
+  fn Reset(): i32
+}
+
+// 槽位：GetDevice 7，GetType 8。
+extern interface ID3D12CommandList : ID3D12Object {
+  fn GetDevice(riid: *Guid out: **void): i32
+  fn GetType(): i32
+}
+
+// 槽位（基类占 0..8）：Close 9，DrawInstanced 12，CopyTextureRegion 16，
+// IASetPrimitiveTopology 20，RSSetViewports 21，RSSetScissorRects 22，
+// SetPipelineState 25，ResourceBarrier 26，SetGraphicsRootSignature 30，
+// IASetVertexBuffers 44，OMSetRenderTargets 46，ClearRenderTargetView 48。
+extern interface ID3D12GraphicsCommandList : ID3D12CommandList {
+  fn Close(): i32
+  fn Reset()
+  fn ClearState()
+  fn DrawInstanced(vertexCount: u32 instanceCount: u32 startVertex: u32 startInstance: u32)
+  fn DrawIndexedInstanced(indexCount: u32 instanceCount: u32 startIndex: u32 baseVertex: i32 startInstance: u32)
+  fn Dispatch()
+  fn CopyBufferRegion()
+  fn CopyTextureRegion(dst: *TextureCopyLocation dstX: u32 dstY: u32 dstZ: u32 src: *TextureCopyLocation srcBox: *void)
+  fn CopyResource(dst: *void src: *void)
+  fn CopyTiles()
+  fn ResolveSubresource()
+  fn IASetPrimitiveTopology(topology: i32)
+  fn RSSetViewports(count: u32 viewports: *void)
+  fn RSSetScissorRects(count: u32 rects: *void)
+  fn OMSetBlendFactor()
+  fn OMSetStencilRef()
+  fn SetPipelineState(pso: *void)
+  fn ResourceBarrier(count: u32 barriers: *void)
+  fn ExecuteBundle()
+  fn SetDescriptorHeaps(count: u32 heaps: **void)
+  fn SetComputeRootSignature()
+  fn SetGraphicsRootSignature(root: *void)
+  fn SetComputeRootDescriptorTable()
+  fn SetGraphicsRootDescriptorTable(rootParamIndex: u32 baseDescriptor: GpuHandle)
+  fn SetComputeRoot32BitConstant()
+  fn SetGraphicsRoot32BitConstant()
+  fn SetComputeRoot32BitConstants()
+  fn SetGraphicsRoot32BitConstants(rootParamIndex: u32 count: u32 data: *void offset: u32)
+  fn SetComputeRootConstantBufferView()
+  fn SetGraphicsRootConstantBufferView()
+  fn SetComputeRootShaderResourceView()
+  fn SetGraphicsRootShaderResourceView()
+  fn SetComputeRootUnorderedAccessView()
+  fn SetGraphicsRootUnorderedAccessView()
+  fn IASetIndexBuffer(view: *void format: i32)
+  fn IASetVertexBuffers(startSlot: u32 count: u32 views: *void)
+  fn SOSetTargets()
+  fn OMSetRenderTargets(count: u32 rtvHandles: *void singleRange: i32 dsv: *void)
+  fn ClearDepthStencilView(dsv: CpuHandle flags: u32 depth: f32 stencil: u8 rectCount: u32 rects: *void)
+  fn ClearRenderTargetView(rtv: CpuHandle color: *f32 rectCount: u32 rects: *void)
+}
+
+// 槽位：GetDevice 7，GetDesc 8，GetCPUDescriptorHandleForHeapStart 9，
+// GetGPUDescriptorHandleForHeapStart 10。
+extern interface ID3D12DescriptorHeap : ID3D12Object {
+  fn GetDevice(riid: *Guid out: **void): i32
+  fn GetDesc()
+  fn GetCPUDescriptorHandleForHeapStart(out: *CpuHandle): *CpuHandle
+  fn GetGPUDescriptorHandleForHeapStart(out: *GpuHandle): *GpuHandle
+}
+
+// 槽位：GetDevice 7，GetCompletedValue 8。
+extern interface ID3D12Fence : ID3D12Object {
+  fn GetDevice(riid: *Guid out: **void): i32
+  fn GetCompletedValue(): u64
+  fn SetEventOnCompletion()
+  fn Signal()
+}
+
+// 槽位：GetDevice 7，Map 8，Unmap 9，GetDesc 10，GetGPUVirtualAddress 11。
+// 注意：MinGW 的 d3d12.h 在 Unmap 与 GetGPUVirtualAddress 之间还有 GetDesc，
+// 少写这个槽位会让 GetGPUVirtualAddress 调到 GetDesc 上（拿回垃圾地址）。
+extern interface ID3D12Resource : ID3D12Object {
+  fn GetDevice(riid: *Guid out: **void): i32
+  fn Map(subResource: u32 readRange: *void data: **void): i32
+  fn Unmap(subResource: u32 writtenRange: *void)
+  fn GetDesc()
+  fn GetGPUVirtualAddress(): u64
+}
+
+// ID3DBlob（d3dcompiler 的输出）：槽位 3 GetBufferPointer，4 GetBufferSize。
+extern interface ID3DBlob : IUnknown {
+  fn GetBufferPointer(): *void
+  fn GetBufferSize(): u64
+}
+
+extern "C" {
+  fn D3D12CreateDevice(adapter: *void level: i32 riid: *Guid out: **void): i32
+  fn D3D12SerializeRootSignature(desc: *void version: i32 blob: **void errorBlob: **void): i32
+  fn D3DCompile(src: *void size: u64 name: *void defines: *void include: *void entry: *void target: *void flags1: u32 flags2: u32 code: **void errors: **void): i32
+  fn sl_cn_write_file(path: *void data: *void bytes: u32): i64
+  fn sl_cn_strlen(s: *void): i64
+  fn sl_cn_f32_bits_sum(p: *void n: i32): i64
+  fn sl_cn_unbuffer()
+  // <math.h> 已由生成代码包含；float 版本与 sl_gpu_rt.c 的 sqrtf/tanf/cosf/sinf 一致。
+  fn sqrtf(x: f32): f32
+  fn tanf(x: f32): f32
+  fn cosf(x: f32): f32
+  fn sinf(x: f32): f32
+}
+
+// ---------------------------------------------------------------- IID
+fn iid_device(): Guid {
+  return Guid { Data1: 0x189819f1 Data2: 0x1db6 Data3: 0x4b57 Data4: [0xbe 0x54 0x18 0x21 0x33 0x9b 0x85 0xf7] }
+}
+
+fn iid_queue(): Guid {
+  return Guid { Data1: 0x0ec870a6 Data2: 0x5d7e Data3: 0x4c22 Data4: [0x8c 0xfc 0x5b 0xaa 0xe0 0x76 0x16 0xed] }
+}
+
+fn iid_allocator(): Guid {
+  return Guid { Data1: 0x6102dee4 Data2: 0xaf59 Data3: 0x4b09 Data4: [0xb9 0x99 0xb4 0x4d 0x73 0xf0 0x9b 0x24] }
+}
+
+fn iid_graphics_list(): Guid {
+  return Guid { Data1: 0x5b160d0f Data2: 0xac1b Data3: 0x4185 Data4: [0x8b 0xa8 0xb3 0xae 0x42 0xa5 0xa4 0x55] }
+}
+
+fn iid_heap(): Guid {
+  return Guid { Data1: 0x8efb471d Data2: 0x616c Data3: 0x4f49 Data4: [0x90 0xf7 0x12 0x7b 0xb7 0x63 0xfa 0x51] }
+}
+
+fn iid_resource(): Guid {
+  return Guid { Data1: 0x696442be Data2: 0xa72e Data3: 0x4059 Data4: [0xbc 0x79 0x5b 0x5c 0x98 0x04 0x0f 0xad] }
+}
+
+fn iid_fence(): Guid {
+  return Guid { Data1: 0x0a753dcf Data2: 0xc4d8 Data3: 0x4b91 Data4: [0xad 0xf6 0xbe 0x5a 0x60 0xd9 0x5a 0x76] }
+}
+
+fn iid_root_signature(): Guid {
+  return Guid { Data1: 0xc54a6b66 Data2: 0x72df Data3: 0x4ee8 Data4: [0x8b 0xe5 0xa9 0x46 0xa1 0x42 0x92 0x14] }
+}
+
+fn iid_pipeline_state(): Guid {
+  return Guid { Data1: 0x765a30f3 Data2: 0xf624 Data3: 0x4c6f Data4: [0xa8 0x28 0xac 0xe9 0x48 0x62 0x24 0x45] }
+}
+
+// ---------------------------------------------------------------- mat4（与 sl_gpu_rt.c 同约定）
+// 行主序 + 行向量，`mul(p, M)`；平移在 m[12..14]。这些函数逐条对齐
+// tools/clc/sl_gpu_rt.c 的 sl_gpu_mat4_mul / sl_gpu_look_at / sl_gpu_persp。
+fn mat4_mul(out: *f32 a: *f32 b: *f32) {
+  let r: i32 = 0
+  while r < 4 {
+    let c: i32 = 0
+    while c < 4 {
+      let s: f32 = 0.0
+      let k: i32 = 0
+      while k < 4 {
+        s = s + a[r * 4 + k] * b[k * 4 + c]
+        k = k + 1
+      }
+      out[r * 4 + c] = s
+      c = c + 1
+    }
+    r = r + 1
+  }
+}
+
+fn mat4_look_at(m: *f32 ex: f32 ey: f32 ez: f32 ax: f32 ay: f32 az: f32) {
+  let fx: f32 = ax - ex
+  let fy: f32 = ay - ey
+  let fz: f32 = az - ez
+  let fl: f32 = sqrtf(fx * fx + fy * fy + fz * fz)
+  if fl < 0.000001 {
+    fl = 1.0
+    fz = 1.0
+  }
+  fx = fx / fl
+  fy = fy / fl
+  fz = fz / fl
+  let rx: f32 = fz
+  let ry: f32 = 0.0
+  let rz: f32 = 0.0 - fx
+  let rl: f32 = sqrtf(rx * rx + rz * rz)
+  if rl < 0.000001 {
+    rx = 1.0
+    rz = 0.0
+    rl = 1.0
+  }
+  rx = rx / rl
+  rz = rz / rl
+  let ux: f32 = fy * rz - fz * ry
+  let uy: f32 = fz * rx - fx * rz
+  let uz: f32 = fx * ry - fy * rx
+  m[0] = rx
+  m[1] = ux
+  m[2] = fx
+  m[3] = 0.0
+  m[4] = ry
+  m[5] = uy
+  m[6] = fy
+  m[7] = 0.0
+  m[8] = rz
+  m[9] = uz
+  m[10] = fz
+  m[11] = 0.0
+  m[12] = 0.0 - (rx * ex + ry * ey + rz * ez)
+  m[13] = 0.0 - (ux * ex + uy * ey + uz * ez)
+  m[14] = 0.0 - (fx * ex + fy * ey + fz * ez)
+  m[15] = 1.0
+}
+
+fn mat4_persp(m: *f32 fovDeg: f32 aspect: f32 zn: f32 zf: f32) {
+  let f: f32 = 1.0 / tanf(fovDeg * 3.14159265 / 360.0)
+  let i: i32 = 0
+  while i < 16 {
+    m[i] = 0.0
+    i = i + 1
+  }
+  m[0] = f / aspect
+  m[5] = f
+  m[10] = zf / (zf - zn)
+  m[11] = 1.0
+  m[14] = (0.0 - zn) * zf / (zf - zn)
+}
+
+fn mat4_rot_y(m: *f32 deg: f32) {
+  let r: f32 = deg * 3.14159265 / 180.0
+  let c: f32 = cosf(r)
+  let s: f32 = sinf(r)
+  m[0] = c
+  m[1] = 0.0
+  m[2] = 0.0 - s
+  m[3] = 0.0
+  m[4] = 0.0
+  m[5] = 1.0
+  m[6] = 0.0
+  m[7] = 0.0
+  m[8] = s
+  m[9] = 0.0
+  m[10] = c
+  m[11] = 0.0
+  m[12] = 0.0
+  m[13] = 0.0
+  m[14] = 0.0
+  m[15] = 1.0
+}
+
+// ---------------------------------------------------------------- BMP（32bpp，BGRA，自底向上）
+fn put8(p: *u8 off: i32 v: i32) {
+  p[off] = v as u8
+}
+
+fn put16(p: *u8 off: i32 v: i32) {
+  p[off] = v as u8
+  p[off + 1] = (v >> 8) as u8
+}
+
+fn put32(p: *u8 off: i32 v: i32) {
+  p[off] = v as u8
+  p[off + 1] = (v >> 8) as u8
+  p[off + 2] = (v >> 16) as u8
+  p[off + 3] = (v >> 24) as u8
+}
+
+fn write_bmp(name: *void pixels: *u8 w: i32 h: i32): i32 {
+  let rowBytes: i32 = w * 4
+  let imageBytes: i32 = rowBytes * h
+  let fileBytes: i32 = 54 + imageBytes
+  let buf: *u8 = (c_alloc(fileBytes) as *u8)
+  let i: i32 = 0
+  while i < fileBytes {
+    buf[i] = 0
+    i = i + 1
+  }
+  put8(buf 0 66)   // 'B'
+  put8(buf 1 77)   // 'M'
+  put32(buf 2 fileBytes)
+  put32(buf 10 54)
+  put32(buf 14 40)
+  put32(buf 18 w)
+  put32(buf 22 h)
+  put16(buf 26 1)
+  put16(buf 28 32)
+  put32(buf 34 imageBytes)
+  put32(buf 38 2835)
+  put32(buf 42 2835)
+
+  // 回读是自上而下 RGBA；BMP 32bpp 是自下而上 BGRA。
+  let y: i32 = 0
+  while y < h {
+    let srcRow: i32 = h - 1 - y
+    let x: i32 = 0
+    while x < w {
+      let si: i32 = (srcRow * w + x) * 4
+      let di: i32 = 54 + (y * w + x) * 4
+      buf[di] = pixels[si + 2]
+      buf[di + 1] = pixels[si + 1]
+      buf[di + 2] = pixels[si]
+      buf[di + 3] = 255
+      x = x + 1
+    }
+    y = y + 1
+  }
+
+  let n: i64 = sl_cn_write_file(name (buf as *void) (fileBytes as u32))
+  c_free(buf)
+  if n != fileBytes {
+    return 1
+  }
+  return 0
+}
+
+// ---------------------------------------------------------------- 单帧录制
+// 设置管线状态、清屏、两次绘制（两个 CBV 槽），再把渲染目标转成 COPY_SOURCE
+// 并回读到 rb 的 rbOff 偏移处。needsStart 非 0 时先把 rt 从 COPY_SOURCE 转回
+// RENDER_TARGET（多帧列表共享同一个 rt）。
+fn record_draws(list: *ID3D12GraphicsCommandList root: *void srvHeap: *ID3D12DescriptorHeap pso: *void gh: GpuHandle incU: u64 slot0: i32 slot1: i32 rtv: CpuHandle dsv: CpuHandle vp: *void sc: *void col: *f32 vbvp: *void ibvp: *void rt: *ID3D12Resource rb: *ID3D12Resource rbOff: u64 needsStart: i32): i32 {
+  if needsStart != 0 {
+    let sb: ResourceBarrier = ResourceBarrier { Type: 0 }
+    sb.Flags = 0
+    sb.u.Transition.pResource = rt as *void
+    sb.u.Transition.subresource = 0
+    sb.u.Transition.stateBefore = 2048
+    sb.u.Transition.stateAfter = 4
+    list.ResourceBarrier(1 (&sb as *ResourceBarrier))
+  }
+  list.SetGraphicsRootSignature(root)
+  list.SetDescriptorHeaps(1 (&srvHeap as **void))
+  list.SetGraphicsRootDescriptorTable(1 gh)
+  list.SetPipelineState(pso)
+  list.RSSetViewports(1 vp)
+  list.RSSetScissorRects(1 sc)
+  list.OMSetRenderTargets(1 (&rtv as *void) 0 (&dsv as *void))
+  list.IASetPrimitiveTopology(4)
+  list.IASetVertexBuffers(0 1 vbvp)
+  list.IASetIndexBuffer(ibvp 57)
+  list.ClearRenderTargetView(rtv col 0 null)
+  list.ClearDepthStencilView(dsv 1 1.0 0 0 null)
+  let h0: GpuHandle = GpuHandle { ptr: gh.ptr + incU * (slot0 as u64) }
+  let h1: GpuHandle = GpuHandle { ptr: gh.ptr + incU * (slot1 as u64) }
+  list.SetGraphicsRootDescriptorTable(0 h0)
+  list.DrawIndexedInstanced(36 1 0 0 0)
+  list.SetGraphicsRootDescriptorTable(0 h1)
+  list.DrawIndexedInstanced(36 1 0 0 0)
+  // RENDER_TARGET(4) -> COPY_SOURCE(2048)
+  let bar: ResourceBarrier = ResourceBarrier { Type: 0 }
+  bar.Flags = 0
+  bar.u.Transition.pResource = rt as *void
+  bar.u.Transition.subresource = 0
+  bar.u.Transition.stateBefore = 4
+  bar.u.Transition.stateAfter = 2048
+  list.ResourceBarrier(1 (&bar as *ResourceBarrier))
+  let srcLoc: TextureCopyLocation = TextureCopyLocation { pResource: (rt as *void) Type: 0 }
+  srcLoc.u.SubresourceIndex = 0
+  let dstLoc: TextureCopyLocation = TextureCopyLocation { pResource: (rb as *void) Type: 1 }
+  dstLoc.u.PlacedFootprint.Offset = rbOff
+  dstLoc.u.PlacedFootprint.Footprint.Format = 28
+  dstLoc.u.PlacedFootprint.Footprint.Width = 128
+  dstLoc.u.PlacedFootprint.Footprint.Height = 128
+  dstLoc.u.PlacedFootprint.Footprint.Depth = 1
+  dstLoc.u.PlacedFootprint.Footprint.RowPitch = 512
+  list.CopyTextureRegion((&dstLoc) 0 0 0 (&srcLoc) null)
+  return list.Close()
+}
+
+// ---------------------------------------------------------------- 主流程
+fn run_anim(): i32 {
+  sl_cn_unbuffer()
+  // 布局自检（与 C 参考的 sizeof/offsetof 输出一致）。
+  print(sizeof(GraphicsPipelineStateDesc))
+  print(offsetof(GraphicsPipelineStateDesc, VS))
+  print(offsetof(GraphicsPipelineStateDesc, BlendState))
+  print(offsetof(GraphicsPipelineStateDesc, RasterizerState))
+  print(offsetof(GraphicsPipelineStateDesc, DepthStencilState))
+  print(offsetof(GraphicsPipelineStateDesc, InputLayout))
+  print(offsetof(GraphicsPipelineStateDesc, RTVFormats))
+  print(offsetof(GraphicsPipelineStateDesc, CachedPSO))
+  print(sizeof(BlendDesc))
+  print(sizeof(RootSignatureDesc))
+  print(sizeof(InputElementDesc))
+  print(sizeof(RootParameter))
+  print(offsetof(RootParameter, ShaderVisibility))
+  print(sizeof(DescriptorRange))
+  print(sizeof(StaticSamplerDesc))
+  print(offsetof(StaticSamplerDesc, ShaderRegister))
+  print(sizeof(ShaderResourceViewDesc))
+  print(offsetof(ShaderResourceViewDesc, Texture2D))
+  print(sizeof(ConstantBufferViewDesc))
+  print(offsetof(ConstantBufferViewDesc, SizeInBytes))
+
+  let id: Guid = iid_device()
+  let dev: *ID3D12Device = null
+  let hr: i32 = D3D12CreateDevice(null 0xb000 (&id as *Guid) (&dev as **void))
+  if hr != 0 {
+    print(hr)
+    return 1
+  }
+
+  let qd: CommandQueueDesc = CommandQueueDesc { Type: 0 Priority: 0 Flags: 0 NodeMask: 0 }
+  let iq: Guid = iid_queue()
+  let queue: *ID3D12CommandQueue = null
+  if dev.CreateCommandQueue(&qd (&iq as *Guid) (&queue as **void)) != 0 {
+    return 2
+  }
+
+  // 命令分配器 / 命令列表在资源之后创建（见录制段），避免影响已打印的 GPU VA。
+
+  let hd: DescriptorHeapDesc = DescriptorHeapDesc { Type: 2 NumDescriptors: 1 Flags: 0 NodeMask: 0 }
+  let ih: Guid = iid_heap()
+  let heap: *ID3D12DescriptorHeap = null
+  if dev.CreateDescriptorHeap(&hd (&ih as *Guid) (&heap as **void)) != 0 {
+    return 5
+  }
+
+  // DSV 描述符堆（Type 2 = DSV）。
+  let dhd: DescriptorHeapDesc = DescriptorHeapDesc { Type: 2 NumDescriptors: 1 Flags: 0 NodeMask: 0 }
+  let dheap: *ID3D12DescriptorHeap = null
+  if dev.CreateDescriptorHeap(&dhd (&ih as *Guid) (&dheap as **void)) != 0 {
+    return 51
+  }
+
+  // --- 根签名：CBV 描述符表(b0) + SRV 描述符表(t0) + 静态采样器(s0) ------------
+  // 范围类型：CBV = 2，SRV = 0。两个参数都用 32 字节的 RootParameterTable 视图。
+  let cbrange: DescriptorRange = DescriptorRange { RangeType: 2 NumDescriptors: 1 BaseShaderRegister: 0 RegisterSpace: 0 OffsetInDescriptorsFromTableStart: 0 }
+  let srange: DescriptorRange = DescriptorRange { RangeType: 0 NumDescriptors: 1 BaseShaderRegister: 0 RegisterSpace: 0 OffsetInDescriptorsFromTableStart: 0 }
+  let rparams: [RootParameterTable; 2] = [RootParameterTable { ParameterType: 0 } RootParameterTable { ParameterType: 0 }]
+  rparams[0].DescriptorTable.NumDescriptorRanges = 1
+  rparams[0].DescriptorTable.pDescriptorRanges = (&cbrange as *void)
+  rparams[0].ShaderVisibility = 0
+  rparams[1].DescriptorTable.NumDescriptorRanges = 1
+  rparams[1].DescriptorTable.pDescriptorRanges = (&srange as *void)
+  rparams[1].ShaderVisibility = 0
+
+  let ssamp: StaticSamplerDesc = StaticSamplerDesc { Filter: 0 AddressU: 3 AddressV: 3 AddressW: 3 MipLODBias: 0.0 MaxAnisotropy: 1 ComparisonFunc: 1 BorderColor: 0 MinLOD: 0.0 MaxLOD: 16.0 ShaderRegister: 0 RegisterSpace: 0 ShaderVisibility: 0 }
+  let rsd: RootSignatureDesc = RootSignatureDesc { NumParameters: 2 pParameters: (&rparams[0] as *void) NumStaticSamplers: 1 pStaticSamplers: (&ssamp as *void) Flags: 1 }
+  let rsBlob: *ID3DBlob = null
+  let rsErr: *ID3DBlob = null
+  hr = D3D12SerializeRootSignature((&rsd as *void) 1 (&rsBlob as **void) (&rsErr as **void))
+  if hr != 0 {
+    print(hr)
+    return 6
+  }
+  let irs: Guid = iid_root_signature()
+  let root: *void = null
+  hr = dev.CreateRootSignature(0 rsBlob.GetBufferPointer() rsBlob.GetBufferSize() (&irs as *Guid) (&root as **void))
+  if hr != 0 {
+    print(hr)
+    return 7
+  }
+
+  // --- 现场编译 HLSL --------------------------------------------
+  // 单行 HLSL：b0 = mvp + world + lightDir + lightColor；t0 棋盘纹理；s0 采样器。
+  // VS 用法线经 world 变换后交给 PS，PS 做 Lambert（环境 0.25）。
+  let hlsl: string = "cbuffer CB:register(b0){row_major float4x4 mvp;row_major float4x4 world;float4 lightDir;float4 lightColor;};Texture2D tex:register(t0);SamplerState smp:register(s0);struct VSIn{float3 p:POSITION;float3 nrm:NORMAL;};struct VSOut{float4 pos:SV_POSITION;float3 wpos:TEXCOORD0;float3 nrm:TEXCOORD1;float2 uv:TEXCOORD2;};VSOut VSMain(VSIn v){VSOut o;o.wpos=mul(float4(v.p,1),world).xyz;o.nrm=mul(float4(v.nrm,0),world).xyz;o.pos=mul(float4(v.p,1),mvp);o.uv=v.p.xy*0.5+0.5;return o;}float4 PSMain(VSOut i):SV_TARGET{float4 base=tex.Sample(smp,i.uv);float ndl=saturate(dot(normalize(i.nrm),normalize(lightDir.xyz)));return float4(base.rgb*(0.25+ndl*lightColor.rgb),1);}"
+  let hlslLen: u64 = sl_cn_strlen((hlsl as *void)) as u64
+  let vsBlob: *ID3DBlob = null
+  let psBlob: *ID3DBlob = null
+  let cErr: *ID3DBlob = null
+  hr = D3DCompile((hlsl as *void) hlslLen ("embedded.hlsl" as *void) null null ("VSMain" as *void) ("vs_5_0" as *void) 2048 0 (&vsBlob as **void) (&cErr as **void))
+  if hr != 0 {
+    print(hr)
+    return 8
+  }
+  cErr = null
+  hr = D3DCompile((hlsl as *void) hlslLen ("embedded.hlsl" as *void) null null ("PSMain" as *void) ("ps_5_0" as *void) 2048 0 (&psBlob as **void) (&cErr as **void))
+  if hr != 0 {
+    print(hr)
+    return 9
+  }
+  print(vsBlob.GetBufferSize())
+  print(psBlob.GetBufferSize())
+
+  let ir: Guid = iid_resource()
+
+  // 渲染目标：TEXTURE2D / 128x128 / R8G8B8A8_UNORM / ALLOW_RENDER_TARGET / RENDER_TARGET
+  let td: ResourceDesc = ResourceDesc { Dimension: 3 }
+  td.Width = 128
+  td.Height = 128
+  td.DepthOrArraySize = 1
+  td.MipLevels = 1
+  td.Format = 28
+  td.SampleDesc.Count = 1
+  td.SampleDesc.Quality = 0
+  td.Layout = 0
+  td.Flags = 1
+
+  let hp: HeapProperties = HeapProperties { Type: 1 }
+  hp.CPUPageProperty = 0
+  hp.MemoryPoolPreference = 0
+  hp.CreationNodeMask = 0
+  hp.VisibleNodeMask = 0
+
+  let rt: *ID3D12Resource = null
+  hr = dev.CreateCommittedResource(&hp 0 (&td as *ResourceDesc) 4 null (&ir as *Guid) (&rt as **void))
+  if hr != 0 {
+    print(hr)
+    return 10
+  }
+
+  // 深度缓冲：128x128 D32_FLOAT / ALLOW_DEPTH_STENCIL / DEPTH_WRITE(16)
+  let dd: ResourceDesc = ResourceDesc { Dimension: 3 }
+  dd.Width = 128
+  dd.Height = 128
+  dd.DepthOrArraySize = 1
+  dd.MipLevels = 1
+  dd.Format = 40
+  dd.SampleDesc.Count = 1
+  dd.SampleDesc.Quality = 0
+  dd.Layout = 0
+  dd.Flags = 2
+
+  let dhp: HeapProperties = HeapProperties { Type: 1 }
+  dhp.CPUPageProperty = 0
+  dhp.MemoryPoolPreference = 0
+  dhp.CreationNodeMask = 0
+  dhp.VisibleNodeMask = 0
+
+  let depth: *ID3D12Resource = null
+  hr = dev.CreateCommittedResource(&dhp 0 (&dd as *ResourceDesc) 16 null (&ir as *Guid) (&depth as **void))
+  if hr != 0 {
+    print(hr)
+    return 52
+  }
+
+  // 回读缓冲区：READBACK 堆只接受 BUFFER；128*4=512 行距，4 帧共 4*65536 字节。
+  let rd: ResourceDesc = ResourceDesc { Dimension: 1 }
+  rd.Width = 262144
+  rd.Height = 1
+  rd.DepthOrArraySize = 1
+  rd.MipLevels = 1
+  rd.Format = 0
+  rd.SampleDesc.Count = 1
+  rd.SampleDesc.Quality = 0
+  rd.Layout = 1
+  rd.Flags = 0
+
+  let rh: HeapProperties = HeapProperties { Type: 3 }
+  rh.CPUPageProperty = 0
+  rh.MemoryPoolPreference = 0
+  rh.CreationNodeMask = 0
+  rh.VisibleNodeMask = 0
+
+  let rb: *ID3D12Resource = null
+  hr = dev.CreateCommittedResource(&rh 0 (&rd as *ResourceDesc) 1024 null (&ir as *Guid) (&rb as **void))
+  if hr != 0 {
+    print(hr)
+    return 11
+  }
+
+  // 顶点缓冲：24 个顶点（6 面 x 4）x 6 个 f32 = 576 字节，UPLOAD + GENERIC_READ(2755)。
+  let vd: ResourceDesc = ResourceDesc { Dimension: 1 }
+  vd.Width = 576
+  vd.Height = 1
+  vd.DepthOrArraySize = 1
+  vd.MipLevels = 1
+  vd.Format = 0
+  vd.SampleDesc.Count = 1
+  vd.SampleDesc.Quality = 0
+  vd.Layout = 1
+  vd.Flags = 0
+
+  let vh: HeapProperties = HeapProperties { Type: 2 }
+  vh.CPUPageProperty = 0
+  vh.MemoryPoolPreference = 0
+  vh.CreationNodeMask = 0
+  vh.VisibleNodeMask = 0
+
+  let vb: *ID3D12Resource = null
+  hr = dev.CreateCommittedResource(&vh 0 (&vd as *ResourceDesc) 2755 null (&ir as *Guid) (&vb as **void))
+  if hr != 0 {
+    print(hr)
+    return 12
+  }
+
+  let vmap: *void = null
+  if vb.Map(0 null (&vmap as **void)) != 0 {
+    return 13
+  }
+  // --- Seed 侧 mat4 / 轨道相机 / 顶点组装 -----------------------
+  // 模型固定：立方体 0 = rot_y(+30)+x=+1.2，立方体 1 = rot_y(-30)+x=-1.2。
+  // 相机随帧环绕：yaw = 15*f 度，eye=(3.2*sin,1.2,3.2*cos) 看向原点；透视不变。
+  let world0: [f32; 16]
+  let world1: [f32; 16]
+  let proj: [f32; 16]
+  let tmp0: [f32; 16]
+  let tmp1: [f32; 16]
+  mat4_rot_y((&world0 as *f32) 30.0)
+  world0[12] = 1.2
+  mat4_rot_y((&world1 as *f32) 0.0 - 30.0)
+  world1[12] = 0.0 - 1.2
+  mat4_persp((&proj as *f32) 60.0 1.0 0.1 100.0)
+  let lightDir: [f32; 4] = [0.5 1.0 0.75 0.0]
+  let lightColor: [f32; 4] = [1.0 0.95 0.85 0.0]
+  // 每帧 view/mvp 扁平存放：帧 f 从索引 f*16 开始。
+  let views: [f32; 64]
+  let mvp0s: [f32; 64]
+  let mvp1s: [f32; 64]
+  let f: i32 = 0
+  while f < 4 {
+    let yawDeg: f32 = 15.0 * (f as f32)
+    let yawRad: f32 = yawDeg * 3.14159265 / 180.0
+    let ex: f32 = 3.2 * sinf(yawRad)
+    let ez: f32 = 3.2 * cosf(yawRad)
+    let vp: *f32 = (&views as *f32) + f * 16
+    let m0p: *f32 = (&mvp0s as *f32) + f * 16
+    let m1p: *f32 = (&mvp1s as *f32) + f * 16
+    mat4_look_at(vp ex 1.2 ez 0.0 0.0 0.0)
+    mat4_mul((&tmp0 as *f32) (&world0 as *f32) vp)
+    mat4_mul(m0p (&tmp0 as *f32) (&proj as *f32))
+    mat4_mul((&tmp1 as *f32) (&world1 as *f32) vp)
+    mat4_mul(m1p (&tmp1 as *f32) (&proj as *f32))
+    // 矩阵位模式校验和（与 C 参考对拍）。走 C 侧 memcpy 取位，避开严格别名。
+    print(sl_cn_f32_bits_sum((vp as *void) 16))
+    print(sl_cn_f32_bits_sum((m0p as *void) 16))
+    print(sl_cn_f32_bits_sum((m1p as *void) 16))
+    f = f + 1
+  }
+
+  // 顶点组装：6 个面 x 4 顶点，交错存 { pos.xyz, nrm.xyz }（stride 24）。
+  let n: f32 = 0.0 - 1.0
+  let p: f32 = 1.0
+  let facePos: [f32; 72] = [n n p  p n p  p p p  n p p  p n n  n n n  n p n  p p n  p n p  p n n  p p n  p p p  n n n  n n p  n p p  n p n  n p p  p p p  p p n  n p n  n n n  p n n  p n p  n n p]
+  let faceNrm: [f32; 72] = [0.0 0.0 1.0  0.0 0.0 1.0  0.0 0.0 1.0  0.0 0.0 1.0  0.0 0.0 n  0.0 0.0 n  0.0 0.0 n  0.0 0.0 n  1.0 0.0 0.0  1.0 0.0 0.0  1.0 0.0 0.0  1.0 0.0 0.0  n 0.0 0.0  n 0.0 0.0  n 0.0 0.0  n 0.0 0.0  0.0 1.0 0.0  0.0 1.0 0.0  0.0 1.0 0.0  0.0 1.0 0.0  0.0 n 0.0  0.0 n 0.0  0.0 n 0.0  0.0 n 0.0]
+  let vdst: *f32 = vmap as *f32
+  let vi: i32 = 0
+  while vi < 24 {
+    let si: i32 = vi * 3
+    let di: i32 = vi * 6
+    vdst[di] = facePos[si]
+    vdst[di + 1] = facePos[si + 1]
+    vdst[di + 2] = facePos[si + 2]
+    vdst[di + 3] = faceNrm[si]
+    vdst[di + 4] = faceNrm[si + 1]
+    vdst[di + 5] = faceNrm[si + 2]
+    vi = vi + 1
+  }
+  print(sl_cn_f32_bits_sum(vmap 144))
+  vb.Unmap(0 null)
+
+  let vbv: VertexBufferView = VertexBufferView { BufferLocation: vb.GetGPUVirtualAddress() SizeInBytes: 576 StrideInBytes: 24 }
+  print(vbv.BufferLocation)
+  print(vbv.SizeInBytes)
+
+  // 常量缓冲：每帧一个 UPLOAD 缓冲，512 字节 = 两个 256 对齐槽。
+  let cvd: ResourceDesc = ResourceDesc { Dimension: 1 }
+  cvd.Width = 512
+  cvd.Height = 1
+  cvd.DepthOrArraySize = 1
+  cvd.MipLevels = 1
+  cvd.Format = 0
+  cvd.SampleDesc.Count = 1
+  cvd.SampleDesc.Quality = 0
+  cvd.Layout = 1
+  cvd.Flags = 0
+  let cvh: HeapProperties = HeapProperties { Type: 2 }
+  cvh.CPUPageProperty = 0
+  cvh.MemoryPoolPreference = 0
+  cvh.CreationNodeMask = 0
+  cvh.VisibleNodeMask = 0
+  let cbvs: [*ID3D12Resource; 4]
+  let cf: i32 = 0
+  while cf < 4 {
+    let cbuf: *ID3D12Resource = null
+    hr = dev.CreateCommittedResource(&cvh 0 (&cvd as *ResourceDesc) 2755 null (&ir as *Guid) (&cbuf as **void))
+    if hr != 0 {
+      print(hr)
+      return 59
+    }
+    cbvs[cf] = cbuf
+    let cbm: *void = null
+    if cbuf.Map(0 null (&cbm as **void)) != 0 {
+      return 60
+    }
+    let cfdst: *f32 = cbm as *f32
+    let m0p: *f32 = (&mvp0s as *f32) + cf * 16
+    let m1p: *f32 = (&mvp1s as *f32) + cf * 16
+    // 槽 0 浮点 0..39：mvp0(0..15) world0(16..31) lightDir(32..35) lightColor(36..39)
+    // 槽 1 浮点 64..103：mvp1(64..79) world1(80..95) lightDir(96..99) lightColor(100..103)
+    let ci: i32 = 0
+    while ci < 16 {
+      cfdst[ci] = m0p[ci]
+      cfdst[16 + ci] = world0[ci]
+      cfdst[64 + ci] = m1p[ci]
+      cfdst[80 + ci] = world1[ci]
+      ci = ci + 1
+    }
+    let li: i32 = 0
+    while li < 4 {
+      cfdst[32 + li] = lightDir[li]
+      cfdst[36 + li] = lightColor[li]
+      cfdst[96 + li] = lightDir[li]
+      cfdst[100 + li] = lightColor[li]
+      li = li + 1
+    }
+    cbuf.Unmap(0 null)
+    cf = cf + 1
+  }
+
+  // 索引缓冲：12 个三角形 x 3 = 36 个 UINT16（72 字节）。
+  let idesc: ResourceDesc = ResourceDesc { Dimension: 1 }
+  idesc.Width = 72
+  idesc.Height = 1
+  idesc.DepthOrArraySize = 1
+  idesc.MipLevels = 1
+  idesc.Format = 0
+  idesc.SampleDesc.Count = 1
+  idesc.SampleDesc.Quality = 0
+  idesc.Layout = 1
+  idesc.Flags = 0
+
+  let ib: *ID3D12Resource = null
+  hr = dev.CreateCommittedResource(&vh 0 (&idesc as *ResourceDesc) 2755 null (&ir as *Guid) (&ib as **void))
+  if hr != 0 {
+    print(hr)
+    return 53
+  }
+  let imap: *void = null
+  if ib.Map(0 null (&imap as **void)) != 0 {
+    return 54
+  }
+  // 索引：每个面 4 顶点 -> 2 个三角形（0,1,2 / 0,2,3），共 6 面 x 6 = 36 个 UINT16。
+  let idst: *u16 = imap as *u16
+  let fi: i32 = 0
+  while fi < 6 {
+    let b: i32 = fi * 4
+    idst[fi * 6 + 0] = b as u16
+    idst[fi * 6 + 1] = (b + 1) as u16
+    idst[fi * 6 + 2] = (b + 2) as u16
+    idst[fi * 6 + 3] = b as u16
+    idst[fi * 6 + 4] = (b + 2) as u16
+    idst[fi * 6 + 5] = (b + 3) as u16
+    fi = fi + 1
+  }
+  let isum: i64 = 0
+  let ij: i32 = 0
+  while ij < 36 {
+    isum = isum + (idst[ij] as i64)
+    ij = ij + 1
+  }
+  ib.Unmap(0 null)
+  print(isum)
+
+  let ibv: IndexBufferView = IndexBufferView { BufferLocation: ib.GetGPUVirtualAddress() SizeInBytes: 72 Format: 57 }
+
+  // --- 纹理：8x8 棋盘，UPLOAD 缓冲 -> CopyTextureRegion -> DEFAULT 纹理 ----
+  // 行距按 256 对齐：8*4=32 -> 256；上传缓冲 256*8=2048 字节。
+  let tupd: ResourceDesc = ResourceDesc { Dimension: 1 }
+  tupd.Width = 2048
+  tupd.Height = 1
+  tupd.DepthOrArraySize = 1
+  tupd.MipLevels = 1
+  tupd.Format = 0
+  tupd.SampleDesc.Count = 1
+  tupd.SampleDesc.Quality = 0
+  tupd.Layout = 1
+  tupd.Flags = 0
+  let uh: HeapProperties = HeapProperties { Type: 2 }
+  uh.CPUPageProperty = 0
+  uh.MemoryPoolPreference = 0
+  uh.CreationNodeMask = 0
+  uh.VisibleNodeMask = 0
+  let ubuf: *ID3D12Resource = null
+  hr = dev.CreateCommittedResource(&uh 0 (&tupd as *ResourceDesc) 2755 null (&ir as *Guid) (&ubuf as **void))
+  if hr != 0 {
+    print(hr)
+    return 55
+  }
+  let umap: *void = null
+  if ubuf.Map(0 null (&umap as **void)) != 0 {
+    return 56
+  }
+  let udst: *u8 = umap as *u8
+  let ty: i32 = 0
+  while ty < 8 {
+    let tx: i32 = 0
+    while tx < 8 {
+      let off: i32 = ty * 256 + tx * 4
+      if (tx + ty) % 2 == 0 {
+        udst[off] = 255
+        udst[off + 1] = 64
+        udst[off + 2] = 64
+      } else {
+        udst[off] = 64
+        udst[off + 1] = 64
+        udst[off + 2] = 255
+      }
+      udst[off + 3] = 255
+      tx = tx + 1
+    }
+    ty = ty + 1
+  }
+  let tsum: u64 = 0
+  let ti: i32 = 0
+  while ti < 2048 {
+    tsum = tsum + (udst[ti] as u64)
+    ti = ti + 1
+  }
+  ubuf.Unmap(0 null)
+  print(tsum)
+
+  // DEFAULT 纹理 8x8 / R8G8B8A8 / 初始 COPY_DEST(1024)
+  let texd: ResourceDesc = ResourceDesc { Dimension: 3 }
+  texd.Width = 8
+  texd.Height = 8
+  texd.DepthOrArraySize = 1
+  texd.MipLevels = 1
+  texd.Format = 28
+  texd.SampleDesc.Count = 1
+  texd.SampleDesc.Quality = 0
+  texd.Layout = 0
+  texd.Flags = 0
+  let th: HeapProperties = HeapProperties { Type: 1 }
+  th.CPUPageProperty = 0
+  th.MemoryPoolPreference = 0
+  th.CreationNodeMask = 0
+  th.VisibleNodeMask = 0
+  let tex: *ID3D12Resource = null
+  hr = dev.CreateCommittedResource(&th 0 (&texd as *ResourceDesc) 1024 null (&ir as *Guid) (&tex as **void))
+  if hr != 0 {
+    print(hr)
+    return 57
+  }
+  // 纹理上传拷贝与 COPY_DEST->PIXEL_SHADER_RESOURCE 屏障在帧 0 列表里录制（见录制段）。
+
+  // 着色器可见堆：9 个描述符 —— 0=SRV(t0)，1..8=CBV（帧 f 对象 o -> 1+f*2+o）
+  let shd: DescriptorHeapDesc = DescriptorHeapDesc { Type: 0 NumDescriptors: 9 Flags: 1 NodeMask: 0 }
+  let srvHeap: *ID3D12DescriptorHeap = null
+  if dev.CreateDescriptorHeap(&shd (&ih as *Guid) (&srvHeap as **void)) != 0 {
+    return 58
+  }
+  let inc: u32 = dev.GetDescriptorHandleIncrementSize(0)
+  let gh: GpuHandle = GpuHandle { ptr: 0 }
+  srvHeap.GetGPUDescriptorHandleForHeapStart(&gh)
+  let scpu: CpuHandle = CpuHandle { ptr: 0 }
+  srvHeap.GetCPUDescriptorHandleForHeapStart(&scpu)
+  // SRV 在槽 0。
+  let srvd: ShaderResourceViewDesc = ShaderResourceViewDesc { Format: 28 ViewDimension: 4 Shader4ComponentMapping: 5768 }
+  srvd.Texture2D.MostDetailedMip = 0
+  srvd.Texture2D.MipLevels = 1
+  srvd.Texture2D.PlaneSlice = 0
+  srvd.Texture2D.ResourceMinLODClamp = 0.0
+  dev.CreateShaderResourceView((tex as *void) (&srvd as *void) scpu)
+  // CBV 在槽 1..8：帧 f、对象 o -> 槽 1+f*2+o；BufferLocation 指向该帧缓冲 offset o*256。
+  let incU: u64 = inc as u64
+  let cf2: i32 = 0
+  while cf2 < 4 {
+    let va: u64 = cbvs[cf2].GetGPUVirtualAddress()
+    let oi: i32 = 0
+    while oi < 2 {
+      let slot: i32 = 1 + cf2 * 2 + oi
+      let cpu: CpuHandle = CpuHandle { ptr: scpu.ptr + incU * (slot as u64) }
+      let cbd: ConstantBufferViewDesc = ConstantBufferViewDesc { BufferLocation: va + (oi as u64) * 256 SizeInBytes: 256 }
+      dev.CreateConstantBufferView((&cbd as *void) cpu)
+      oi = oi + 1
+    }
+    cf2 = cf2 + 1
+  }
+
+  // --- PSO ------------------------------------------------------
+  // 两个输入元素：POSITION(R32G32B32)@0，NORMAL(R32G32B32)@12；stride = 24。
+  let elems: [InputElementDesc; 2] = [InputElementDesc { SemanticName: ("POSITION" as *void) SemanticIndex: 0 Format: 6 InputSlot: 0 AlignedByteOffset: 0 InputSlotClass: 0 InstanceDataStepRate: 0 } InputElementDesc { SemanticName: ("NORMAL" as *void) SemanticIndex: 0 Format: 6 InputSlot: 0 AlignedByteOffset: 12 InputSlotClass: 0 InstanceDataStepRate: 0 }]
+
+  let pd: GraphicsPipelineStateDesc = GraphicsPipelineStateDesc { pRootSignature: root }
+  pd.VS.pShaderBytecode = vsBlob.GetBufferPointer()
+  pd.VS.BytecodeLength = vsBlob.GetBufferSize()
+  pd.PS.pShaderBytecode = psBlob.GetBufferPointer()
+  pd.PS.BytecodeLength = psBlob.GetBufferSize()
+  pd.BlendState.RenderTarget[0].BlendEnable = 0
+  pd.BlendState.RenderTarget[0].LogicOpEnable = 0
+  pd.BlendState.RenderTarget[0].SrcBlend = 2
+  pd.BlendState.RenderTarget[0].DestBlend = 1
+  pd.BlendState.RenderTarget[0].BlendOp = 1
+  pd.BlendState.RenderTarget[0].SrcBlendAlpha = 2
+  pd.BlendState.RenderTarget[0].DestBlendAlpha = 1
+  pd.BlendState.RenderTarget[0].BlendOpAlpha = 1
+  pd.BlendState.RenderTarget[0].LogicOp = 4
+  pd.BlendState.RenderTarget[0].RenderTargetWriteMask = 15
+  pd.SampleMask = 0xFFFFFFFF
+  pd.RasterizerState.FillMode = 3
+  pd.RasterizerState.CullMode = 1
+  pd.RasterizerState.FrontCounterClockwise = 0
+  pd.RasterizerState.DepthBias = 0
+  pd.RasterizerState.DepthBiasClamp = 0.0
+  pd.RasterizerState.SlopeScaledDepthBias = 0.0
+  pd.RasterizerState.DepthClipEnable = 1
+  pd.RasterizerState.MultisampleEnable = 0
+  pd.RasterizerState.AntialiasedLineEnable = 0
+  pd.RasterizerState.ForcedSampleCount = 0
+  pd.RasterizerState.ConservativeRaster = 0
+  pd.DepthStencilState.DepthEnable = 1
+  pd.DepthStencilState.DepthWriteMask = 1
+  pd.DepthStencilState.DepthFunc = 2
+  pd.DepthStencilState.StencilEnable = 0
+  pd.DepthStencilState.StencilReadMask = 255
+  pd.DepthStencilState.StencilWriteMask = 255
+  pd.DepthStencilState.FrontFace.StencilFailOp = 1
+  pd.DepthStencilState.FrontFace.StencilDepthFailOp = 1
+  pd.DepthStencilState.FrontFace.StencilPassOp = 1
+  pd.DepthStencilState.FrontFace.StencilFunc = 8
+  pd.DepthStencilState.BackFace.StencilFailOp = 1
+  pd.DepthStencilState.BackFace.StencilDepthFailOp = 1
+  pd.DepthStencilState.BackFace.StencilPassOp = 1
+  pd.DepthStencilState.BackFace.StencilFunc = 8
+  pd.InputLayout.pInputElementDescs = (&elems[0] as *void)
+  pd.InputLayout.NumElements = 2
+  pd.IBStripCutValue = 0
+  pd.PrimitiveTopologyType = 3
+  pd.NumRenderTargets = 1
+  pd.RTVFormats[0] = 28
+  pd.DSVFormat = 40
+  pd.SampleDesc.Count = 1
+  pd.SampleDesc.Quality = 0
+  pd.NodeMask = 0
+  pd.Flags = 0
+
+  let ipso: Guid = iid_pipeline_state()
+  let pso: *void = null
+  hr = dev.CreateGraphicsPipelineState((&pd as *GraphicsPipelineStateDesc) (&ipso as *Guid) (&pso as **void))
+  if hr != 0 {
+    print(hr)
+    return 14
+  }
+
+  // --- 录制命令：每帧独立 allocator + list ------------------------
+  let rtv: CpuHandle = CpuHandle { ptr: 0 }
+  heap.GetCPUDescriptorHandleForHeapStart(&rtv)
+  dev.CreateRenderTargetView((rt as *void) null rtv)
+  let dsv: CpuHandle = CpuHandle { ptr: 0 }
+  dheap.GetCPUDescriptorHandleForHeapStart(&dsv)
+  dev.CreateDepthStencilView((depth as *void) null dsv)
+
+  let viewport: Viewport = Viewport { TopLeftX: 0.0 TopLeftY: 0.0 Width: 128.0 Height: 128.0 MinDepth: 0.0 MaxDepth: 1.0 }
+  let scissor: Rect = Rect { left: 0 top: 0 right: 128 bottom: 128 }
+  let color: [f32; 4] = [0.25 0.5 0.75 1.0]
+
+  let ia: Guid = iid_allocator()
+  let il: Guid = iid_graphics_list()
+
+  // 帧 0：额外先把棋盘纹理从上传缓冲拷进 DEFAULT 纹理并转成 SRV 状态（仅一次）。
+  let alloc0: *ID3D12CommandAllocator = null
+  if dev.CreateCommandAllocator(0 (&ia as *Guid) (&alloc0 as **void)) != 0 {
+    return 20
+  }
+  let list0: *ID3D12GraphicsCommandList = null
+  if dev.CreateCommandList(0 0 (alloc0 as *void) null (&il as *Guid) (&list0 as **void)) != 0 {
+    return 21
+  }
+  let tsrc: TextureCopyLocation = TextureCopyLocation { pResource: (ubuf as *void) Type: 1 }
+  tsrc.u.PlacedFootprint.Offset = 0
+  tsrc.u.PlacedFootprint.Footprint.Format = 28
+  tsrc.u.PlacedFootprint.Footprint.Width = 8
+  tsrc.u.PlacedFootprint.Footprint.Height = 8
+  tsrc.u.PlacedFootprint.Footprint.Depth = 1
+  tsrc.u.PlacedFootprint.Footprint.RowPitch = 256
+  let tdst: TextureCopyLocation = TextureCopyLocation { pResource: (tex as *void) Type: 0 }
+  tdst.u.SubresourceIndex = 0
+  list0.CopyTextureRegion((&tdst) 0 0 0 (&tsrc) null)
+  // COPY_DEST(1024) -> PIXEL_SHADER_RESOURCE(128)
+  let tbar: ResourceBarrier = ResourceBarrier { Type: 0 }
+  tbar.Flags = 0
+  tbar.u.Transition.pResource = tex as *void
+  tbar.u.Transition.subresource = 0
+  tbar.u.Transition.stateBefore = 1024
+  tbar.u.Transition.stateAfter = 128
+  list0.ResourceBarrier(1 (&tbar as *ResourceBarrier))
+  if record_draws(list0 root srvHeap pso gh incU 1 2 rtv dsv (&viewport as *void) (&scissor as *void) (&color as *f32) (&vbv as *void) (&ibv as *void) rt rb 0 0) != 0 {
+    return 22
+  }
+
+  // 帧 1：rt 先 COPY_SOURCE -> RENDER_TARGET；CBV 槽 3/4，回读偏移 65536。
+  let alloc1: *ID3D12CommandAllocator = null
+  if dev.CreateCommandAllocator(0 (&ia as *Guid) (&alloc1 as **void)) != 0 {
+    return 23
+  }
+  let list1: *ID3D12GraphicsCommandList = null
+  if dev.CreateCommandList(0 0 (alloc1 as *void) null (&il as *Guid) (&list1 as **void)) != 0 {
+    return 24
+  }
+  if record_draws(list1 root srvHeap pso gh incU 3 4 rtv dsv (&viewport as *void) (&scissor as *void) (&color as *f32) (&vbv as *void) (&ibv as *void) rt rb 65536 1) != 0 {
+    return 25
+  }
+
+  // 帧 2：CBV 槽 5/6，回读偏移 131072。
+  let alloc2: *ID3D12CommandAllocator = null
+  if dev.CreateCommandAllocator(0 (&ia as *Guid) (&alloc2 as **void)) != 0 {
+    return 26
+  }
+  let list2: *ID3D12GraphicsCommandList = null
+  if dev.CreateCommandList(0 0 (alloc2 as *void) null (&il as *Guid) (&list2 as **void)) != 0 {
+    return 27
+  }
+  if record_draws(list2 root srvHeap pso gh incU 5 6 rtv dsv (&viewport as *void) (&scissor as *void) (&color as *f32) (&vbv as *void) (&ibv as *void) rt rb 131072 1) != 0 {
+    return 28
+  }
+
+  // 帧 3：CBV 槽 7/8，回读偏移 196608。
+  let alloc3: *ID3D12CommandAllocator = null
+  if dev.CreateCommandAllocator(0 (&ia as *Guid) (&alloc3 as **void)) != 0 {
+    return 29
+  }
+  let list3: *ID3D12GraphicsCommandList = null
+  if dev.CreateCommandList(0 0 (alloc3 as *void) null (&il as *Guid) (&list3 as **void)) != 0 {
+    return 30
+  }
+  if record_draws(list3 root srvHeap pso gh incU 7 8 rtv dsv (&viewport as *void) (&scissor as *void) (&color as *f32) (&vbv as *void) (&ibv as *void) rt rb 196608 1) != 0 {
+    return 31
+  }
+
+  let lists: [*ID3D12GraphicsCommandList; 4]
+  lists[0] = list0
+  lists[1] = list1
+  lists[2] = list2
+  lists[3] = list3
+  queue.ExecuteCommandLists(4 (&lists[0] as **void))
+
+  let iff: Guid = iid_fence()
+  let fence: *ID3D12Fence = null
+  if dev.CreateFence(0 0 (&iff as *Guid) (&fence as **void)) != 0 {
+    return 16
+  }
+  if queue.Signal(fence 1) != 0 {
+    return 17
+  }
+  let spin: i32 = 0
+  while fence.GetCompletedValue() < 1 {
+    spin = spin + 1
+  }
+
+  let mapped: *void = null
+  if rb.Map(0 null (&mapped as **void)) != 0 {
+    return 18
+  }
+  let pixels: *u8 = mapped as *u8
+
+  // 每帧像素和（4 帧 x 65536 字节）。
+  let fs: i32 = 0
+  while fs < 4 {
+    let poff: i32 = fs * 65536
+    let psum: u64 = 0
+    let pi: i32 = 0
+    while pi < 65536 {
+      psum = psum + (pixels[poff + pi] as u64)
+      pi = pi + 1
+    }
+    print(psum)
+    fs = fs + 1
+  }
+
+  let b0: i32 = write_bmp(("d3d12_anim_seed_0.bmp" as *void) pixels 128 128)
+  print(b0)
+  let b1: i32 = write_bmp(("d3d12_anim_seed_1.bmp" as *void) (pixels + 65536) 128 128)
+  print(b1)
+  let b2: i32 = write_bmp(("d3d12_anim_seed_2.bmp" as *void) (pixels + 131072) 128 128)
+  print(b2)
+  let b3: i32 = write_bmp(("d3d12_anim_seed_3.bmp" as *void) (pixels + 196608) 128 128)
+  print(b3)
+
+  rb.Unmap(0 null)
+  return 0
+}
+
+let result = run_anim()
+print(result)

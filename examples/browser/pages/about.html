@@ -1,0 +1,14 @@
+<html><head><title>ABOUT THIS EXPERIMENT</title></head><body>
+<h1>About this experiment</h1>
+<p>The goal was to see how far SeedLang alone can go toward a browser.</p>
+<h2>Renderer</h2>
+<li>The window comes from tools/clc/sl_win32_rt.c.</li>
+<li>Every pixel and glyph is emitted by SeedLang win32.* calls.</li>
+<li>The HTML parser uses indexOf / substring / split / replace only.</li>
+<h2>Deliberate limits</h2>
+<li>No CSS, no JavaScript, no DOM, no layout engine.</li>
+<li>No text input: the address bar is display only.</li>
+<li>Long lines are cut, not wrapped, to stay under the drawText budget.</li>
+<a href="home.html">Back: Home</a>
+<a href="history.html">Next: Why this is not a real browser</a>
+</body></html>

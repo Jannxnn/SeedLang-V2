@@ -1,0 +1,40 @@
+// agent_browser.seed —— AI 驱动的浏览器自动化（capability 版）
+//
+// 运行：node tools/seed-browser-bridge.js examples/browser/agent_browser.seed
+//
+// 这个脚本只声明「要做什么」，具体怎么做由宿主注册的 handler 决定：
+//   cap("browser.navigate", url)  打开页面
+//   cap("browser.snapshot")       拿页面文本 / 链接 / 输入框
+//   cap("llm.chat", goal, links)  让模型（此处是 mock）决定下一步
+//   cap("browser.click", sel)     执行动作
+// 编译器和运行时一行未改；换真实 LLM 只改宿主，脚本不动。
+
+URL = "https://example.com"
+GOAL = "help"
+
+// 1. 打开页面
+page = cap("browser.navigate", URL)
+print("navigated status=" + page.status + " title=" + page.title)
+
+// 2. 拿 DOM 摘要
+snap = cap("browser.snapshot", 6000)
+print("snapshot: " + len(snap.links) + " links, " + len(snap.inputs) + " inputs")
+
+// 3. AI 决策：goal + 链接列表 -> 动作 JSON
+decisionText = cap("llm.chat", GOAL, jsonStringify(snap))
+decision = jsonParse(decisionText)
+print("decision: action=" + decision.action + " reason=" + decision.reason)
+
+// 4. 执行动作
+if decision.action == "click" {
+    clicked = cap("browser.click", decision.selector)
+    print("clicked -> " + clicked.url)
+    after = cap("browser.snapshot", 2000)
+    print("after title: " + after.title)
+}
+
+// 5. 留证
+shot = cap("browser.screenshot", "build/agent_browser.png")
+print("screenshot: " + shot.path)
+cap("browser.close")
+print("done")

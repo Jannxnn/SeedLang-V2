@@ -1,0 +1,145 @@
+// ---------------------------------------------------------------------------
+// D3D12 世界空间贴图：把 CUDA 算的图当材质贴到 3D 场景里
+//
+// 和 gpu_texprobe.seed（全屏 NDC 直写，用于逐像素对账）分工不同：
+// 这个种子走完整的世界空间链路 —— 视图投影、法线光照、距离雾、ACES 合成，
+// 用来证明「同一张 CUDA 纹理」在真实几何上也能正确映射。
+//
+// 面板绑槽 0（CUDA 图），地面和后墙绑槽 1（":4" 纯白程序化纹理），
+// 否则 tex0 是全局的，地面也会被 CUDA 图调制。
+//
+// 出图：
+//   node dist/cli.js examples/clc/gpu_texpanel.seed --compile-c \
+//     --subsystem windows -o scratch/gpu_texpanel.c
+//   SEED_RENDER_W=1024 SEED_RENDER_H=768 \
+//   SEED_GPU_DUMP_BMP=scratch/texpanel.bmp scratch/gpu_texpanel.exe
+// ---------------------------------------------------------------------------
+
+W = 1024
+H = 768
+
+TEXPATH = "scratch/cuda_tex.bmp"
+
+VB = []
+VI = 0
+NV = 0
+
+// ---- 顶点原语状态（全局，vert() 里读，避免十几个实参）
+vNx = 0.0
+vNy = 1.0
+vNz = 0.0
+vColR = 255
+vColG = 255
+vColB = 255
+vEmis = 0
+vAlfa = 255
+vFlags = 0
+
+// 顶点颜色低字节是 R，0xFFRRGGBB 会超 int32，用等位负数
+fn ci(r, g, b) {
+    return -16777216 + b * 65536 + g * 256 + r
+}
+
+fn setNormal(nx, ny, nz) {
+    vNx = nx
+    vNy = ny
+    vNz = nz
+}
+
+fn setColor(r, g, b, emis) {
+    vColR = r
+    vColG = g
+    vColB = b
+    vEmis = emis
+}
+
+fn vert(px, py, pz, uu, vv) {
+    VB[VI] = int(px * 256.0)
+    VB[VI + 1] = int(py * 256.0)
+    VB[VI + 2] = int(pz * 256.0)
+    VB[VI + 3] = int(vNx * 256.0)
+    VB[VI + 4] = int(vNy * 256.0)
+    VB[VI + 5] = int(vNz * 256.0)
+    VB[VI + 6] = int(uu * 1024.0)
+    VB[VI + 7] = int(vv * 1024.0)
+    VB[VI + 8] = ci(vColR, vColG, vColB)
+    VB[VI + 9] = vEmis
+    VB[VI + 10] = vAlfa
+    VB[VI + 11] = vFlags
+    VI = VI + 12  // clc:global-ok
+    NV = NV + 1  // clc:global-ok
+}
+
+// 一块朝 -Z 的竖直四边形。uv.y = 0 在顶部。
+fn panelQuad(cx, y0, y1, hw, u0, u1) {
+    setNormal(0.0, 0.0, -1.0)
+    vert(cx - hw, y0, 0.0, u0, 1.0)
+    vert(cx + hw, y0, 0.0, u1, 1.0)
+    vert(cx + hw, y1, 0.0, u1, 0.0)
+    vert(cx - hw, y0, 0.0, u0, 1.0)
+    vert(cx + hw, y1, 0.0, u1, 0.0)
+    vert(cx - hw, y1, 0.0, u0, 0.0)
+}
+
+// 水平四边形（地面）。绕序不重要 —— PSO 是 CULL_MODE_NONE。
+fn flatQuad(x0, z0, x1, z1, y) {
+    setNormal(0.0, 1.0, 0.0)
+    vert(x0, y, z0, 0.0, 0.0)
+    vert(x1, y, z0, 1.0, 0.0)
+    vert(x1, y, z1, 1.0, 1.0)
+    vert(x0, y, z0, 0.0, 0.0)
+    vert(x1, y, z1, 1.0, 1.0)
+    vert(x0, y, z1, 0.0, 1.0)
+}
+
+fn buildPanel() {
+    // 面板底色压到中灰：着色器里 albedo = pow(col,2.2) * (t*0.72 + 0.28)，
+    // 用白色会直接过曝，纹理只剩下网格线可见。
+    setColor(120, 120, 120, 0)
+    panelQuad(0.0, -0.02, 2.20, 1.10, 0.0, 1.0)
+}
+
+fn buildSet() {
+    // 地面：中性灰，纹理用 :4 纯白，所以只吃光照
+    setColor(58, 64, 74, 0)
+    flatQuad(-9.0, -9.0, 9.0, 4.0, 0.0)
+    // 后墙：给纵深参考，太亮会抢面板
+    setColor(40, 46, 56, 0)
+    setNormal(0.0, 0.0, -1.0)
+    vert(-9.0, 0.0, 5.0, 0.0, 1.0)
+    vert(9.0, 0.0, 5.0, 8.0, 1.0)
+    vert(9.0, 6.0, 5.0, 8.0, 0.0)
+    vert(-9.0, 0.0, 5.0, 0.0, 1.0)
+    vert(9.0, 6.0, 5.0, 8.0, 0.0)
+    vert(-9.0, 6.0, 5.0, 0.0, 0.0)
+}
+
+gpu.init()
+gpu.res(W, H)
+gpu.tex(0, TEXPATH)
+// ":4" 是纯白程序化纹理 —— 地面/后墙用它，避免被 CUDA 图调制
+gpu.tex(1, ":4")
+gpu.fog(0.10, 0.135, 0.185, 10.0, 55.0)
+// 默认主光强度是 1.6，曝光不压下来面板会过曝；0.70 是试出来的平衡点
+gpu.grade(0.70, 0.20, 0.006)
+
+while win32.pollEvents() {
+    gpu.begin(0.020, 0.024, 0.032)
+    gpu.camera(0.0, 1.45, -3.70, 0.0, 1.05, 0.0, 42.0, 0.1, 60.0)
+    // 主光在镜头侧前上方：面板正面受光，图案才看得清
+    gpu.light(0.35, 0.62, -0.70, 0.30, 0.34, 0.42)
+
+    gpu.bind(0)
+    VI = 0
+    NV = 0
+    buildPanel()
+    gpu.mesh(VB, NV)
+
+    gpu.bind(1)
+    VI = 0
+    NV = 0
+    buildSet()
+    gpu.mesh(VB, NV)
+
+    gpu.end()
+}

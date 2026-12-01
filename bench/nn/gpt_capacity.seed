@@ -1,0 +1,391 @@
+// gpt_capacity.seed —— 25M 参数里程碑的容量探针（独立小脚本，不进门禁）
+//
+// 目的：在不动 gpu_lnn_smoke.seed 主流程的前提下，先确认 9.5M 参数规模
+// 在现有硬上限（tape MAXN=8192、句柄池 SL_GT_MAX=1024）下能不能跑一步：
+//   - tape 节点峰值（AG_LEN）
+//   - 句柄当前占用 / 峰值（gpuTensorStats 0/1/2）
+//   - 前向 / 单个 micro-batch（前向+反向）/ 优化器更新 的耗时
+//   - 第一个失败发生在哪：tape 溢出（ag_new 直接报错）还是句柄池耗尽（错误码 4）
+//
+// 运行：
+//   node dist/cli.js bench/nn/gpt_capacity.seed --compile-c --gpu
+
+import "./lib/lnn_core"
+import "./lib/gpt_lm"
+
+// 并行度：B=32 -> GBL=512（每步 2 倍的 token）。
+// GACC 同步降到 1，等效 batch 与原来（B=16、GACC=2）一致，
+// 训练/验证批数按 GBATCHES 重新推导。
+B = 32
+GNSEQ = 512
+GBL = B * GT
+GBATCHES = GNSEQ / B
+GNTRAIN = GBATCHES - 2
+GVAL = 2
+GACC = 1
+
+// 架构开关：LayerNorm 带可学习 gain/bias
+GAFF = 1
+// 训练技巧：EMA 在 140 步的短训练里无效（实测 0.1223 vs live 0.1198），
+// 这里关闭；长训练（数百步以上）可通过 GEMA=1 打开。
+GEMA = 0
+
+// 25M 级：GD=640 GFF=2560 GNH=10（GDH=64）GNB=5，约 24.6M 参数
+GD = 640
+GFF = 2560
+GNH = 10
+GDH = 64
+GNB = 5
+
+let CP_HANDLE_CAP = 0        // 运行时读取 SL_GT_MAX
+CP_TRAIN = 1                 // 探针末尾真跑若干 epoch（CLI 无法透传脚本参数）
+
+// 可选：命令行参数 gbat 打开头维度批处理（默认 0，保持原路径逐位不变）
+let ia = 0
+while ia < NARGV {
+  if ARGSV[ia] == "gbat" {
+    GBAT = 1
+  }
+  ia = ia + 1
+}
+
+fn cp_used() {
+  return gpuTensorStats(0)
+}
+
+fn cp_peak() {
+  return gpuTensorStats(1)
+}
+
+fn cp_err(tag: string) {
+  let e = gpuTensorError()
+  if e != 0 {
+    print("  [err] " + tag + "  gpuTensorError = " + toString(e))
+  }
+  return e
+}
+
+// 逐算子定位第一个失败的张量调用（只在碰到错误时打印一次）
+CPDBG_FAIL = 0
+CPDBG_N = 0
+
+fn cp_ck(tag: string) {
+  CPDBG_N = CPDBG_N + 1
+  let e = gpuTensorError()
+  if e != 0 and CPDBG_FAIL == 0 {
+    CPDBG_FAIL = 1
+    print("  [first-fail] op#" + toString(CPDBG_N) + " " + tag +
+          " err=" + toString(e) + " used=" + toString(gpuTensorStats(0)))
+  }
+}
+
+// 旧 RoPE 图（matmul 置换 + mul + add）与融合内核的逐元素对比
+fn cp_rope_equiv() {
+  let x = gpuTensorFrom(init_w(GBL * GDH 0.5))
+  ag_reset()
+  let xa = ag_leaf(x)
+  let rc = ag_leaf(ROPE_C)
+  let rs = ag_leaf(ROPE_S)
+  let rp = ag_leaf(ROPE_P)
+  let qs = ag_matmul(xa rp GBL GDH GDH)
+  let oldn = ag_add(ag_mul(xa rc GBL * GDH) ag_mul(qs rs GBL * GDH) GBL * GDH)
+  let newn = ag_rope(xa rc rs GBL * GDH GDH)
+  let ov = gpuTensorTo(AG_H[oldn] GBL * GDH)
+  let nv = gpuTensorTo(AG_H[newn] GBL * GDH)
+  let mx = 0.0
+  let i = 0
+  while i < GBL * GDH {
+    let d = ov[i] - nv[i]
+    if d < 0.0 {
+      d = -d
+    }
+    if d > mx {
+      mx = d
+    }
+    i = i + 1
+  }
+  print(" [rope] old-vs-fused max|diff| = " + toString(mx))
+  ag_free_vals()
+  gpuTensorFree(x)
+}
+
+fn cp_dbg_forward() {
+  if GBAT == 1 {
+    // 批处理路径的逐算子定位粒度意义不大（节点数少一个数量级），整体构建即可
+    let lgb = gp_forward()
+    cp_ck("batched forward")
+    return lgb
+  }
+  let xin = ag_leaf(G_XOH)
+  let emb = ag_leaf(G_H[0])
+  let x = ag_matmul(xin emb GBL GV GD)
+  cp_ck("embed matmul")
+  let blk = 0
+  while blk < GNB {
+    let pbase = 1 + blk * GPS
+    let ln1 = ag_layernorm(x GBL GD)
+    if GAFF == 1 {
+      let gb = pbase + GNH * 4 + 4
+      ln1 = ag_mulcols(ln1 ag_leaf(G_H[gb]) GBL GD)
+      ln1 = ag_addcols(ln1 ag_leaf(G_H[gb + 1]) GBL GD)
+    }
+    cp_ck("blk" + toString(blk) + " ln1")
+    let acc = -1
+    let hd = 0
+    while hd < GNH {
+      let b0 = pbase + hd * 4
+      let wq = ag_leaf(G_H[b0])
+      let wk = ag_leaf(G_H[b0 + 1])
+      let wv = ag_leaf(G_H[b0 + 2])
+      let wo = ag_leaf(G_H[b0 + 3])
+      let q = ag_matmul(ln1 wq GBL GD GDH)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " q")
+      let k = ag_matmul(ln1 wk GBL GD GDH)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " k")
+      let v = ag_matmul(ln1 wv GBL GD GDH)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " v")
+      let rc = ag_leaf(ROPE_C)
+      let rs = ag_leaf(ROPE_S)
+      let qr = ag_rope(q rc rs GBL * GDH GDH)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " rope qr")
+      let kr = ag_rope(k rc rs GBL * GDH GDH)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " rope kr")
+      let kt = ag_transpose(kr GBL GDH)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " kt")
+      let s = ag_matmul(qr kt GBL GDH GBL)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " scores")
+      let sc = 1.0 / sqrt(toFloat(GDH))
+      let ss = ag_scale(s sc GBL * GBL)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " scale")
+      let mk = ag_leaf(G_MASK)
+      let sm = ag_add(ss mk GBL * GBL)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " mask-add")
+      let pp = ag_softmax(sm GBL GBL)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " softmax")
+      let o = ag_matmul(pp v GBL GBL GDH)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " attn-out")
+      let z = ag_matmul(o wo GBL GDH GD)
+      cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " wo")
+      if acc < 0 {
+        acc = z
+      } else {
+        acc = ag_add(acc z GBL * GD)
+        cp_ck("blk" + toString(blk) + " hd" + toString(hd) + " acc")
+      }
+      hd = hd + 1
+    }
+    let r1 = ag_add(x acc GBL * GD)
+    cp_ck("blk" + toString(blk) + " r1")
+    let ln2 = ag_layernorm(r1 GBL GD)
+    if GAFF == 1 {
+      let fbase2 = pbase + GNH * 4
+      ln2 = ag_mulcols(ln2 ag_leaf(G_H[fbase2 + 6]) GBL GD)
+      ln2 = ag_addcols(ln2 ag_leaf(G_H[fbase2 + 7]) GBL GD)
+    }
+    cp_ck("blk" + toString(blk) + " ln2")
+    let fbase = pbase + GNH * 4
+    let w1 = ag_leaf(G_H[fbase])
+    let b1 = ag_leaf(G_H[fbase + 1])
+    let w2 = ag_leaf(G_H[fbase + 2])
+    let b2 = ag_leaf(G_H[fbase + 3])
+    let f1 = ag_matmul(ln2 w1 GBL GD GFF)
+    cp_ck("blk" + toString(blk) + " f1")
+    let f1b = ag_addcols(f1 b1 GBL GFF)
+    cp_ck("blk" + toString(blk) + " f1b")
+    let act = ag_relu(f1b GBL * GFF)
+    cp_ck("blk" + toString(blk) + " relu")
+    let f2 = ag_matmul(act w2 GBL GFF GD)
+    cp_ck("blk" + toString(blk) + " f2")
+    let f2b = ag_addcols(f2 b2 GBL GD)
+    cp_ck("blk" + toString(blk) + " f2b")
+    x = ag_add(r1 f2b GBL * GD)
+    cp_ck("blk" + toString(blk) + " out")
+    blk = blk + 1
+  }
+  let lnf = ag_layernorm(x GBL GD)
+  cp_ck("lnf")
+  let bc = ag_leaf(G_H[GBC_I])
+  let lg = 0
+  let eT = ag_transpose(emb GV GD)
+  cp_ck("eT")
+  lg = ag_matmul(lnf eT GBL GD GV)
+  cp_ck("logits")
+  let lgb = ag_addcols(lg bc GBL GV)
+  cp_ck("logits+bias")
+  return lgb
+}
+
+print("==============================================================")
+print(" GPT 容量探针  GD=" + toString(GD) + " GFF=" + toString(GFF) +
+      " GNH=" + toString(GNH) + " GNB=" + toString(GNB) + " GDH=" + toString(GDH) +
+      " GBL=" + toString(GBL))
+print(" gpuTensorReady = " + toString(gpuTensorReady()) + "   gpuBackend = " + toString(gpuBackend()))
+print("--------------------------------------------------------------")
+
+if gpuTensorReady() == 0 {
+  print("OpenCL 不可用，退出")
+  exit(1)
+}
+CP_HANDLE_CAP = gpuTensorStats(5)
+
+gp_init()
+print(" [init] err=" + toString(gpuTensorError()) + " E=" + toString(G_H[0]) +
+      "  bc=" + toString(G_H[GNP - 1]))
+gp_make_consts()
+print(" [consts] err=" + toString(gpuTensorError()) + " ropeP=" + toString(ROPE_P) +
+      " ropeC=" + toString(ROPE_C) + " ropeS=" + toString(ROPE_S) + " mask=" + toString(G_MASK))
+gp_build_data()
+gp_batch(0)
+print(" [batch] err=" + toString(gpuTensorError()) + " xoh=" + toString(G_XOH) + " tyb=" + toString(G_TYB))
+let hLoss = gpuTensorFrom(zeros(GBL))
+let cpFails = 0
+
+print(" params = " + toString(GTOT) + "   param groups = " + toString(GNP) +
+      "   param handles = " + toString(3 * GNP))
+cp_rope_equiv()
+print(" tape cap = " + toString(MAXN) + "   handle cap = " + toString(CP_HANDLE_CAP))
+print(" [setup] used=" + toString(cp_used()) + " peak=" + toString(cp_peak()) +
+      " high=" + toString(gpuTensorStats(2)))
+if cp_err("setup") != 0 {
+  cpFails = cpFails + 1
+}
+
+// ---- 阶段 A：纯前向（不含 CE），看 tape 节点数与激活句柄 ----
+ag_reset()
+let tA = time()
+let lg = cp_dbg_forward()
+let msA = time() - tA
+let eA = cp_err("forward")
+print(" [fwd] nodes=" + toString(AG_LEN) + " used=" + toString(cp_used()) +
+      " peak=" + toString(cp_peak()) + " time=" + toString(round(msA * 10.0) / 10.0) + " ms")
+ag_free_vals()
+gpuTensorFree(G_XOH)
+gpuTensorFree(G_TYB)
+
+// ---- 阶段 B：一个 micro-batch（前向 + 反向 + 梯度回传） ----
+let tB = time()
+let lB = gp_micro(1 hLoss)
+let msB = time() - tB
+let eB = cp_err("micro#1(cold)")
+print(" [step cold] loss=" + toString(round(lB * 1000000.0) / 1000000.0) +
+      " time=" + toString(round(msB * 10.0) / 10.0) + " ms  peak=" + toString(cp_peak()))
+
+let tB2 = time()
+let lB2 = gp_micro(2 hLoss)
+let msB2 = time() - tB2
+let eB2 = cp_err("micro#2(warm)")
+print(" [step warm] loss=" + toString(round(lB2 * 1000000.0) / 1000000.0) +
+      " time=" + toString(round(msB2 * 10.0) / 10.0) + " ms  peak=" + toString(cp_peak()) +
+      " used=" + toString(cp_used()))
+
+// ---- 阶段 B2：热态重复（time() 分辨率 15.6ms，单次测不准） ----
+// 前向：先测 CPU 侧入队耗时，再测同步等待，区分 CPU/GPU 瓶颈
+let tF5 = time()
+let kf5 = 0
+while kf5 < 5 {
+  gp_batch(3)
+  ag_reset()
+  let lg5 = cp_dbg_forward()
+  ag_free_vals()
+  gpuTensorFree(G_XOH)
+  gpuTensorFree(G_TYB)
+  kf5 = kf5 + 1
+}
+let tF5e = time()
+gpuTensorTo(G_H[0] 1)
+let tF5s = time()
+print(" [fwd] enqueue=" + toString(round((tF5e - tF5) * 10.0) / 10.0) +
+      " ms/5  wait=" + toString(round((tF5s - tF5e) * 10.0) / 10.0) + " ms")
+
+let tS5 = time()
+let ks5 = 0
+let ls5 = 0.0
+while ks5 < 5 {
+  ls5 = gp_micro(3 hLoss)
+  ks5 = ks5 + 1
+}
+let msS5 = (time() - tS5) / 5.0
+let eS5 = cp_err("step avg5")
+print(" [step avg5] " + toString(round(msS5 * 10.0) / 10.0) + " ms")
+
+// ---- 运行时单次调用开销（判断 CPU/GPU 瓶颈） ----
+let hc1 = gpuTensorFrom(zeros(1))
+let tc0 = time()
+let kc = 0
+while kc < 2000 {
+  let hc2 = gpuTensorScale(hc1 1.0 1)
+  gpuTensorFree(hc2)
+  kc = kc + 1
+}
+let tc1 = time()
+gpuTensorTo(hc1 1)
+let tc2 = time()
+print(" [call] 2000 ops: cpu=" + toString(round((tc1 - tc0) * 10.0) / 10.0) +
+      " ms  wait=" + toString(round((tc2 - tc1) * 10.0) / 10.0) + " ms")
+gpuTensorFree(hc1)
+
+// ---- 阶段 C：优化器更新（AdamW 会为每组梯度建临时张量） ----
+let tC = time()
+gp_opt_step(gp_lr(GSTEP) 1.0 - gp_bc(GSTEP + 1 B1) 1.0 - gp_bc(GSTEP + 1 B2))
+let msC = time() - tC
+let eC = cp_err("opt_step")
+print(" [opt] |g|=" + toString(round(GNORM * 1000.0) / 1000.0) +
+      " time=" + toString(round(msC * 10.0) / 10.0) + " ms  peak=" + toString(cp_peak()) +
+      " used=" + toString(cp_used()))
+
+// ---- 可选：真训练若干 epoch，确认 10M 规模不只是能跑一步 ----
+let cpTrainLoss = 0.0
+if CP_TRAIN == 1 {
+  gpuTensorFree(hLoss)
+  // CUDA 后端足够快，跑满 20 epoch 看精度上限；OpenCL 保持 5 epoch
+  // 以免超过 CLI 的 30s 运行超时。
+  // 学习率按步数配：20 epoch（140 步）用 0.002；5 epoch（35 步）用 0.02。
+  // 实测 25M/GBL512 的 val：0.02→0.2435, 0.01→0.1851, 0.005→0.1580,
+  // 0.002→0.1535（最优）, 0.001→0.1577。
+  if gpuBackend() == 3 {
+    GEPOCHS = 10
+    GLR = 0.002
+    GWARM = 21
+  } else {
+    GEPOCHS = 3
+    GLR = 0.02
+    GWARM = 21
+  }
+  GSTEP = 0
+  let tT = time()
+  cpTrainLoss = gp_train()
+  let msT = time() - tT
+  print("--------------------------------------------------------------")
+  print(" [train] final=" + toString(round(cpTrainLoss * 1000000.0) / 1000000.0) +
+        "  val=" + toString(round(GVAL_LOSS * 1000000.0) / 1000000.0) +
+        "  ppl=" + toString(round(exp(GVAL_LOSS) * 1000.0) / 1000.0) +
+        "  time=" + toString(round(msT * 100.0) / 100.0) + " ms")
+  if cpTrainLoss > 1.2 or GVAL_LOSS > 1.2 {
+    print(" FAIL 10M 规模未学会词预测")
+    cpFails = cpFails + 1
+  }
+} else {
+  gpuTensorFree(hLoss)
+}
+
+// ---- 结论 ----
+let peak = cp_peak()
+let head = toFloat(CP_HANDLE_CAP - peak)
+print("--------------------------------------------------------------")
+print(" 峰值句柄 = " + toString(peak) + " / " + toString(CP_HANDLE_CAP) +
+      "   余量 = " + toString(head))
+print(" 峰值 tape 节点 = " + toString(AG_LEN) + " / " + toString(MAXN))
+let eAll = eA + eB + eB2 + eC
+if eAll != 0 {
+  print(" VERDICT: 容量不足（首个失败见上面的 [err]；错误码 4 = 句柄池满）")
+  cpFails = cpFails + 1
+} else if peak >= CP_HANDLE_CAP - 64 {
+  print(" VERDICT: 可跑通，但句柄余量 < 64，扩大规模/加层会立刻撞上限")
+} else {
+  print(" VERDICT: 可跑通，句柄与 tape 均有余量")
+}
+print(" CAPACITY PROBE DONE  failures=" + toString(cpFails))
+if cpFails > 0 {
+  exit(1)
+}
+exit(0)

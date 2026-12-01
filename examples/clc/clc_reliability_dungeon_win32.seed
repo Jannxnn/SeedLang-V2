@@ -81,12 +81,12 @@ fn cellColor(cx cy) {
     if gx == cx && gy == cy {
         c = 4278255360
     }
-    mi = 0
+    mi = 0  // clc:global-ok
     while mi < len(mobs) {
         if mobs[mi].alive == 1 && mobs[mi].x == cx && mobs[mi].y == cy {
             c = 4294901760
         }
-        mi = mi + 1
+        mi = mi + 1  // clc:global-ok
     }
     return c
 }

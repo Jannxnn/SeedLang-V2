@@ -1,0 +1,434 @@
+// gpu_ops_smoke.seed —— Transformer 基础 GPU 算子的数值冒烟测试
+//
+// 覆盖：add/sub/mul/scale/exp、rowsum、softmax(+bwd)、layernorm(+bwd)、
+//       transpose、mulcols/addcols。每个算子与语言内 CPU 参考实现对拍。
+//
+// 运行：
+//   node dist/cli.js bench/nn/gpu_ops_smoke.seed --compile-c --gpu
+
+M = 4
+N = 6
+EPS = 0.00001
+fails = 0
+
+fn make_a(n) {
+  let out = []
+  let i = 0
+  while i < n {
+    let v = toFloat(i % 7) - 3.0 + toFloat(i) * 0.01
+    push(out v)
+    i = i + 1
+  }
+  return out
+}
+
+fn make_b(n) {
+  let out = []
+  let i = 0
+  while i < n {
+    let v = 0.5 - toFloat(i % 5) * 0.25
+    push(out v)
+    i = i + 1
+  }
+  return out
+}
+
+fn maxdiff(got: [double] want: [double] n) {
+  let m = 0.0
+  let i = 0
+  while i < n {
+    let d = got[i] - want[i]
+    if d < 0.0 {
+      d = -d
+    }
+    if d > m {
+      m = d
+    }
+    i = i + 1
+  }
+  return m
+}
+
+fn check(tag got: [double] want: [double] n tol) {
+  let d = maxdiff(got want n)
+  if d <= tol {
+    print("PASS " + tag + "  maxdiff=" + toString(d))
+    return 0
+  }
+  print("FAIL " + tag + "  maxdiff=" + toString(d))
+  return 1
+}
+
+fn ref_add(a: [double] b: [double] n) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out a[i] + b[i])
+    i = i + 1
+  }
+  return out
+}
+
+fn ref_sub(a: [double] b: [double] n) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out a[i] - b[i])
+    i = i + 1
+  }
+  return out
+}
+
+fn ref_mul(a: [double] b: [double] n) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out a[i] * b[i])
+    i = i + 1
+  }
+  return out
+}
+
+fn ref_scale(a: [double] s n) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out a[i] * s)
+    i = i + 1
+  }
+  return out
+}
+
+fn ref_exp(a: [double] n) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out exp(a[i]))
+    i = i + 1
+  }
+  return out
+}
+
+fn ref_rowsum(x: [double] rows cols) {
+  let out = []
+  let r = 0
+  while r < rows {
+    let s = 0.0
+    let j = 0
+    while j < cols {
+      s = s + x[r * cols + j]
+      j = j + 1
+    }
+    push(out s)
+    r = r + 1
+  }
+  return out
+}
+
+fn ref_softmax(x: [double] rows cols) {
+  let out = []
+  let r = 0
+  while r < rows {
+    let base = r * cols
+    let mx = x[base]
+    let j = 1
+    while j < cols {
+      if x[base + j] > mx {
+        mx = x[base + j]
+      }
+      j = j + 1
+    }
+    let s = 0.0
+    j = 0
+    while j < cols {
+      s = s + exp(x[base + j] - mx)
+      j = j + 1
+    }
+    j = 0
+    while j < cols {
+      let v = exp(x[base + j] - mx) / s
+      push(out v)
+      j = j + 1
+    }
+    r = r + 1
+  }
+  return out
+}
+
+fn ref_softmax_bwd(y: [double] dy: [double] rows cols) {
+  let out = []
+  let r = 0
+  while r < rows {
+    let base = r * cols
+    let dot = 0.0
+    let j = 0
+    while j < cols {
+      dot = dot + y[base + j] * dy[base + j]
+      j = j + 1
+    }
+    j = 0
+    while j < cols {
+      let v = y[base + j] * (dy[base + j] - dot)
+      push(out v)
+      j = j + 1
+    }
+    r = r + 1
+  }
+  return out
+}
+
+fn ref_layernorm(x: [double] rows cols eps) {
+  let out = []
+  let r = 0
+  while r < rows {
+    let base = r * cols
+    let mean = 0.0
+    let j = 0
+    while j < cols {
+      mean = mean + x[base + j]
+      j = j + 1
+    }
+    mean = mean / toFloat(cols)
+    let vr = 0.0
+    j = 0
+    while j < cols {
+      let d = x[base + j] - mean
+      vr = vr + d * d
+      j = j + 1
+    }
+    vr = vr / toFloat(cols)
+    let inv = 1.0 / sqrt(vr + eps)
+    j = 0
+    while j < cols {
+      let v = (x[base + j] - mean) * inv
+      push(out v)
+      j = j + 1
+    }
+    r = r + 1
+  }
+  return out
+}
+
+fn ref_layernorm_bwd(x: [double] dy: [double] rows cols eps) {
+  let out = []
+  let r = 0
+  while r < rows {
+    let base = r * cols
+    let mean = 0.0
+    let j = 0
+    while j < cols {
+      mean = mean + x[base + j]
+      j = j + 1
+    }
+    mean = mean / toFloat(cols)
+    let vr = 0.0
+    j = 0
+    while j < cols {
+      let d = x[base + j] - mean
+      vr = vr + d * d
+      j = j + 1
+    }
+    vr = vr / toFloat(cols)
+    let inv = 1.0 / sqrt(vr + eps)
+    let mdy = 0.0
+    let mdn = 0.0
+    j = 0
+    while j < cols {
+      let norm = (x[base + j] - mean) * inv
+      mdy = mdy + dy[base + j]
+      mdn = mdn + dy[base + j] * norm
+      j = j + 1
+    }
+    mdy = mdy / toFloat(cols)
+    mdn = mdn / toFloat(cols)
+    j = 0
+    while j < cols {
+      let norm = (x[base + j] - mean) * inv
+      let v = inv * (dy[base + j] - mdy - norm * mdn)
+      push(out v)
+      j = j + 1
+    }
+    r = r + 1
+  }
+  return out
+}
+
+fn ref_transpose(x: [double] rows cols) {
+  let out = []
+  let c = 0
+  while c < cols {
+    let r = 0
+    while r < rows {
+      push(out x[r * cols + c])
+      r = r + 1
+    }
+    c = c + 1
+  }
+  return out
+}
+
+fn ref_mulcols(x: [double] g: [double] rows cols) {
+  let out = []
+  let i = 0
+  while i < rows * cols {
+    push(out x[i] * g[i % cols])
+    i = i + 1
+  }
+  return out
+}
+
+fn ref_addcols(x: [double] b: [double] rows cols) {
+  let out = []
+  let i = 0
+  while i < rows * cols {
+    push(out x[i] + b[i % cols])
+    i = i + 1
+  }
+  return out
+}
+
+fn ref_sigmoid(x: [double] n) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out 1.0 / (1.0 + exp(-x[i])))
+    i = i + 1
+  }
+  return out
+}
+
+fn ref_sigmoid_bwd(y: [double] dy: [double] n) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out dy[i] * y[i] * (1.0 - y[i]))
+    i = i + 1
+  }
+  return out
+}
+
+fn ref_tanh(x: [double] n) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out (exp(2.0 * x[i]) - 1.0) / (exp(2.0 * x[i]) + 1.0))
+    i = i + 1
+  }
+  return out
+}
+
+fn ref_tanh_bwd(y: [double] dy: [double] n) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out dy[i] * (1.0 - y[i] * y[i]))
+    i = i + 1
+  }
+  return out
+}
+
+print("gpuTensorReady = " + toString(gpuTensorReady()))
+if gpuTensorReady() == 0 {
+  print("OpenCL 不可用")
+  exit(1)
+}
+
+TOTAL = M * N
+a = make_a(TOTAL)
+b = make_b(TOTAL)
+gamma = [1.5 -0.5 0.25 2.0 -1.0 0.75]
+
+hA = gpuTensorFrom(a)
+hB = gpuTensorFrom(b)
+hG = gpuTensorFrom(gamma)
+
+hAdd = gpuTensorAdd(hA hB TOTAL)
+fails = fails + check("add" gpuTensorTo(hAdd TOTAL) ref_add(a b TOTAL) TOTAL 0.000001)
+gpuTensorFree(hAdd)
+
+hSub = gpuTensorSub(hA hB TOTAL)
+fails = fails + check("sub" gpuTensorTo(hSub TOTAL) ref_sub(a b TOTAL) TOTAL 0.000001)
+gpuTensorFree(hSub)
+
+hMul = gpuTensorMul(hA hB TOTAL)
+fails = fails + check("mul" gpuTensorTo(hMul TOTAL) ref_mul(a b TOTAL) TOTAL 0.000001)
+gpuTensorFree(hMul)
+
+hMulIn = gpuTensorScale(hA 1.0 TOTAL)
+gpuTensorMulInto(hMulIn hB TOTAL)
+fails = fails + check("mul_into" gpuTensorTo(hMulIn TOTAL) ref_mul(a b TOTAL) TOTAL 0.000001)
+gpuTensorFree(hMulIn)
+
+hScale = gpuTensorScale(hA 2.5 TOTAL)
+fails = fails + check("scale" gpuTensorTo(hScale TOTAL) ref_scale(a 2.5 TOTAL) TOTAL 0.000001)
+gpuTensorFree(hScale)
+
+hExp = gpuTensorExp(hA TOTAL)
+fails = fails + check("exp" gpuTensorTo(hExp TOTAL) ref_exp(a TOTAL) TOTAL 0.00001)
+gpuTensorFree(hExp)
+
+hRow = gpuTensorRowSum(hA M N)
+fails = fails + check("rowsum" gpuTensorTo(hRow M) ref_rowsum(a M N) M 0.000001)
+gpuTensorFree(hRow)
+
+hS = gpuTensorSoftmax(hA M N)
+s = gpuTensorTo(hS TOTAL)
+fails = fails + check("softmax" s ref_softmax(a M N) TOTAL 0.000001)
+
+hSB = gpuTensorSoftmaxBwd(hS hB M N)
+fails = fails + check("softmax_bwd" gpuTensorTo(hSB TOTAL) ref_softmax_bwd(s b M N) TOTAL 0.00001)
+gpuTensorFree(hSB)
+
+hLN = gpuTensorLayernorm(hA M N EPS)
+ln = gpuTensorTo(hLN TOTAL)
+fails = fails + check("layernorm" ln ref_layernorm(a M N EPS) TOTAL 0.00001)
+
+hLNB = gpuTensorLayernormBwd(hA hB M N EPS)
+fails = fails + check("layernorm_bwd" gpuTensorTo(hLNB TOTAL) ref_layernorm_bwd(a b M N EPS) TOTAL 0.0001)
+gpuTensorFree(hLNB)
+
+hT = gpuTensorTranspose(hA M N)
+fails = fails + check("transpose" gpuTensorTo(hT TOTAL) ref_transpose(a M N) TOTAL 0.000001)
+gpuTensorFree(hT)
+
+hMC = gpuTensorMulCols(hA hG M N)
+fails = fails + check("mulcols" gpuTensorTo(hMC TOTAL) ref_mulcols(a gamma M N) TOTAL 0.000001)
+gpuTensorFree(hMC)
+
+hAC = gpuTensorAddCols(hA hG M N)
+fails = fails + check("addcols" gpuTensorTo(hAC TOTAL) ref_addcols(a gamma M N) TOTAL 0.000001)
+gpuTensorFree(hAC)
+
+hSig = gpuTensorScale(hA 1.0 TOTAL)
+gpuTensorSigmoid(hSig TOTAL)
+sigv = gpuTensorTo(hSig TOTAL)
+fails = fails + check("sigmoid" sigv ref_sigmoid(a TOTAL) TOTAL 0.000001)
+
+hSigB = gpuTensorScale(hB 1.0 TOTAL)
+gpuTensorSigmoidBwd(hSigB hSig TOTAL)
+fails = fails + check("sigmoid_bwd" gpuTensorTo(hSigB TOTAL) ref_sigmoid_bwd(sigv b TOTAL) TOTAL 0.000001)
+gpuTensorFree(hSigB)
+
+hTan = gpuTensorScale(hA 1.0 TOTAL)
+gpuTensorTanh(hTan TOTAL)
+tanv = gpuTensorTo(hTan TOTAL)
+fails = fails + check("tanh" tanv ref_tanh(a TOTAL) TOTAL 0.000001)
+
+hTanB = gpuTensorScale(hB 1.0 TOTAL)
+gpuTensorTanhBwd(hTanB hTan TOTAL)
+fails = fails + check("tanh_bwd" gpuTensorTo(hTanB TOTAL) ref_tanh_bwd(tanv b TOTAL) TOTAL 0.000001)
+gpuTensorFree(hTanB)
+
+gpuTensorFree(hSig)
+gpuTensorFree(hTan)
+gpuTensorFree(hS)
+gpuTensorFree(hLN)
+gpuTensorFree(hG)
+gpuTensorFree(hB)
+gpuTensorFree(hA)
+
+print("FAILURES = " + toString(fails))
+if fails > 0 {
+  exit(1)
+}
+print("GPU OPS SMOKE PASS")

@@ -1,0 +1,115 @@
+// gpu_batched_check.seed —— gpuTensorMatmulB 与逐批 gpuTensorMatmul 对拍
+//
+// 目的：头维度批处理（GBAT）依赖批量 GEMM。这里对三种布局各做一次
+// 「一次 batched 调用」 vs 「batch 次单矩阵调用」的逐元素对拍，
+// max|diff| 必须为 0（同一 cuBLAS、同一累加顺序）。
+//
+// 运行：node dist/cli.js bench/nn/gpu_batched_check.seed --compile-c --gpu
+
+M = 8
+K = 16
+P = 6
+BATCH = 4
+TOL = 0.000001
+
+rngState = 20261202
+
+fn rnd() {
+  rngState = (rngState * 16807) % 2147483647
+  return rngState / 2147483647.0
+}
+
+fn mkarr(n: int) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out rnd() * 2.0 - 1.0)
+    i = i + 1
+  }
+  return out
+}
+
+// 比较 batched 结果的第 off 段（n 个元素）与单批结果
+fn segdiff(hall: int hseg: int off: int n: int total: int) {
+  let vc = gpuTensorTo(hall total)
+  let vs = gpuTensorTo(hseg n)
+  let d = 0.0
+  let i = 0
+  while i < n {
+    let e = vc[off + i] - vs[i]
+    if e < 0.0 {
+      e = -e
+    }
+    if e > d {
+      d = e
+    }
+    i = i + 1
+  }
+  return d
+}
+
+fn report(tag: string d: double) {
+  if d > TOL {
+    print("FAIL " + tag + "  max|diff|=" + toString(d))
+    return 1
+  }
+  print("PASS " + tag + "  max|diff|=" + toString(d))
+  return 0
+}
+
+fails = 0
+
+// ---- mode 0：C_b(M×P) = A(M×K)·W_b(K×P)，A 共享 ----
+A0 = gpuTensorFrom(mkarr(M * K))
+W0 = gpuTensorFrom(mkarr(BATCH * K * P))
+C0 = gpuTensorMatmulB(A0 W0 M K P BATCH 0)
+let b = 0
+while b < BATCH {
+  let wb = gpuTensorGather(W0 b * K * P K * P)
+  let cb = gpuTensorMatmul(A0 wb M K P)
+  let d = segdiff(C0 cb b * M * P M * P BATCH * M * P)
+  fails = fails + report("mode0 head " + toString(b) d)
+  gpuTensorFree(wb)
+  gpuTensorFree(cb)
+  b = b + 1
+}
+
+// ---- mode 2：C_b(M×P) = X_b(M×K)·Y_bᵀ(P×K) ----
+X2 = gpuTensorFrom(mkarr(BATCH * M * K))
+Y2 = gpuTensorFrom(mkarr(BATCH * P * K))
+C2 = gpuTensorMatmulB(X2 Y2 M K P BATCH 2)
+b = 0
+while b < BATCH {
+  let xb = gpuTensorGather(X2 b * M * K M * K)
+  let yb = gpuTensorGather(Y2 b * P * K P * K)
+  let cb = gpuTensorMatmulNT(xb yb M K P)
+  let d = segdiff(C2 cb b * M * P M * P BATCH * M * P)
+  fails = fails + report("mode2 head " + toString(b) d)
+  gpuTensorFree(xb)
+  gpuTensorFree(yb)
+  gpuTensorFree(cb)
+  b = b + 1
+}
+
+// ---- mode 1：C_b(K×P) = X_bᵀ(M×K)·W_b(M×P) ----
+X1 = gpuTensorFrom(mkarr(BATCH * M * K))
+W1 = gpuTensorFrom(mkarr(BATCH * M * P))
+C1 = gpuTensorMatmulB(X1 W1 M K P BATCH 1)
+b = 0
+while b < BATCH {
+  let xb = gpuTensorGather(X1 b * M * K M * K)
+  let wb = gpuTensorGather(W1 b * M * P M * P)
+  let cb = gpuTensorMatmulTN(xb wb M K P)
+  let d = segdiff(C1 cb b * K * P K * P BATCH * K * P)
+  fails = fails + report("mode1 head " + toString(b) d)
+  gpuTensorFree(xb)
+  gpuTensorFree(wb)
+  gpuTensorFree(cb)
+  b = b + 1
+}
+
+if fails > 0 {
+  print("FAIL batched matmul parity: " + toString(fails))
+  exit(1)
+}
+print("PASS batched matmul parity")

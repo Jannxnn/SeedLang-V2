@@ -114,7 +114,7 @@ fn addEnemy(x y hp type) {
     enemyAlive[idx] = 1
     enemySize[idx] = 10 + type * 4
     enemyFireTimer[idx] = random(30 90)
-    enemyCount = enemyCount + 1
+    enemyCount = enemyCount + 1  // clc:global-ok
 }
 
 fn addBullet(x y vx vy type dmg) {
@@ -126,7 +126,7 @@ fn addBullet(x y vx vy type dmg) {
     bulletType[idx] = type
     bulletDmg[idx] = dmg
     bulletAlive[idx] = 1
-    bulletCount = bulletCount + 1
+    bulletCount = bulletCount + 1  // clc:global-ok
 }
 
 fn addEBullet(x y vx vy) {
@@ -136,7 +136,7 @@ fn addEBullet(x y vx vy) {
     eBulletVx[idx] = vx
     eBulletVy[idx] = vy
     eBulletAlive[idx] = 1
-    eBulletCount = eBulletCount + 1
+    eBulletCount = eBulletCount + 1  // clc:global-ok
 }
 
 fn addParticle(x y vx vy color life size) {
@@ -150,7 +150,7 @@ fn addParticle(x y vx vy color life size) {
     particleLife[idx] = life
     particleMaxLife[idx] = life
     particleSize[idx] = size
-    particleCount = particleCount + 1
+    particleCount = particleCount + 1  // clc:global-ok
 }
 
 fn spawnEnemy() {
@@ -246,16 +246,16 @@ fn updatePlayer() {
 }
 
 fn updateEnemies() {
-    spawnTimer = spawnTimer + 1
+    spawnTimer = spawnTimer + 1  // clc:global-ok
     if spawnTimer >= spawnInterval {
-        spawnTimer = 0
+        spawnTimer = 0  // clc:global-ok
         spawnEnemy()
     }
-    difficultyTimer = difficultyTimer + 1
+    difficultyTimer = difficultyTimer + 1  // clc:global-ok
     if difficultyTimer > 1800 {
-        difficultyTimer = 0
-        wave = wave + 1
-        if spawnInterval > 30 { spawnInterval = spawnInterval - 5 }
+        difficultyTimer = 0  // clc:global-ok
+        wave = wave + 1  // clc:global-ok
+        if spawnInterval > 30 { spawnInterval = spawnInterval - 5 }  // clc:global-ok
     }
     i = 0
     while i < enemyCount {
@@ -359,7 +359,7 @@ fn updateBullets() {
                     bonus = enemyMaxHp[ei] * 10 * player.combo
                     player.score = player.score + bonus
                     spawnExplosion(enemyX[ei] enemyY[ei] 26 0xFFFF4400 0xFFFF8800)
-                    shakeDur = 6
+                    shakeDur = 6  // clc:global-ok
                 }
                 break
             }
@@ -413,8 +413,8 @@ fn checkPlayerHit() {
                 player.invincible = 60
                 player.combo = 0
                 spawnExplosion(player.x player.y 25 0xFF00CCFF 0xFFFFFFFF)
-                shakeDur = 10
-                flashAlpha = 200
+                shakeDur = 10  // clc:global-ok
+                flashAlpha = 200  // clc:global-ok
                 enemyAlive[i] = 0
                 break
             }
@@ -431,8 +431,8 @@ fn checkPlayerHit() {
                 player.invincible = 40
                 player.combo = 0
                 spawnSpark(eBulletX[i] eBulletY[i] 8 0xFFFF6600)
-                shakeDur = 4
-                flashAlpha = 120
+                shakeDur = 4  // clc:global-ok
+                flashAlpha = 120  // clc:global-ok
                 eBulletAlive[i] = 0
             }
         }
@@ -457,7 +457,7 @@ fn compactEnemies() {
         }
         i = i + 1
     }
-    enemyCount = write
+    enemyCount = write  // clc:global-ok
 }
 
 fn compactBullets() {
@@ -476,7 +476,7 @@ fn compactBullets() {
         }
         i = i + 1
     }
-    bulletCount = write
+    bulletCount = write  // clc:global-ok
 }
 
 fn compactEBullets() {
@@ -493,7 +493,7 @@ fn compactEBullets() {
         }
         i = i + 1
     }
-    eBulletCount = write
+    eBulletCount = write  // clc:global-ok
 }
 
 fn compactParticles() {
@@ -513,7 +513,7 @@ fn compactParticles() {
         }
         i = i + 1
     }
-    particleCount = write
+    particleCount = write  // clc:global-ok
 }
 
 fn drawPlayer() {
@@ -713,7 +713,7 @@ fn drawFlash() {
     if flashAlpha > 0 {
         c = 0xFF000000 | (flashAlpha * 0x010000) | (flashAlpha * 0x0100) | flashAlpha
         win32.fillRect(0 0 SW SH c)
-        flashAlpha = flashAlpha - 15
+        flashAlpha = flashAlpha - 15  // clc:global-ok
         if flashAlpha < 0 { flashAlpha = 0 }
     }
 }
@@ -738,7 +738,7 @@ fn render() {
     if shakeDur > 0 {
         shakeX = random(0 - 3 3)
         shakeY = random(0 - 3 3)
-        shakeDur = shakeDur - 1
+        shakeDur = shakeDur - 1  // clc:global-ok
     } else {
         shakeX = 0
         shakeY = 0

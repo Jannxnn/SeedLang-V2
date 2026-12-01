@@ -1,0 +1,505 @@
+// ============================================================================
+// win32_raycast_lab.seed —— 语言可行性验证场景
+//
+// 目的不是"做一个炫技 demo"，而是拿一个**对语言有真实压力**的场景来压 SeedLang：
+//   ① 每帧重建上万 int 的顶点数组（gpu.mesh 的交接收费）
+//   ② 每帧 48 个刚体的积分 + 碰撞（浮点循环）
+//   ③ 每帧 288 次 CPU 光线-AABB 求交（"光追"里最便宜的那一层：点光遮挡）
+//   ④ 把这些结果喂给 GPU 的体积散射 / 平面反射 / 尘埃粒子
+//   ⑤ 语言自己统计帧时间与顶点数并显示
+//
+// 跑法：
+//   node dist/cli.js examples/clc/win32_raycast_lab.seed --compile-c --subsystem windows -o scratch/lab.c
+//   gcc ... lab.c tools/clc/sl_win32_rt.c tools/clc/sl_gpu_rt.c -o scratch/lab.exe
+//   环境变量：SEED_BALLS（球数，默认 48）、SEED_LAB_NOGC / SEED_LAB_NORAY 可关掉单项做 A/B
+// ============================================================================
+
+// ---------------- 常量 ----------------
+RX = 7.0          // 房间半宽（x）
+RZ = 9.0          // 房间半深（z）
+RH = 5.0          // 房高
+GRAV = -9.8       // 重力
+DT = 0.016        // 固定步长（不吃真实 dt：可复现，便于对比性能）
+REST = 0.62       // 反弹系数
+NF = 0.985        // 空气阻尼
+
+// 聚光灯（也是 raycast 的光源位置）。位置可用 SEED_LAB_SPOTX100 / SPOTZ100 横移
+// （单位 cm），用来判断画面上的异常带子是「跟着灯走」还是「钉在几何/雾上」。
+SPX = win32.envInt("SEED_LAB_SPOTX100", 0) * 0.01
+SPY = RH - 0.35
+SPZ = win32.envInt("SEED_LAB_SPOTZ100", -100) * 0.01
+// 功率与 beams 共用同一个开关（默认 140 = beams 的 F4 默认档）。
+// 以前这里硬编码 260，同是「聚光灯」却比 beams 亮 86% —— 那是两套参数分叉，不是设计。
+SPW = win32.envInt("SEED_SPOT_POWER", 140)
+
+// ---------------- 顶点缓冲 ----------------
+VB = []
+VI = 0
+
+// 顶点：世界坐标*256 / 法线*256 / uv*1024 / 颜色 / 自发光 / alpha / flags
+fn vert(wx wy wz nx ny nz uu vv col emis alfa flags) {
+    VB[VI] = int(wx * 256.0)
+    VB[VI + 1] = int(wy * 256.0)
+    VB[VI + 2] = int(wz * 256.0)
+    VB[VI + 3] = int(nx * 256.0)
+    VB[VI + 4] = int(ny * 256.0)
+    VB[VI + 5] = int(nz * 256.0)
+    VB[VI + 6] = int(uu * 1024.0)
+    VB[VI + 7] = int(vv * 1024.0)
+    VB[VI + 8] = col
+    VB[VI + 9] = emis
+    VB[VI + 10] = alfa
+    VB[VI + 11] = flags
+    VI = VI + 12  // clc:global-ok
+}
+
+fn tri(ax ay az bx by bz cx cy cz nx ny nz col) {
+    vert(ax ay az nx ny nz 0.0 0.0 col 0 255 0)
+    vert(bx by bz nx ny nz 0.5 0.0 col 0 255 0)
+    vert(cx cy cz nx ny nz 0.5 0.5 col 0 255 0)
+}
+
+// 朝上的水平面（地面 / 天花板反面）
+fn quadY(y x0 z0 x1 z1 nx ny nz col) {
+    tri(x0 y z0  x1 y z0  x1 y z1  nx ny nz col)
+    tri(x0 y z0  x1 y z1  x0 y z1  nx ny nz col)
+}
+
+// 竖直面，法线沿 ±X
+fn quadX(x y0 z0 y1 z1 nx col) {
+    tri(x y0 z1  x y0 z0  x y1 z0  nx 0.0 0.0 col)
+    tri(x y0 z1  x y1 z0  x y1 z1  nx 0.0 0.0 col)
+}
+
+// 竖直面，法线沿 ±Z
+fn quadZ(z x0 y0 x1 y1 nz col) {
+    tri(x0 y0 z  x1 y0 z  x1 y1 z  0.0 0.0 nz col)
+    tri(x0 y0 z  x1 y1 z  x0 y1 z  0.0 0.0 nz col)
+}
+
+// 立方体（6 面，法线朝外）
+fn cube(cx cy cz h col) {
+    tri(cx-h cy-h cz-h  cx+h cy-h cz-h  cx+h cy-h cz+h  0.0 1.0 0.0 col)
+    tri(cx-h cy-h cz-h  cx+h cy-h cz+h  cx-h cy-h cz+h  0.0 1.0 0.0 col)
+    tri(cx-h cy+h cz+h  cx+h cy+h cz+h  cx+h cy+h cz-h  0.0 -1.0 0.0 col)
+    tri(cx-h cy+h cz+h  cx+h cy+h cz-h  cx-h cy+h cz-h  0.0 -1.0 0.0 col)
+    tri(cx+h cy-h cz-h  cx+h cy+h cz-h  cx+h cy+h cz+h  1.0 0.0 0.0 col)
+    tri(cx+h cy-h cz-h  cx+h cy+h cz+h  cx+h cy-h cz+h  1.0 0.0 0.0 col)
+    tri(cx-h cy-h cz+h  cx-h cy+h cz+h  cx-h cy+h cz-h  -1.0 0.0 0.0 col)
+    tri(cx-h cy-h cz+h  cx-h cy+h cz-h  cx-h cy-h cz-h  -1.0 0.0 0.0 col)
+    tri(cx-h cy-h cz+h  cx+h cy-h cz+h  cx+h cy+h cz+h  0.0 0.0 1.0 col)
+    tri(cx-h cy-h cz+h  cx+h cy+h cz+h  cx-h cy+h cz+h  0.0 0.0 1.0 col)
+    tri(cx+h cy-h cz-h  cx-h cy-h cz-h  cx-h cy+h cz-h  0.0 0.0 -1.0 col)
+    tri(cx+h cy-h cz-h  cx-h cy+h cz-h  cx+h cy+h cz-h  0.0 0.0 -1.0 col)
+}
+
+// 低模球（segU 段 × segV 环）。球是法线 = 位置方向，所以每个三角一个均匀色就够。
+// 参数 writeGeom=0 时只累加顶点，不做光照 —— 光照在语言侧按 raycast 结果决定。
+fn sphere(cx cy cz r col segU segV) {
+    iu = 0
+    while iu < segU {
+        iv = 0
+        a0 = iu * 6.2831853 / segU
+        a1 = (iu + 1) * 6.2831853 / segU
+        while iv < segV {
+            t0 = iv * 3.1415926 / segV
+            t1 = (iv + 1) * 3.1415926 / segV
+            // 四个角
+            x00 = cx + r * sin(t0) * cos(a0)
+            y00 = cy + r * cos(t0)
+            z00 = cz + r * sin(t0) * sin(a0)
+            x10 = cx + r * sin(t0) * cos(a1)
+            y10 = cy + r * cos(t0)
+            z10 = cz + r * sin(t0) * sin(a1)
+            x01 = cx + r * sin(t1) * cos(a0)
+            y01 = cy + r * cos(t1)
+            z01 = cz + r * sin(t1) * sin(a0)
+            x11 = cx + r * sin(t1) * cos(a1)
+            y11 = cy + r * cos(t1)
+            z11 = cz + r * sin(t1) * sin(a1)
+            // 法线用角向近似（球心指向四角中点），比逐顶点归一化省
+            n0x = sin((t0 + t1) * 0.5) * cos((a0 + a1) * 0.5)
+            n0y = cos((t0 + t1) * 0.5)
+            n0z = sin((t0 + t1) * 0.5) * sin((a0 + a1) * 0.5)
+            tri(x00 y00 z00  x10 y10 z10  x11 y11 z11  n0x n0y n0z col)
+            tri(x00 y00 z00  x11 y11 z11  x01 y01 z01  n0x n0y n0z col)
+            iv = iv + 1
+        }
+        iu = iu + 1
+    }
+}
+
+// ---------------- 物理状态 ----------------
+NB = win32.envInt("SEED_BALLS", 48)
+BX = []
+BY = []
+BZ = []
+BVX = []
+BVY = []
+BVZ = []
+BR = []
+BC = []
+
+fn initBalls() {
+    let i = 0
+    while i < NB {
+        // 用 sin 做确定性"伪随机"，场景每次跑都一样，性能对比才可复现
+        f = i * 0.6180339887
+        BX[i] = (sin(f * 12.9898) * 0.5) * (RX - 1.2)
+        BY[i] = 0.6 + abs(sin(f * 78.233)) * (RH - 1.4)
+        BZ[i] = (sin(f * 37.719) * 0.5) * (RZ - 1.2)
+        BVX[i] = sin(f * 4.1) * 2.2
+        BVY[i] = 0.0
+        BVZ[i] = cos(f * 3.7) * 2.2
+        BR[i] = 0.16 + abs(sin(f * 9.1)) * 0.16
+        // 颜色按球序在彩虹里取，便于肉眼分辨"哪颗球被遮住了"
+        BC[i] = ci(int(140 + 110 * sin(f * 6.0)), int(140 + 110 * sin(f * 6.0 + 2.1)),
+                   int(140 + 110 * sin(f * 6.0 + 4.2)))
+        i = i + 1
+    }
+}
+
+fn ci(r g b) {
+    if r < 0 { r = 0 }
+    if r > 255 { r = 255 }
+    if g < 0 { g = 0 }
+    if g > 255 { g = 255 }
+    if b < 0 { b = 255 }
+    if b > 255 { b = 255 }
+    return -16777216 + b * 65536 + g * 256 + r
+}
+
+// 一步物理：重力 + 地面/四壁反弹 + 空气阻尼
+fn stepPhysics() {
+    let i = 0
+    while i < NB {
+        BVY[i] = BVY[i] + GRAV * DT
+        BX[i] = BX[i] + BVX[i] * DT
+        BY[i] = BY[i] + BVY[i] * DT
+        BZ[i] = BZ[i] + BVZ[i] * DT
+        BVX[i] = BVX[i] * NF
+        BVZ[i] = BVZ[i] * NF
+        r = BR[i]
+        // 地面
+        if BY[i] < r {
+            BY[i] = r
+            if BVY[i] < 0.0 { BVY[i] = -BVY[i] * REST }
+        }
+        // 天花板
+        if BY[i] > RH - r {
+            BY[i] = RH - r
+            if BVY[i] > 0.0 { BVY[i] = -BVY[i] * REST }
+        }
+        // 四面墙
+        if BX[i] < -RX + r {
+            BX[i] = -RX + r
+            if BVX[i] < 0.0 { BVX[i] = -BVX[i] * REST }
+        }
+        if BX[i] > RX - r {
+            BX[i] = RX - r
+            if BVX[i] > 0.0 { BVX[i] = -BVX[i] * REST }
+        }
+        if BZ[i] < -RZ + r {
+            BZ[i] = -RZ + r
+            if BVZ[i] < 0.0 { BVZ[i] = -BVZ[i] * REST }
+        }
+        if BZ[i] > RZ - r {
+            BZ[i] = RZ - r
+            if BVZ[i] > 0.0 { BVZ[i] = -BVZ[i] * REST }
+        }
+        i = i + 1
+    }
+}
+
+// ---------------- CPU 光线-盒求交（"光追"里最便宜的一层：点光遮挡） ----------------
+// 场景里的遮挡体：4 根柱子（轴对齐盒）。返回 1 = 被挡住。
+// 用的是标准 slab 法（三对平面取区间交集），语言侧做纯浮点运算。
+PX0 = 0.0
+PY0 = 0.0
+PZ0 = 0.0
+PX1 = 0.0
+PY1 = 0.0
+PZ1 = 0.0
+
+fn slabTest(ox oy oz dx dy dz) {
+    // 这里没有 return-by-ref，用全局把 tmin 传出去（语言没有元组）
+    tx1 = (PX0 - ox) / dx
+    tx2 = (PX1 - ox) / dx
+    tmin = min(tx1, tx2)
+    tmax = max(tx1, tx2)
+    ty1 = (PY0 - oy) / dy
+    ty2 = (PY1 - oy) / dy
+    tmin = max(tmin, min(ty1, ty2))
+    tmax = min(tmax, max(ty1, ty2))
+    tz1 = (PZ0 - oz) / dz
+    tz2 = (PZ1 - oz) / dz
+    tmin = max(tmin, min(tz1, tz2))
+    tmax = min(tmax, max(tz1, tz2))
+    if tmax < 0.0 { return 0 }
+    if tmin > tmax { return 0 }
+    return 1
+}
+
+// 球心到聚光灯的可见性：对 4 根柱子逐一求交。返回 1 = 可见。
+fn ballVisible(bx by bz) {
+    if win32.envInt("SEED_LAB_NORAY", 0) == 1 { return 1 }
+    ox = SPX
+    oy = SPY
+    oz = SPZ
+    dx = bx - ox
+    dy = by - oy
+    dz = bz - oz
+    // 盒测试要用未归一化的方向；除零保护只在光正好平行某轴时才有意义
+    if abs(dx) < 0.0001 { dx = 0.0001 }
+    if abs(dy) < 0.0001 { dy = 0.0001 }
+    if abs(dz) < 0.0001 { dz = 0.0001 }
+    let k = 0
+    while k < NPOSTS {
+        PX0 = POSTX[k] - POSTR
+        PX1 = POSTX[k] + POSTR
+        PY0 = 0.0
+        PY1 = POSTH[k]
+        PZ0 = POSTZ[k] - POSTR
+        PZ1 = POSTZ[k] + POSTR
+        if slabTest(ox oy oz dx dy dz) == 1 { return 0 }
+        k = k + 1
+    }
+    return 1
+}
+
+// ---------------- 柱子（既是几何也是遮挡体） ----------------
+NPOSTS = 4
+// 注意：语言不支持 `[0] * 4` 这种数组字面量乘法 —— 用空数组 + 索引赋值（会自动扩容）
+POSTX = [0.0] * 4
+POSTZ = [0.0] * 4
+POSTH = [0.0] * 4
+POSTR = 0.32
+
+fn initPosts() {
+    POSTX[0] = -3.4
+    POSTZ[0] = -3.2
+    POSTH[0] = 4.4
+    POSTX[1] = 3.4
+    POSTZ[1] = -3.2
+    POSTH[1] = 3.2
+    POSTX[2] = -3.4
+    POSTZ[2] = 3.0
+    POSTH[2] = 3.6
+    POSTX[3] = 3.4
+    POSTZ[3] = 3.0
+    POSTH[3] = 4.8
+}
+
+// ---------------- 相机（缓慢环绕，便于看整体） ----------------
+CAMR = 5.2
+CAMA = 0.0
+
+// ---------------- 统计 ----------------
+T0 = 0
+T1 = 0
+ACC_MS = 0
+ACC_PHYS = 0
+ACC_GEOM = 0
+ACC_GPU = 0
+TP0 = 0
+TP1 = 0
+TG1 = 0
+TG2 = 0
+FRAMES = 0
+LAST_CPU = 0
+LAST_TRIS = 0
+LAST_FPS = 0
+
+// ============================================================================
+gpu.init()
+gpu.res(1600 900)
+win32.resize(gpu.width() gpu.height())
+gpu.tex(0 ":2")
+gpu.fog(0.03 0.03 0.03 1000.0 2000.0)
+gpu.grade(1.45 0.10 0.8)
+gpu.shadow(1 0.03 16 12.0 26.0)
+gpu.ao(1.4 2.0 0.045 0.18)
+gpu.bloom(1.05 0.85 0.62 0.80)
+// 材质整体开关：MATTE=1 时把高光 / IBL / 环境项 / 镜面反射全部归零，
+// 只留最朴素的漫反射房间 —— 用来判定画面上的异常到底是不是「材质反光」造成的。
+MATTE = win32.envInt("SEED_LAB_MATTE", 0)
+if MATTE == 1 {
+    gpu.surface(0.0 0.0 0.0 0.0)
+} else {
+    gpu.surface(1.0 0.55 0.55 0.72)
+}
+gpu.emissive(1 0.55 2.513 9.425)
+gpu.fogShape(0.0 0.55)
+// ---- 聚光灯 / 体积雾：与 examples/clc/win32_godray_beams.seed 共用同一套参数与开关 ----
+// 这两个场景以前各写一套：锥角 6°/26° vs 5°/20°、功率 260 vs 140、雾 0.10/0.16 vs 0.15/0.25、
+// 噪声漂移 0.55 vs 0，所以同样是「聚光灯」却长得不一样。现在以 beams 为基准，
+// env 名与默认值全部对齐 —— 调一次，两个场景同时变。
+SPIN   = win32.envInt("SEED_SPOT_IN10", 50) * 0.1        // 内锥(度)
+SPOUT  = win32.envInt("SEED_SPOT_OUT10", 200) * 0.1      // 外锥(度)
+SPR    = win32.envInt("SEED_SPOT_R100", 100) * 0.01      // 颜色 r
+SPG    = 0.95
+SPB    = 0.86
+SPSOFT = 1.0                                             // spotFalloff 第 1 参（beams 默认档）
+SPMD   = win32.envInt("SEED_SPOT_MAXD", 60)              // 距离窗口(米)
+GODS   = win32.envInt("SEED_GOD_S10", 15) * 0.01          // σs 散射
+GODT   = win32.envInt("SEED_GOD_ST10", 25) * 0.01         // σt 消光（必须 ≥ σs）
+// 步数：SEED_GOD_STEPS 与上一轮的 SEED_LAB_GODSTEPS 都认（后者留作兼容）
+GODN   = win32.envInt("SEED_GOD_STEPS", win32.envInt("SEED_LAB_GODSTEPS", 160))
+NOISEF  = win32.envInt("SEED_GOD_NOISEF10", 15) * 0.1
+NOISEA  = win32.envInt("SEED_GOD_NOISEA100", 62) * 0.01
+// 漂移默认 0（= beams 的静止雾）。非 0 时丝状结构会上下流动，很容易被看成扫描线；
+// SEED_GOD_DRIFT100 / SEED_LAB_DRIFT100 都认，单位 0.01 m/s。
+DRIFT   = win32.envInt("SEED_GOD_DRIFT100", win32.envInt("SEED_LAB_DRIFT100", 0)) * 0.01
+FOGH    = win32.envInt("SEED_FOG_H10", 20) * 0.01
+if win32.envInt("SEED_LAB_NOFOG", 0) == 0 { gpu.godray(GODS GODT 0.0 GODN) }
+gpu.godNoise(NOISEF NOISEA DRIFT)
+gpu.godFog(FOGH)
+// 唯一刻意保留的差异：lab 没有太阳（唯一光源是聚光灯），太阳散射只留一点环境漏光。
+// beams 的 0.12 是「屋顶开孔 + 太阳」才成立的，照搬会把整间屋子糊成灰雾。
+// 太阳散射项。lab 里没有太阳，这个值只是「环境漏光」，但它是**方向性**的：
+// 沿地面掠射的视线路径最长，会在光柱底部烧出一条水平亮带（地面那条「白纹」）。
+// 设 0 可以完全去掉它（SEED_LAB_GODSUN100=0）。
+gpu.godSun(win32.envInt("SEED_LAB_GODSUN100", 3) * 0.01)
+gpu.sun(1.0 0.94 0.84 1.0)
+// 天空（环境底色）。这个值同时决定**几何边缘那条亮线**的亮度：
+// 房间是暗的（物体亮度 ~0.01），4x MSAA 的边缘像素会把天空色混进来，
+// 天空 0.06 时那条边就比物体亮 6 倍，屏幕上是一整条灰白细线（沿地板/墙的棱）。
+// 压到 0.015 后线基本看不出来，环境色仍然够用。
+gpu.sky(0.015 0.013 0.011)
+gpu.spotCone(SPIN SPOUT SPR SPG SPB)
+gpu.spotFalloff(SPSOFT SPMD)
+if MATTE == 0 and win32.envInt("SEED_LAB_NOREFL", 0) == 0 { gpu.reflect(0.55 1.4) }
+if MATTE == 0 and win32.envInt("SEED_LAB_NOREFL", 0) == 0 { gpu.reflectWalls(0.14 3.0 (-RX) RX) }
+if win32.envInt("SEED_LAB_NODUST", 0) == 0 { gpu.dust(win32.envInt("SEED_LAB_DUST", 14000) 0.00018 0.07 2.2) }
+
+initBalls()
+initPosts()
+
+while win32.pollEvents() {
+    T0 = win32.perfMillis()
+    // 相机自动绕轨（每帧固定增量，与帧率无关）。SEED_LAB_ORBIT=0 定住相机：
+    // 光影在地面上的连续滑移会被看成「有东西在扫描」，需要静止对比时用它。
+    if win32.envInt("SEED_LAB_ORBIT", 1) == 1 { CAMA = CAMA + 0.0015 }
+    cx = sin(CAMA) * CAMR
+    cz = cos(CAMA) * CAMR
+    cy = 2.1
+
+    gpu.begin(0.0 0.0 0.0)
+    gpu.camera(cx cy cz 0.0 2.0 0.0 62.0 0.05 120.0)
+    gpu.light(-0.45 0.62 -0.55 0.35 0.33 0.30)
+    // 灯的**方向**也可调（单位 0.01）：直射 (0,-100,0) / 当前斜照 (0,-45,-25)。
+// 用来验证「直射出现、斜照消失」那条带是不是入射角相关的高光/直射项。
+SDX = win32.envInt("SEED_LAB_SPOTDX100", 0) * 0.01
+SDY = win32.envInt("SEED_LAB_SPOTDY100", -45) * 0.01
+SDZ = win32.envInt("SEED_LAB_SPOTDZ100", -25) * 0.01
+gpu.spotLight(SPX SPY SPZ SDX SDY SDZ SPW)
+
+    // ---- 物理 ----
+    TP0 = win32.perfMillis()
+    // 球在光柱里飞过会反复遮光：光斑/光柱亮度随之明暗，容易被看成「频闪」。
+    // SEED_LAB_STATIC=1 冻结物理（球定在原地）用于静止对比与回归出图。
+    if win32.envInt("SEED_LAB_STATIC", 0) == 0 { stepPhysics() }
+    TP1 = win32.perfMillis()
+
+    // ---- 几何：房间 ----
+    VI = 0
+    gpu.bind(0)
+    C_FLOOR = ci(120 118 112)
+    C_WALL = ci(110 106 100)
+    C_POST = ci(150 145 138)
+    // 诊断配色：地板=红、墙=绿、柱子=蓝、天空=纯黑。
+    // 屏幕上「多出来的那条线」是什么颜色，就能直接判定它属于哪个面 / 是不是缝里透背景。
+    if win32.envInt("SEED_LAB_DBGCOL", 0) == 1 {
+        C_FLOOR = ci(200 20 20)
+        C_WALL = ci(20 200 20)
+        C_POST = ci(20 20 200)
+    }
+    // 地板外扩 3cm、四面墙各自向**室内**让 3cm：
+    // 原来地板与墙、墙与墙只在共享棱上对齐，光栅化不保证棱上的像素被覆盖 → 留 1px 缝；
+    // 让墙下探会与地板在同一深度打架（一样出线）。改成「水平面外伸 + 竖直面内缩」，
+    // 两者交叠但深度不同，缝被墙盖住，也不会有 z-fighting。
+    LAP = 0.03
+    // 墙往地板**下方**埋 5cm（YB），而不是和地板在 y=0 对齐。
+    // 实测：墙的底边与地板上表面共面时，两者在屏幕上落在同一行（y=546），那一行既被
+    // 地板覆盖又被墙覆盖 → 出现一条孤立的 1px 亮线（关雾/关AO/关bloom 都还在，属主 pass）。
+    // 把墙底埋到地板下面，这条边就完全被地板挡住，不再参与深度竞争。
+    YB = 0.0 - 0.05
+    EX0 = (0.0 - RX) - LAP
+    EX1 = RX + LAP
+    EZ0 = (0.0 - RZ) - LAP
+    EZ1 = RZ + LAP
+    WX0 = (0.0 - RX) + LAP
+    WX1 = RX - LAP
+    WZ0 = (0.0 - RZ) + LAP
+    WZ1 = RZ - LAP
+    // SEED_LAB_NOGEO=1：**一个几何都不画**（房间、球、柱子全部跳过），屏幕上只剩雾。
+    // 这是判断「白纹是雾自己的结构，还是几何/材质交互」的唯一干净测法：
+    // 有几何时深度=真实表面，无几何时深度全为远，雾会积满整条视线。
+    NOGEO = win32.envInt("SEED_LAB_NOGEO", 0)
+    if NOGEO == 0 {
+    quadY(0.0 EX0 EZ0 EX1 EZ1  0.0 1.0 0.0 C_FLOOR)
+    quadY(RH EX0 EZ0 EX1 EZ1  0.0 -1.0 0.0 C_WALL)
+    quadX(WX0 YB EZ0 RH EZ1  1.0 C_WALL)
+    quadX(WX1 YB EZ0 RH EZ1  -1.0 C_WALL)
+    quadZ(WZ0 EX0 YB EX1 RH  1.0 C_WALL)
+    quadZ(WZ1 EX0 YB EX1 RH  -1.0 C_WALL)
+    }
+    // 最小场景（SEED_LAB_MINIMAL=1）：只留房间 + 聚光灯，球/柱子全部不画。
+    // 排查「多出来的那条线」时先做这个减法 —— 线还在就说明是房间本身的事。
+    MINIMAL = win32.envInt("SEED_LAB_MINIMAL", 0)
+    if MINIMAL == 0 and NOGEO == 0 {
+        k = 0
+        while k < NPOSTS {
+            cube(POSTX[k] POSTH[k] * 0.5 POSTZ[k] POSTR C_POST)
+            k = k + 1
+        }
+    }
+    if win32.envInt("SEED_LAB_DBG", 0) == 1 and FRAMES < 2 {
+        print("DBG room VI=" + VI + " nVerts=" + (VI / 12) + " vbLen=" + len(VB) + " statVerts=" + gpu.stat(0))
+    }
+    gpu.mesh(VB, VI / 12)
+
+    // ---- 球体：每帧重建。被柱子挡住聚光灯的球，颜色压暗（这就是 CPU raycast 的产出）----
+    VI = 0
+    i = 0
+    if MINIMAL == 0 and NOGEO == 0 {
+        while i < NB {
+            cv = ballVisible(BX[i] BY[i] BZ[i])
+            col = BC[i]
+            if cv == 0 {
+                // 遮住的球：色值压到 35%（语言侧直接算颜色，不需要着色器特判）
+                col = ci(int(60 + 25 * sin(i * 0.7)), int(58 + 25 * sin(i * 0.7 + 1.3)),
+                         int(56 + 25 * sin(i * 0.7 + 2.6)))
+            }
+            sphere(BX[i] BY[i] BZ[i] BR[i] col 6 3)
+            i = i + 1
+        }
+    }
+    if win32.envInt("SEED_LAB_NOMESH", 0) == 0 { gpu.mesh(VB, VI / 12) }
+    if win32.envInt("SEED_LAB_DBG", 0) == 1 and FRAMES < 2 {
+        print("DBG room VI=" + VI + " nVerts=" + (VI / 12) + " vbLen=" + len(VB))
+    }
+    TG1 = win32.perfMillis()
+    LAST_TRIS = VI / 12
+    gpu.end()
+    TG2 = win32.perfMillis()
+
+    // ---- 语言侧统计 ----
+    T1 = win32.perfMillis()
+    LAST_CPU = T1 - T0
+    ACC_MS = ACC_MS + LAST_CPU
+    ACC_PHYS = ACC_PHYS + (TP1 - TP0)
+    ACC_GEOM = ACC_GEOM + (TG1 - TP0)
+    ACC_GPU = ACC_GPU + (TG2 - TG1)
+    FRAMES = FRAMES + 1
+    if FRAMES % 30 == 0 {
+        LAST_FPS = int(30000.0 / max(ACC_MS, 0.001))
+        print("PHASE cpu=" + int(ACC_MS / 30) + " phys=" + int(ACC_PHYS / 30) + " geom=" + int(ACC_GEOM / 30) + " gpuend=" + int(ACC_GPU / 30) + " verts=" + gpu.stat(0) + " ballTris=" + LAST_TRIS + " fps=" + LAST_FPS)
+
+
+        ACC_MS = 0
+        ACC_PHYS = 0
+        ACC_GEOM = 0
+        ACC_GPU = 0
+    }
+}

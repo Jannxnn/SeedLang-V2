@@ -1,0 +1,149 @@
+// =============================================================================
+// seed_three_demo.seed —— seed-three（Three.JS 风格场景图库）验收 demo
+// -----------------------------------------------------------------------------
+// 与 win32_3d_game.seed 的差别：这里不手填顶点缓冲，全部走 seedthree.seed 的
+// Scene / Mesh / Material / PerspectiveCamera 抽象 —— 验证目标是「像 Three.JS
+// 那样写」，底层顶点打包由库完成。
+//
+// 场景：地面 + 中央高台 + 金字塔方块 + 环绕动画方块
+// 相机：环绕场景缓慢旋转（THREE.OrbitControls 的自动挡）
+//
+// 构建：node dist/cli.js --compile-c examples/clc/seed_three_demo.seed
+//       （需要 --subsystem windows？不需要：gpu.* 走 CLC_WIN32_GPU_RT，链接时自动带）
+// 无头出图：SEED_GPU_DUMP_BMP=out.bmp SEED_GPU_DUMP_FRAME=60 seed_three_demo.exe
+// 交互：ESC 退出；窗口模式持续渲染
+// =============================================================================
+
+import "seedthree"
+
+gpu.init()
+gpu.res(1280 720)
+// 发光体默认打开：材质自发光走 CUDA 光追烘焙（slm_bake_emis 对地面 texel 做
+// 面光源积分 + 遮挡求交），refresh=1 表示每帧重跑，光斑跟随运动的环绕方块。
+// 分辨率 128 的实测依据（同一帧、refresh=0 固定方块位置出图对比）：
+//   烘焙耗时 256/192/128 = 63/16/0~15ms；成品画面 256 vs 128 逐像素 avg 0.021、
+//   max 5（8bit 级）—— 光斑本身是软的，128 已经够采样，没必要为看不见的细节付 4 倍成本。
+// 换到大场景时如果光斑边缘发虚，再调高到 256。
+gpu.emissiveBake(1 1 128)
+win32.resize(gpu.width() gpu.height())
+
+// ---------------------------- 建场景 ------------------------------------------
+scene = Scene()
+scene.setBg(0.48 0.58 0.72)
+
+// 天光：Scene.init 默认 amb=0.32，但 gpu.light 的环境光参数按 sRGB 解释
+// （shader 里 SRGBToLin(amb.rgb)），0.32 解码后只剩 0.084 线性 —— 阴影区因此
+// 近乎纯黑。室外天光大约是太阳直射的 1/5，线性 0.19 左右，对应 sRGB 0.5。
+// 这里调到 0.50，让「被遮住的地面」和「背光的立面」都还能看出材质，
+// 否则相机转到背光侧时，整片投影会和物体背面糊成一团黑，看着像影子叠在物体上。
+scene.light.setAmbient(0.50)
+
+// 地面：30x30 深灰
+ground = Mesh(s3Plane(30.0 30.0), Material(0.30 0.32 0.36))
+scene.add(ground)
+
+// 中央高台
+pedestal = Mesh(s3Box(4.0 1.0 4.0), Material(0.45 0.42 0.38))
+pedestal.position.set(0.0 0.5 0.0)
+scene.add(pedestal)
+
+// 金字塔（3 层小方块，颜色渐变）
+pyrR = 0.8
+// 记住金字塔在 kids 里的区间：下面的自转循环只能动这 6 块。
+// 原来用「g != ground.g && m != orbM」筛，把中央高台也卷进去（注释写的是
+// 「金字塔整体自转」），结果高台跟着相机一起转 —— 相机转两圈时高台正好
+// 自转一整圈，它的投影在地面上扫过，看起来像"影子一直在叠"。
+pyrFirst = scene.count()
+pyI = 0
+while pyI < 3 {
+    pyJ = 0
+    pyN = 3 - pyI
+    while pyJ < pyN {
+        pyK = 0
+        while pyK < pyN {
+            cr = 0.85 - pyI * 0.18
+            cg = 0.55 + pyJ * 0.08
+            cb = 0.30 + pyK * 0.10
+            blk = Mesh(s3Box(pyrR pyrR pyrR), Material(cr cg cb))
+            bx = (pyJ - (pyN - 1) * 0.5) * pyrR * 1.05
+            bz = (pyK - (pyN - 1) * 0.5) * pyrR * 1.05
+            blk.position.set(bx 1.0 + pyrR * 0.5 + pyI * pyrR bz)
+            scene.add(blk)
+            pyK = pyK + 1
+        }
+        pyJ = pyJ + 1
+    }
+    pyI = pyI + 1
+}
+pyrEnd = scene.count()
+
+// 环绕动画方块（自发光，绕中央高台转）
+orbGeo = s3Box(0.8 0.8 0.8)
+// 发光色用饱和琥珀而不是浅黄 (1.0 0.85 0.30)：浅黄乘 2.6 增益后三通道一起
+// 撞到 ACES 肩部，本体烧成近白、只像涂了层黄漆；琥珀保留色相，光晕和地面
+// 光池都是暖橙，才看得出"这块材质在发光"。
+orbM = Material(0.98 0.62 0.14)
+// emis 决定本体发光的 HDR 强度：发射项 = albedo × (emis/255) × 2.6 × 归一化(0.772)。
+// 160 时峰值只有 1.26、luma 0.90，低于 bloom 阈值 1.05 —— 方块亮但不发光晕。
+// 用 env 让这一个参数可扫，免得为每个取值重编一次。
+orbM.setEmissive(win32.envInt("SEED_ORB_EMIS" 255))
+orbs = []
+orbI = 0
+while orbI < 6 {
+    ob = Mesh(orbGeo orbM)
+    push(orbs ob)
+    scene.add(ob)
+    orbI = orbI + 1
+}
+
+// ---------------------------- 主循环 ------------------------------------------
+FPS = 60
+frame = 0
+MAXFRAME = 1000000
+t = 0.0
+lastMs = win32.perfMillis()
+
+while frame < MAXFRAME {
+    win32.pollEvents()
+    if win32.isKeyDown(27) == 1 {
+        break
+    }
+
+    // 相机环绕（yaw 随时间转，pitch 固定）
+    // 相机角速度取 2π/1000：每 1000 帧严格回到初始机位。环绕方块 2.0×、
+    // 金字塔 1.0× 都是整数倍，所以 yaw 增加 2π 时**整个场景状态完全复原** ——
+    // 这样「回到初始机位阴影应该一模一样」才是可验证的事实，否则方块位置
+    // 已经变了，看起来就像阴影在变/在叠。
+    yaw = frame * 0.006283185307179587
+    camDist = 16.0
+    scene.cam.eye.set(cos(yaw) * camDist 7.5 sin(yaw) * camDist)
+    scene.cam.lookAt(0.0 1.5 0.0)
+
+    // 环绕方块：各自半径/相位，自转
+    orbI = 0
+    while orbI < 6 {
+        ob = orbs[orbI]
+        oa = yaw * 2.0 + orbI * 1.047
+        orbR = 6.5 + orbI * 0.55
+        ob.position.set(cos(oa) * orbR 2.2 + sin(yaw * 2.0 + orbI) * 0.8 sin(oa) * orbR)
+        ob.rotY = yaw * 4.0
+        orbI = orbI + 1
+    }
+
+    // 中央方块**不跟着镜头转**：之前这里写的是 k.rotY = yaw * 0.5，
+    // yaw 是相机方位角，于是镜头转一圈、台子上那摞方块自己转半圈，
+    // 它们落在高台面/地面上的投影也就跟着变形 —— 看起来就是「转两圈阴影
+    // 全不一样、像在叠」。台子本身没有任何自转的必要，锁死为 0。
+    // 若以后真要让它自转，请用**独立的时间轴**，绝不能再和相机 yaw 同源。
+
+    s3Render(scene)
+    win32.present()
+
+    frame = frame + 1
+    nowMs = win32.perfMillis()
+    waitMs = 16 - (nowMs - lastMs)
+    if waitMs > 0 {
+        sleep(waitMs)
+    }
+    lastMs = win32.perfMillis()
+}

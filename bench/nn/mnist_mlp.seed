@@ -1,0 +1,348 @@
+// mnist_mlp.seed —— 真实数据（MNIST）上的整条设备训练闭环
+//
+// 数据准备（一次）：
+//   node bench/nn/prepare_mnist.js <解压后的 idx.gz 目录> bench/nn/data/mnist 60000 10000
+// 运行：
+//   node dist/cli.js bench/nn/mnist_mlp.seed --compile-c --gpu
+//
+// 784 → 128 → 10，ReLU，AdamW + label smoothing。训练集/测试集整体常驻显存，
+// 每个 batch 只在设备内按偏移 gather；loss 留在设备上，epoch 末一次读回。
+
+IN = 784
+HID = 128
+OUT = 10
+BATCH = 32
+
+N_TRAIN = 60000
+N_TEST = 10000
+EPOCHS = 12
+STEPS_PER_EPOCH = N_TRAIN / BATCH
+
+LR = 0.002
+B1 = 0.9
+B2 = 0.999
+EPS = 0.00000001
+WD = 0.0
+LABEL_SMOOTH = 0.05
+
+DATA_DIR = "bench/nn/data/mnist/"
+
+rngState = 20261127
+
+fn rnd() {
+  rngState = (rngState * 16807) % 2147483647
+  return rngState / 2147483647.0
+}
+
+fn zeros(n) {
+  let a = []
+  let i = 0
+  while i < n {
+    push(a 0.0)
+    i = i + 1
+  }
+  return a
+}
+
+fn argmax(row: [double] n) {
+  let bi = 0
+  let bv = row[0]
+  let i = 1
+  while i < n {
+    if row[i] > bv {
+      bv = row[i]
+      bi = i
+    }
+    i = i + 1
+  }
+  return bi
+}
+
+fn slice_row(flat: [double] start cols) {
+  let row = []
+  let i = 0
+  while i < cols {
+    push(row flat[start + i])
+    i = i + 1
+  }
+  return row
+}
+
+fn init_w(n scale) {
+  let a = []
+  let i = 0
+  let s = 0
+  while i < n {
+    // 注意：不能写 `push(a (rnd() ...) * scale)` —— `a (` 会被解析成调用。
+    push(a scale * (rnd() * 2.0 - 1.0))
+    i = i + 1
+  }
+  return a
+}
+
+// ---------------- 单步：forward + backward + AdamW 全在显存 ----------------
+
+fn train_step(hX hY hW1 hb1 hW2 hb2 hm1 hv1 hmb1 hvb1 hm2 hv2 hmb2 hvb2 m bc1 bc2 hLOSS off) {
+  let hZ1 = gpuTensorMatmul(hX hW1 m IN HID)
+  gpuTensorAddBias(hZ1 hb1 m HID)
+  gpuTensorRelu(hZ1 m * HID)
+  let hZ2 = gpuTensorMatmul(hZ1 hW2 m HID OUT)
+  gpuTensorAddBias(hZ2 hb2 m OUT)
+  gpuTensorCEOff(hZ2 hY hLOSS m OUT LABEL_SMOOTH off)
+
+  let dW2 = gpuTensorMatmulTN(hZ1 hZ2 m HID OUT)
+  let db2 = gpuTensorSumRows(hZ2 m OUT)
+  let dA1 = gpuTensorMatmulNT(hZ2 hW2 m OUT HID)
+  gpuTensorReluBwd(dA1 hZ1 m * HID)
+  let dW1 = gpuTensorMatmulTN(hX dA1 m IN HID)
+  let db1 = gpuTensorSumRows(dA1 m HID)
+
+  gpuTensorAdamW(hW1 dW1 hm1 hv1 IN * HID LR B1 B2 EPS WD bc1 bc2)
+  gpuTensorAdamW(hb1 db1 hmb1 hvb1 HID LR B1 B2 EPS 0.0 bc1 bc2)
+  gpuTensorAdamW(hW2 dW2 hm2 hv2 HID * OUT LR B1 B2 EPS WD bc1 bc2)
+  gpuTensorAdamW(hb2 db2 hmb2 hvb2 OUT LR B1 B2 EPS 0.0 bc1 bc2)
+
+  gpuTensorFree(hZ1)
+  gpuTensorFree(hZ2)
+  gpuTensorFree(dW1)
+  gpuTensorFree(db1)
+  gpuTensorFree(dW2)
+  gpuTensorFree(db2)
+  gpuTensorFree(dA1)
+}
+
+// ---------------- 主机侧 double 复算（交叉验证） ----------------
+
+fn host_argmax(W1: [double] b1: [double] W2: [double] b2: [double] X: [double] k) {
+  let z1 = zeros(HID)
+  let i = 0
+  while i < IN {
+    let xv = X[k * IN + i]
+    let j = 0
+    while j < HID {
+      z1[j] = z1[j] + xv * W1[i * HID + j]
+      j = j + 1
+    }
+    i = i + 1
+  }
+  let j = 0
+  while j < HID {
+    let v = z1[j] + b1[j]
+    if v < 0.0 {
+      z1[j] = 0.0
+    } else {
+      z1[j] = v
+    }
+    j = j + 1
+  }
+  let z2 = zeros(OUT)
+  j = 0
+  while j < HID {
+    let av = z1[j]
+    let c = 0
+    while c < OUT {
+      z2[c] = z2[c] + av * W2[j * OUT + c]
+      c = c + 1
+    }
+    j = j + 1
+  }
+  let c = 0
+  while c < OUT {
+    z2[c] = z2[c] + b2[c]
+    c = c + 1
+  }
+  return argmax(z2 OUT)
+}
+
+fn host_accuracy(W1: [double] b1: [double] W2: [double] b2: [double] X: [double] Y: [double] n) {
+  let ok = 0
+  let k = 0
+  while k < n {
+    if host_argmax(W1 b1 W2 b2 X k) == toInt(Y[k]) {
+      ok = ok + 1
+    }
+    k = k + 1
+  }
+  return toFloat(ok) / toFloat(n)
+}
+
+fn device_logits(hW1 hb1 hW2 hb2 X: [double] n) {
+  let hX = gpuTensorFrom(X)
+  let hZ = gpuTensorMatmul(hX hW1 n IN HID)
+  gpuTensorAddBias(hZ hb1 n HID)
+  gpuTensorRelu(hZ n * HID)
+  let hO = gpuTensorMatmul(hZ hW2 n HID OUT)
+  gpuTensorAddBias(hO hb2 n OUT)
+  let out = gpuTensorTo(hO n * OUT)
+  gpuTensorFree(hX)
+  gpuTensorFree(hZ)
+  gpuTensorFree(hO)
+  return out
+}
+
+fn count_bad(arr: [double]) {
+  let bad = 0
+  let i = 0
+  while i < len(arr) {
+    let v = arr[i]
+    if v != v {
+      bad = bad + 1
+    }
+    if v > 1000000.0 or v < -1000000.0 {
+      bad = bad + 1
+    }
+    i = i + 1
+  }
+  return toFloat(bad)
+}
+
+// ---------------- 主流程 ----------------
+
+print("==============================================================")
+print(" MNIST  " + toString(IN) + "-" + toString(HID) + "-" + toString(OUT) + "  (真实数据, float32, 全设备常驻)")
+print(" gpuTensorReady = " + toString(gpuTensorReady()) + "   gpuBackend = " + toString(gpuBackend()))
+print("==============================================================")
+
+if gpuTensorReady() == 0 {
+  print("OpenCL 不可用，退出")
+  exit(1)
+}
+
+let tLoad = time()
+TRAIN_X = readF32(DATA_DIR + "train_x.f32")
+TRAIN_Y = readF32(DATA_DIR + "train_y.f32")
+TEST_X = readF32(DATA_DIR + "test_x.f32")
+TEST_Y = readF32(DATA_DIR + "test_y.f32")
+print("数据: train " + toString(len(TRAIN_X) / IN) + " 条, test " + toString(len(TEST_X) / IN) + " 条, 读取 " + toString(time() - tLoad) + " ms")
+
+if len(TRAIN_X) == 0 {
+  print("找不到数据文件，先运行 prepare_mnist.js")
+  exit(1)
+}
+
+let s1 = sqrt(6.0 / toFloat(IN))
+let s2 = sqrt(6.0 / toFloat(HID + OUT))
+
+let W1 = init_w(IN * HID s1)
+let b1 = zeros(HID)
+let W2 = init_w(HID * OUT s2)
+let b2 = zeros(OUT)
+
+let hW1 = gpuTensorFrom(W1)
+let hb1 = gpuTensorFrom(b1)
+let hW2 = gpuTensorFrom(W2)
+let hb2 = gpuTensorFrom(b2)
+let hm1 = gpuTensorFrom(zeros(IN * HID))
+let hv1 = gpuTensorFrom(zeros(IN * HID))
+let hmb1 = gpuTensorFrom(zeros(HID))
+let hvb1 = gpuTensorFrom(zeros(HID))
+let hm2 = gpuTensorFrom(zeros(HID * OUT))
+let hv2 = gpuTensorFrom(zeros(HID * OUT))
+let hmb2 = gpuTensorFrom(zeros(OUT))
+let hvb2 = gpuTensorFrom(zeros(OUT))
+
+let hTRAIN_X = gpuTensorFrom(TRAIN_X)
+let hTRAIN_Y = gpuTensorFrom(TRAIN_Y)
+
+// 每个 epoch 打乱训练顺序（Fisher–Yates）。固定顺序会显著压低泛化：
+// 同结构 PyTorch 对照中，不打乱 98.85%、打乱 99.10%（详见文档 §16.6）。
+fn make_idx(n) {
+  let idx = []
+  let i = 0
+  while i < n {
+    push(idx i)
+    i = i + 1
+  }
+  return idx
+}
+
+// 原地洗牌：索引表只申请一次（避免"函数调用结果当实参"时临时容器不释放，见 §16.9）。
+fn shuffle_in_place(idx) {
+  let i = len(idx) - 1
+  while i > 0 {
+    let j = toInt(rnd() * toFloat(i + 1))
+    let t = idx[i]
+    idx[i] = idx[j]
+    idx[j] = t
+    i = i - 1
+  }
+}
+
+fn run_training(hTX hTY hW1 hb1 hW2 hb2 hm1 hv1 hmb1 hvb1 hm2 hv2 hmb2 hvb2) {
+  let b1p = 1.0
+  let b2p = 1.0
+  let hLOSS = gpuTensorZeros(STEPS_PER_EPOCH * BATCH)
+  let t0 = time()
+  let idx = make_idx(N_TRAIN)
+  let ep = 0
+  while ep < EPOCHS {
+    shuffle_in_place(idx)
+    let hIdx = gpuTensorFrom(idx)
+    let st = 0
+    while st < STEPS_PER_EPOCH {
+      let hX = gpuTensorGatherIdx(hTX hIdx BATCH IN st * BATCH)
+      let hY = gpuTensorGatherIdx(hTY hIdx BATCH 1 st * BATCH)
+      b1p = b1p * B1
+      b2p = b2p * B2
+      train_step(hX hY hW1 hb1 hW2 hb2 hm1 hv1 hmb1 hvb1 hm2 hv2 hmb2 hvb2 BATCH 1.0 - b1p 1.0 - b2p hLOSS st * BATCH)
+      gpuTensorFree(hX)
+      gpuTensorFree(hY)
+      st = st + 1
+    }
+    gpuTensorFree(hIdx)
+    let losses = gpuTensorTo(hLOSS STEPS_PER_EPOCH * BATCH)
+    let sum = 0.0
+    let i = 0
+    while i < len(losses) {
+      sum = sum + losses[i]
+      i = i + 1
+    }
+    let mean = sum / toFloat(STEPS_PER_EPOCH * BATCH)
+    print("epoch " + toString(ep + 1) + "  loss " + toString(round(mean * 1000000.0) / 1000000.0))
+    ep = ep + 1
+  }
+  let ms = time() - t0
+  gpuTensorFree(hLOSS)
+  return ms
+}
+
+let trainMs = run_training(hTRAIN_X hTRAIN_Y hW1 hb1 hW2 hb2 hm1 hv1 hmb1 hvb1 hm2 hv2 hmb2 hvb2)
+
+// 回读权重，主机侧 double 独立复算
+let W1f = gpuTensorTo(hW1 IN * HID)
+let b1f = gpuTensorTo(hb1 HID)
+let W2f = gpuTensorTo(hW2 HID * OUT)
+let b2f = gpuTensorTo(hb2 OUT)
+
+let tEval = time()
+let accTrain = host_accuracy(W1f b1f W2f b2f TRAIN_X TRAIN_Y N_TRAIN)
+let accTest = host_accuracy(W1f b1f W2f b2f TEST_X TEST_Y N_TEST)
+let evalMs = time() - tEval
+
+fn compare_device_host(hW1 hb1 hW2 hb2 W1f: [double] b1f: [double] W2f: [double] b2f: [double]) {
+  let logits = device_logits(hW1 hb1 hW2 hb2 TEST_X N_TEST)
+  let agree = 0
+  let k = 0
+  while k < N_TEST {
+    let devPred = argmax(slice_row(logits k * OUT OUT) OUT)
+    if host_argmax(W1f b1f W2f b2f TEST_X k) == devPred {
+      agree = agree + 1
+    }
+    k = k + 1
+  }
+  return toFloat(agree)
+}
+
+let agree = compare_device_host(hW1 hb1 hW2 hb2 W1f b1f W2f b2f)
+let stepNo = EPOCHS * STEPS_PER_EPOCH
+
+print("--------------------------------------------------------------")
+print("训练耗时      : " + toString(trainMs) + " ms  (" + toString(round(toFloat(stepNo) / (trainMs / 1000.0) * 10.0) / 10.0) + " step/s)")
+print("主机复算耗时  : " + toString(evalMs) + " ms")
+print("训练准确率    : " + toString(round(accTrain * 10000.0) / 100.0) + "%")
+print("测试准确率    : " + toString(round(accTest * 10000.0) / 100.0) + "%")
+print("设备-主机一致 : " + toString(agree) + "/" + toString(N_TEST) + " 条预测相同")
+print("W1 异常值     : " + toString(count_bad(W1f)) + " 个")
+
+gpuTensorFree(hTRAIN_X)
+gpuTensorFree(hTRAIN_Y)

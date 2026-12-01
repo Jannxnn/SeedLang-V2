@@ -1,0 +1,8 @@
+// 引擎自检：用两个小部件生成 zip，交给外部 zipfile 校验
+import "./pptx_zip.seed"
+
+names = ["a.xml" "dir/b.txt"]
+bodies = ["<?xml version=\"1.0\"?><a>hello</a>" "second part body"]
+
+buildPptx(names bodies "G:/Seed/tmp/pptxprobe/probe.zip")
+print("probe done")

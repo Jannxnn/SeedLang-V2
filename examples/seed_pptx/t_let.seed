@@ -1,0 +1,4 @@
+fn f() { let y = 99  return y }
+y = 1
+z = f()
+print("let test: y=" + toString(y) + " z=" + toString(z))

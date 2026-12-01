@@ -1,0 +1,11 @@
+n = int(getEnv("BENCH_N"))
+if n < 1 {
+  n = 1000000
+}
+arr = withCapacity(n)
+i = 0
+while i < n {
+  push(arr i)
+  i = i + 1
+}
+print(len(arr))

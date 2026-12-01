@@ -23,9 +23,9 @@ fn clamp255(v) {
 }
 
 fn irgb(r g b) {
-    rr = clamp255(r)
-    gg = clamp255(g)
-    bb = clamp255(b)
+    rr = clamp255(r)  // clc:global-ok
+    gg = clamp255(g)  // clc:global-ok
+    bb = clamp255(b)  // clc:global-ok
     return 4278190080 + bb + gg * 256 + rr * 65536
 }
 

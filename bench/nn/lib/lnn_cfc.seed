@@ -1,0 +1,358 @@
+// lnn_cfc.seed —— 标准 CfC 门控单元：梯度对拍、训练，以及 NCP 稀疏 / 结构化接线对比
+// 依赖 lnn_core.seed 中定义的 report()。
+// ---------------- 标准 CfC 门控单元 ----------------
+// f = x Fx + h Fh + bf,  a = sigmoid(f)
+// g = tanh(x Gx + h Gh + bg)
+// h_t = (1 - a) ⊙ g + a ⊙ h_{t-1}
+// logits = h_t Wc + bc
+
+CFC_EPOCHS = 15
+CFC_EP = 15          // 当前实际训练轮数（稀疏实验会改小）
+CNP = 8
+SPARSE = 0           // 1 = 开启 NCP 风格稀疏接线（Fh/Gh 掩码投影）
+MFH = 0              // Fh 的 0/1 掩码
+MGH = 0              // Gh 的 0/1 掩码
+MI = 0               // NCP 输入掩码 [IN,H]：三组都接收输入（motor 也接，消除 t=0 读出延迟）
+MR = 0               // NCP 递归掩码 [H,H]：sensory→inter→(inter|motor)
+MO = 0               // NCP 读出掩码 [H,C]：只有 motor 组读出
+
+CH = []
+CSZ = []
+CSCALE = []
+CPID = []
+CM = []
+CV = []
+
+fn cfc_add(scale: double cnt: int) {
+  let hh = gpuTensorFrom(init_w(cnt scale))
+  let mm = gpuTensorFrom(zeros(cnt))
+  let vv = gpuTensorFrom(zeros(cnt))
+  push(CH hh)
+  push(CSZ cnt)
+  push(CSCALE scale)
+  push(CM mm)
+  push(CV vv)
+}
+
+fn cfc_init() {
+  let sx = IN * H
+  let sh = H * H
+  let sb = H
+  let so = H * C
+  let sc = C
+  cfc_add(0.3 sx)   // 0 Fx
+  cfc_add(0.3 sh)   // 1 Fh
+  cfc_add(0.0 sb)   // 2 bf
+  cfc_add(0.3 sx)   // 3 Gx
+  cfc_add(0.3 sh)   // 4 Gh
+  cfc_add(0.0 sb)   // 5 bg
+  cfc_add(0.3 so)   // 6 Wc
+  cfc_add(0.0 sc)   // 7 bc
+  let i = 0
+  while i < CNP {
+    push(CPID 0)
+    i = i + 1
+  }
+}
+
+fn cfc_reset() {
+  let i = 0
+  while i < CNP {
+    gpuTensorFree(CH[i])
+    CH[i] = gpuTensorFrom(init_w(CSZ[i] CSCALE[i]))
+    gpuTensorFree(CM[i])
+    CM[i] = gpuTensorFrom(zeros(CSZ[i]))
+    gpuTensorFree(CV[i])
+    CV[i] = gpuTensorFrom(zeros(CSZ[i]))
+    i = i + 1
+  }
+}
+
+// NCP 风格稀疏接线：递归矩阵 Fh/Gh 上固定 30% 连接，其余权重每次更新后投影为 0
+fn cfc_make_masks() {
+  let a = []
+  let b = []
+  let i = 0
+  while i < H * H {
+    let va = 0.0
+    if rnd() < 0.3 {
+      va = 1.0
+    }
+    push(a va)
+    let vb = 0.0
+    if rnd() < 0.3 {
+      vb = 1.0
+    }
+    push(b vb)
+    i = i + 1
+  }
+  MFH = gpuTensorFrom(a)
+  MGH = gpuTensorFrom(b)
+}
+
+fn cfc_project() {
+  gpuTensorMulInto(CH[1] MFH H * H)
+  gpuTensorMulInto(CH[4] MGH H * H)
+}
+
+// 结构化 NCP：按 H 均分 sensory[0,H/4) / inter[H/4,H/2) / motor[H/2,H)
+// （motor 组至少 C 个读出单元，H=16 时正好 8 个、H=32 时 16 个）
+// 输入投影进三组（含 motor）：motor 与 inter 的 t=0 状态没有 h_{-1} 可依赖，
+// 若 motor 不接输入则 h_0 恒为 0、logits=bc，第一步只能猜（acc@0≈1/C）。
+fn cfc_make_ncp() {
+  let s1 = H / 4
+  let s2 = H / 2
+  let mi = []
+  let j = 0
+  while j < IN * H {
+    push(mi 1.0)
+    j = j + 1
+  }
+  MI = gpuTensorFrom(mi)
+
+  let mr = []
+  j = 0
+  while j < H * H {
+    let src = toInt(j / H)
+    let dst = j % H
+    let v = 0.0
+    if src < s1 {
+      if dst >= s1 and dst < s2 {
+        v = 1.0
+      }
+    } else if src < s2 {
+      if dst >= s1 {
+        v = 1.0
+      }
+    }
+    push(mr v)
+    j = j + 1
+  }
+  MR = gpuTensorFrom(mr)
+
+  let mo = []
+  j = 0
+  while j < H * C {
+    let row = toInt(j / C)
+    let v = 0.0
+    if row >= s2 {
+      v = 1.0
+    }
+    push(mo v)
+    j = j + 1
+  }
+  MO = gpuTensorFrom(mo)
+}
+
+fn cfc_project_ncp() {
+  gpuTensorMulInto(CH[0] MI IN * H)
+  gpuTensorMulInto(CH[1] MR H * H)
+  gpuTensorMulInto(CH[3] MI IN * H)
+  gpuTensorMulInto(CH[4] MR H * H)
+  gpuTensorMulInto(CH[6] MO H * C)
+}
+
+fn build_cfc(hLoss: int) {
+  CE_W = 1.0
+  let fx = ag_leaf(CH[0])
+  CPID[0] = fx
+  let fh = ag_leaf(CH[1])
+  CPID[1] = fh
+  let bf = ag_leaf(CH[2])
+  CPID[2] = bf
+  let gx = ag_leaf(CH[3])
+  CPID[3] = gx
+  let gh = ag_leaf(CH[4])
+  CPID[4] = gh
+  let bg = ag_leaf(CH[5])
+  CPID[5] = bg
+  let wc = ag_leaf(CH[6])
+  CPID[6] = wc
+  let bc = ag_leaf(CH[7])
+  CPID[7] = bc
+  let ones = ag_leaf(H_ONES)
+  let prev = ag_leaf(H_H0)
+  let negOne = -1.0
+  let t = 0
+  while t < L {
+    let x = ag_leaf(ag_rid(HXT t))
+    let f1 = ag_matmul(x fx B IN H)
+    let f2 = ag_matmul(prev fh B H H)
+    let fs = ag_add(f1 f2 B * H)
+    let fb = ag_addcols(fs bf B H)
+    let aa = ag_sigmoid(fb B * H)
+    let g1 = ag_matmul(x gx B IN H)
+    let g2 = ag_matmul(prev gh B H H)
+    let gs = ag_add(g1 g2 B * H)
+    let gb = ag_addcols(gs bg B H)
+    let cand = ag_tanh(gb B * H)
+    let na = ag_scale(aa negOne B * H)
+    let oma = ag_add(na ones B * H)
+    let left = ag_mul(oma cand B * H)
+    let right = ag_mul(aa prev B * H)
+    let h = ag_add(left right B * H)
+    let lg = ag_matmul(h wc B H C)
+    let lgb = ag_addcols(lg bc B C)
+    ag_ce(lgb ag_rid(HYT t) hLoss B C t * B)
+    prev = h
+    t = t + 1
+  }
+}
+
+fn cfc_loss_only(hLoss: int) {
+  ag_reset()
+  build_cfc(hLoss)
+  let l = gpuTensorTo(hLoss L * B)
+  let s = 0.0
+  let i = 0
+  while i < len(l) {
+    s = s + l[i]
+    i = i + 1
+  }
+  if ACC_ON == 1 {
+    LAST_ACC = ce_accuracy()
+  }
+  ag_free_vals()
+  return s / toFloat(B)
+}
+
+fn fd_cfc(hLoss: int idx: int k: int) {
+  let old = CH[idx]
+  let host = gpuTensorTo(toInt(old) CSZ[idx])
+  let base = host[k]
+  host[k] = base + FD_EPS
+  let hp = gpuTensorFrom(host)
+  CH[idx] = hp
+  let lp = cfc_loss_only(hLoss)
+  CH[idx] = old
+  gpuTensorFree(hp)
+  host[k] = base - FD_EPS
+  hp = gpuTensorFrom(host)
+  CH[idx] = hp
+  let lm = cfc_loss_only(hLoss)
+  CH[idx] = old
+  gpuTensorFree(hp)
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn cfc_grad_check(hLoss: int) {
+  ag_reset()
+  build_cfc(hLoss)
+  ag_backward_all()
+  let d0 = gpuTensorTo(AG_GRAD[ag_rid(CPID 0)] IN * H)
+  let d1 = gpuTensorTo(AG_GRAD[ag_rid(CPID 1)] H * H)
+  let d2 = gpuTensorTo(AG_GRAD[ag_rid(CPID 2)] H)
+  let d3 = gpuTensorTo(AG_GRAD[ag_rid(CPID 3)] IN * H)
+  let d4 = gpuTensorTo(AG_GRAD[ag_rid(CPID 4)] H * H)
+  let d6 = gpuTensorTo(AG_GRAD[ag_rid(CPID 6)] H * C)
+  let d7 = gpuTensorTo(AG_GRAD[ag_rid(CPID 7)] C)
+  ag_free_grads()
+  ag_free_vals()
+
+  let fails = 0
+  let fd = 0.0
+  fd = fd_cfc(hLoss 0 3)
+  fails = fails + report("Fx[3]" fd d0[3])
+  fd = fd_cfc(hLoss 0 41)
+  fails = fails + report("Fx[41]" fd d0[41])
+  fd = fd_cfc(hLoss 1 9)
+  fails = fails + report("Fh[9]" fd d1[9])
+  fd = fd_cfc(hLoss 2 5)
+  fails = fails + report("bf[5]" fd d2[5])
+  fd = fd_cfc(hLoss 3 11)
+  fails = fails + report("Gx[11]" fd d3[11])
+  fd = fd_cfc(hLoss 4 23)
+  fails = fails + report("Gh[23]" fd d4[23])
+  fd = fd_cfc(hLoss 6 9)
+  fails = fails + report("Wc[9]" fd d6[9])
+  fd = fd_cfc(hLoss 7 2)
+  fails = fails + report("bc[2]" fd d7[2])
+  return fails
+}
+
+fn cfc_step(hXall: int hYall: int b: int hLoss: int bc1: double bc2: double) {
+  gather_batch(hXall hYall b)
+  ag_reset()
+  build_cfc(hLoss)
+  ag_backward_all()
+  let i = 0
+  while i < CNP {
+    let pid = ag_rid(CPID i)
+    let gg = AG_GRAD[pid]
+    if gg != 0.0 {
+      gpuTensorAdamW(CH[i] gg CM[i] CV[i] CSZ[i] LR B1 B2 EPS WD bc1 bc2)
+    }
+    i = i + 1
+  }
+  if SPARSE == 1 {
+    cfc_project()
+  } else if SPARSE == 2 {
+    cfc_project_ncp()
+  }
+  ag_free_grads()
+  ag_free_vals()
+  free_batch()
+}
+
+fn cfc_train(hXall: int hYall: int) {
+  let hLoss = gpuTensorFrom(zeros(L * B))
+  let b1p = 1.0
+  let b2p = 1.0
+  let last = 0.0
+  let ep = 0
+  lr_reset()
+  while ep < CFC_EP {
+    lr_epoch(ep CFC_EP)
+    let b = 0
+    let lsum = 0.0
+    while b < NTRAIN {
+      b1p = b1p * B1
+      b2p = b2p * B2
+      cfc_step(hXall hYall b hLoss 1.0 - b1p 1.0 - b2p)
+      let lv = gpuTensorTo(hLoss L * B)
+      let s = 0.0
+      let i = 0
+      while i < L * B {
+        s = s + lv[i]
+        i = i + 1
+      }
+      lsum = lsum + s / toFloat(L * B)
+      b = b + 1
+    }
+    last = lsum / toFloat(NTRAIN)
+    if ep == 0 or ep == CFC_EP - 1 {
+      print("cfc epoch " + toString(ep + 1) + "  loss " + toString(round(last * 1000000.0) / 1000000.0))
+    }
+    gpu_err_check("cfc")
+    ep = ep + 1
+  }
+  let vloss = 0.0
+  let vacc = 0.0
+  let vb = NTRAIN
+  val_step_reset()
+  ACC_ON = 1
+  while vb < BATCHES {
+    gather_batch(hXall hYall vb)
+    vloss = vloss + cfc_loss_only(hLoss)
+    vacc = vacc + LAST_ACC
+    val_step_add()
+    free_batch()
+    vb = vb + 1
+  }
+  ACC_ON = 0
+  print("cfc val loss " + toString(round((vloss / toFloat(NVAL)) * 1000000.0) / 1000000.0) +
+        "  acc " + toString(round((vacc / toFloat(NVAL)) * 10000.0) / 10000.0) + step_acc_line())
+  gpuTensorFree(hLoss)
+  return last
+}
+
+fn cfc_free() {
+  let i = 0
+  while i < CNP {
+    gpuTensorFree(CH[i])
+    gpuTensorFree(CM[i])
+    gpuTensorFree(CV[i])
+    i = i + 1
+  }
+}
+

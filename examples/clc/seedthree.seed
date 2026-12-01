@@ -1,0 +1,370 @@
+// =============================================================================
+// seedthree.seed —— SeedLang 的 Three.JS 风格场景图库
+// -----------------------------------------------------------------------------
+// 后端：CLC → C → Win32 + D3D12（gpu.* 内置，见 src/cli.ts 的 GPU 分发表）
+// 前置探针（scratch/probe*.seed，两条路径逐行一致后才有本文件）：
+//   probe2  对象链 a.next.x / a.next.m() / 全局对象变量
+//   probe4  this.kids[] 类字段数组 + 索引成员读写 + 链式单对象字段
+//   probe5b 预分配 + 索引写（类字段数组浮点）
+//   probe6  方法内局部浮点累加
+// 设计约束（全部有探针背书）：
+//   1. 顶点等数据一律放【顶层平数组】（s3* 前缀），类实例只持标量字段 ——
+//      physics2d 同款模式，最稳。
+//   2. 场景子节点是【同构】Mesh 数组（元素类型单类型，混装不同类会读错）。
+//   3. 方法内循环用 while + len 索引，不用 for-in over 类字段。
+//   4. 多实参调用不做跨实参算术（CLC 按空格切分实参的已知约束）。
+//
+// 用法（demo 见 seed_three_demo.seed）：
+//   import "seedthree"
+//   scene = Scene()
+//   scene.setBg(0.55 0.62 0.70)
+//   cam = PerspectiveCamera()
+//   cam.eye.set(12.0 9.0 14.0)
+//   cam.lookAt(0.0 0.0 0.0)
+//   m = Mesh(s3Box(2.0 1.0 2.0), Material(0.85 0.35 0.25))
+//   m.position.set(0.0 0.5 0.0)
+//   scene.add(m)
+//   while ... { s3Render(scene) ... }
+// =============================================================================
+
+// ---------------------------- 数学：Vec3 --------------------------------------
+class Vec3 {
+    init(x y z) {
+        this.x = x
+        this.y = y
+        this.z = z
+    }
+    set(x y z) {
+        this.x = x
+        this.y = y
+        this.z = z
+        return 0
+    }
+    copy(o) {
+        this.x = o.x
+        this.y = o.y
+        this.z = o.z
+        return 0
+    }
+    // 链式取值统一走方法：方法返回类型由 this.x 的类属性表给出 double；
+    // 直接写 this.cam.eye.x 在方法返回类型分析期会退化成 long long。
+    // `+ 0.0` 是为了让方法返回类型分析看到 double（init 形参从类内调用点
+    // 推成 long long 时，props.x 也会是 long long，直接 return this.x 会截断）。
+    getX() { return this.x + 0.0 }
+    getY() { return this.y + 0.0 }
+    getZ() { return this.z + 0.0 }
+    len() {
+        return sqrt(this.x * this.x + this.y * this.y + this.z * this.z)
+    }
+}
+
+// ---------------------------- 材质 --------------------------------------------
+// 对应顶点格式的 [8] 颜色 [9] 自发光 [10] alpha [11] flags
+// r/g/b 是 0..1 线性分量；emissive 0..255；alpha 0..255；unlit=1 表示不受光
+// ⚠️ 自发光要「看得见光晕」，emissive 得给足：本体亮度是
+//    albedo × (emissive/255) × 2.6 × 感知归一化(0.55/max(luma,0.08))，
+//    过不了 bloom 阈值 1.05 就完全不发光。中性色约需 emissive ≳ 187，
+//    黄色（luma 只有峰值的 71%）也要 ≳ 187 才刚过线、≳ 220 才明显。
+//    实测：黄色方块 emissive=160 时方块外 5px 就回落到背景色。
+class Material {
+    init(r g b) {
+        this.r = r
+        this.g = g
+        this.b = b
+        this.emissive = 0
+        this.alpha = 255
+        this.unlit = 0
+        return 0
+    }
+    setEmissive(v) { this.emissive = v return 0 }
+    setAlpha(v) { this.alpha = v return 0 }
+    setUnlit(v) { this.unlit = v return 0 }
+    colorCode() {
+        ri = toInt(this.r * 255.0)
+        gi = toInt(this.g * 255.0)
+        bi = toInt(this.b * 255.0)
+        // 运行时顶点解码是【低字节 R】：r=c&0xFF, g=(c>>8)&0xFF, b=(c>>16)&0xFF
+        // （sl_gpu_rt.c sl_gpu_mesh 解码处）。写成 (ri<<16)|(gi<<8)|bi 会让
+        // R/B 互换：橙黄材质显示成青蓝。
+        return (bi << 16) | (gi << 8) | ri
+    }
+}
+
+// ---------------------------- 几何池（顶层平数组） -----------------------------
+// s3GV：所有几何的顶点浮点，连续存放 [x y z nx ny nz] * 顶点数
+// s3GN：每个几何的顶点数；s3GO：每个几何在 s3GV 里的起始下标
+// [0.0] 不是占位那么简单：字面量里的浮点让元素类型登记为 double，
+// 否则 s3GVAt() 会生成整数访问器 sl_arr_get（s3GeoVert 在函数里 push 不足以登记）。
+s3GV = [0.0]
+s3GN = []
+s3GO = []
+s3GC = 0
+
+// 顶层读取器：s3GV 里是 push_dbl 存的浮点，必须走 sl_arr_get_dbl；
+// 在类方法里直接写 s3GV[i] 会被推断成整数访问器（实测截断成 0/1）。
+fn s3GVAt(i): double {
+    return s3GV[i]
+}
+
+fn s3NewGeo() {
+    push(s3GN 0)
+    push(s3GO len(s3GV))
+    s3GC = s3GC + 1
+    return s3GC - 1
+}
+
+fn s3GeoVert(g x y z nx ny nz) {
+    push(s3GV x)
+    push(s3GV y)
+    push(s3GV z)
+    push(s3GV nx)
+    push(s3GV ny)
+    push(s3GV nz)
+    s3GN[g] = s3GN[g] + 1
+    return 0
+}
+
+// 轴对齐盒：中心在原点，尺寸 w/h/d，每面两三角（6 面 * 6 顶点 = 36）
+fn s3Box(w h d) {
+    g = s3NewGeo()
+    hw = w * 0.5
+    hh = h * 0.5
+    hd = d * 0.5
+    // +Z 面
+    s3GeoVert(g -hw -hh hd 0.0 0.0 1.0)
+    s3GeoVert(g hw -hh hd 0.0 0.0 1.0)
+    s3GeoVert(g hw hh hd 0.0 0.0 1.0)
+    s3GeoVert(g -hw -hh hd 0.0 0.0 1.0)
+    s3GeoVert(g hw hh hd 0.0 0.0 1.0)
+    s3GeoVert(g -hw hh hd 0.0 0.0 1.0)
+    // -Z 面
+    s3GeoVert(g hw -hh -hd 0.0 0.0 -1.0)
+    s3GeoVert(g -hw -hh -hd 0.0 0.0 -1.0)
+    s3GeoVert(g -hw hh -hd 0.0 0.0 -1.0)
+    s3GeoVert(g hw -hh -hd 0.0 0.0 -1.0)
+    s3GeoVert(g -hw hh -hd 0.0 0.0 -1.0)
+    s3GeoVert(g hw hh -hd 0.0 0.0 -1.0)
+    // +X 面
+    s3GeoVert(g hw -hh hd 1.0 0.0 0.0)
+    s3GeoVert(g hw -hh -hd 1.0 0.0 0.0)
+    s3GeoVert(g hw hh -hd 1.0 0.0 0.0)
+    s3GeoVert(g hw -hh hd 1.0 0.0 0.0)
+    s3GeoVert(g hw hh -hd 1.0 0.0 0.0)
+    s3GeoVert(g hw hh hd 1.0 0.0 0.0)
+    // -X 面
+    s3GeoVert(g -hw -hh -hd -1.0 0.0 0.0)
+    s3GeoVert(g -hw -hh hd -1.0 0.0 0.0)
+    s3GeoVert(g -hw hh hd -1.0 0.0 0.0)
+    s3GeoVert(g -hw -hh -hd -1.0 0.0 0.0)
+    s3GeoVert(g -hw hh hd -1.0 0.0 0.0)
+    s3GeoVert(g -hw hh -hd -1.0 0.0 0.0)
+    // +Y 面
+    s3GeoVert(g -hw hh hd 0.0 1.0 0.0)
+    s3GeoVert(g hw hh hd 0.0 1.0 0.0)
+    s3GeoVert(g hw hh -hd 0.0 1.0 0.0)
+    s3GeoVert(g -hw hh hd 0.0 1.0 0.0)
+    s3GeoVert(g hw hh -hd 0.0 1.0 0.0)
+    s3GeoVert(g -hw hh -hd 0.0 1.0 0.0)
+    // -Y 面
+    s3GeoVert(g -hw -hh -hd 0.0 -1.0 0.0)
+    s3GeoVert(g hw -hh -hd 0.0 -1.0 0.0)
+    s3GeoVert(g hw -hh hd 0.0 -1.0 0.0)
+    s3GeoVert(g -hw -hh -hd 0.0 -1.0 0.0)
+    s3GeoVert(g hw -hh hd 0.0 -1.0 0.0)
+    s3GeoVert(g -hw -hh hd 0.0 -1.0 0.0)
+    return g
+}
+
+// 地面/平板：Y=0，法线 +Y
+fn s3Plane(w d) {
+    g = s3NewGeo()
+    hw = w * 0.5
+    hd = d * 0.5
+    s3GeoVert(g -hw 0.0 hd 0.0 1.0 0.0)
+    s3GeoVert(g hw 0.0 hd 0.0 1.0 0.0)
+    s3GeoVert(g hw 0.0 -hd 0.0 1.0 0.0)
+    s3GeoVert(g -hw 0.0 hd 0.0 1.0 0.0)
+    s3GeoVert(g hw 0.0 -hd 0.0 1.0 0.0)
+    s3GeoVert(g -hw 0.0 -hd 0.0 1.0 0.0)
+    return g
+}
+
+// ---------------------------- 场景对象 ----------------------------------------
+class Mesh {
+    // `m: Material` 标注不是装饰：本文件是**库**，单独编译时没有调用点可推断，
+    // 不标注 `this.m` 就是 unknown，`pack()` 里的 `this.m.colorCode()` 会生成
+    // `sl_unknown()`（gcc 报 implicit declaration）。demo 里有实参才碰巧能推。
+    init(g m: Material) {
+        this.g = g
+        this.m = m
+        this.position = Vec3(0.0 0.0 0.0)
+        this.rotY = 0.0
+        this.scale = 1.0
+        this.visible = 1
+        return 0
+    }
+    isVisible() { return this.visible }
+    // 顶点打包放在方法里：根是 this，链式字段读（this.position.x / this.m.emissive）
+    // 才能沿类属性表走结构体访问；换成顶层形参 mesh.position.x 会降级成 map 读。
+    pack() {
+        // 所有局部一律 s3 前缀：CLC 裸赋值按名判全局，用户顶层若有 g/i/nv
+        // 同名，库里的局部就会写穿到全局（三端同语义，实测）。
+        s3g = this.g
+        // `+ 0.0` 让方法局部拿到 double：this 字段/函数调用在方法局部推断里
+        // 默认会落 long long，直接赋值会截断 0.5 / 1.05 这类分量。
+        s3px = this.position.getX() + 0.0
+        s3py = this.position.getY() + 0.0
+        s3pz = this.position.getZ() + 0.0
+        s3sc = this.scale + 0.0
+        s3cs = cos(this.rotY)
+        s3sn = sin(this.rotY)
+        s3col = this.m.colorCode()
+        s3start = s3GO[s3g]
+        s3nv = s3GN[s3g]
+        s3i = 0
+        while s3i < s3nv {
+            // s3GO 存的是 s3GV 的【浮点下标】，不是顶点序号；每个顶点 6 个浮点。
+            s3base = s3start + s3i * 6
+            s3wx = s3GVAt(s3base) + 0.0
+            s3wy = s3GVAt(s3base + 1) + 0.0
+            s3wz = s3GVAt(s3base + 2) + 0.0
+            s3nx = s3GVAt(s3base + 3) + 0.0
+            s3ny = s3GVAt(s3base + 4) + 0.0
+            s3nz = s3GVAt(s3base + 5) + 0.0
+            s3rx = s3wx * s3cs + s3wz * s3sn + 0.0
+            s3rz = -s3wx * s3sn + s3wz * s3cs + 0.0
+            s3VB[s3VI] = int((s3rx * s3sc + s3px) * 256.0)
+            s3VB[s3VI + 1] = int((s3wy * s3sc + s3py) * 256.0)
+            s3VB[s3VI + 2] = int((s3rz * s3sc + s3pz) * 256.0)
+            s3VB[s3VI + 3] = int(s3nx * 256.0)
+            s3VB[s3VI + 4] = int(s3ny * 256.0)
+            s3VB[s3VI + 5] = int(s3nz * 256.0)
+            s3VB[s3VI + 6] = 0
+            s3VB[s3VI + 7] = 0
+            s3VB[s3VI + 8] = s3col
+            s3VB[s3VI + 9] = this.m.emissive
+            s3VB[s3VI + 10] = this.m.alpha
+            s3VB[s3VI + 11] = this.m.unlit
+            s3VI = s3VI + 12
+            s3i = s3i + 1
+        }
+        return s3nv
+    }
+}
+
+class PerspectiveCamera {
+    init() {
+        this.eye = Vec3(10.0 8.0 12.0)
+        this.target = Vec3(0.0 0.0 0.0)
+        this.fov = 60.0
+        // ⚠ Win32 头里 near/far 是宏，字段名必须带后缀，否则生成的 C 编不过
+        this.nearZ = 0.1
+        this.farZ = 200.0
+        return 0
+    }
+    lookAt(x y z) {
+        this.target.set(x y z)
+        return 0
+    }
+}
+
+class DirectionalLight {
+    // ⚠ 构造形参会被推成 long long（0.55 直接截断成 0）；方向由 Scene.init
+    // 用 this.light.dir.set(0.55 -0.8 0.35) 直接喂浮点字面量写入。
+    init() {
+        this.dir = Vec3(0.0 0.0 0.0)
+        this.amb = 0.32
+        return 0
+    }
+    setAmbient(v) { this.amb = v return 0 }
+}
+
+class Scene {
+    init() {
+        this.kids = []
+        this.cam = PerspectiveCamera()
+        this.light = DirectionalLight()
+        this.light.dir.set(0.55 0.8 0.35)
+        this.bgR = 0.55
+        this.bgG = 0.62
+        this.bgB = 0.70
+        return 0
+    }
+    add(mesh) {
+        push(this.kids mesh)
+        return len(this.kids) - 1
+    }
+    setBg(r g b) {
+        this.bgR = r
+        this.bgG = g
+        this.bgB = b
+        return 0
+    }
+    count() {
+        return len(this.kids)
+    }
+    // 相机/光源的链式取值收在 this 下，并借 Vec3.getX/Y/Z 的 double 返回类型，
+    // 避免 this.cam.eye.x 在「方法返回类型分析期」被判成 long long 而截断。
+    camEyeX() { return this.cam.eye.getX() }
+    camEyeY() { return this.cam.eye.getY() }
+    camEyeZ() { return this.cam.eye.getZ() }
+    camTargetX() { return this.cam.target.getX() }
+    camTargetY() { return this.cam.target.getY() }
+    camTargetZ() { return this.cam.target.getZ() }
+    camFov() { return this.cam.fov }
+    camNear() { return this.cam.nearZ }
+    camFar() { return this.cam.farZ }
+    lightDirX() { return this.light.dir.getX() }
+    lightDirY() { return this.light.dir.getY() }
+    lightDirZ() { return this.light.dir.getZ() }
+    lightAmb() { return this.light.amb }
+    // 渲染循环也走 this.kids[i].method()：数组元素直接调方法能正确分派，
+    // 而把它先落到局部变量会被声明成 long long，随后 sl_unknown。
+    render() {
+        gpu.begin(this.bgR this.bgG this.bgB)
+        gpu.camera(this.camEyeX() this.camEyeY() this.camEyeZ() this.camTargetX() this.camTargetY() this.camTargetZ() this.camFov() this.camNear() this.camFar())
+        gpu.light(this.lightDirX() this.lightDirY() this.lightDirZ() this.lightAmb() this.lightAmb() this.lightAmb())
+        s3n = len(this.kids)
+        s3i = 0
+        while s3i < s3n {
+            if this.kids[s3i].isVisible() == 1 {
+                s3ResetVB()
+                s3nv = this.kids[s3i].pack()
+                if s3nv > 0 {
+                    gpu.mesh(s3VB s3nv)
+                }
+            }
+            s3i = s3i + 1
+        }
+        gpu.end()
+        return 0
+    }
+}
+
+// ---------------------------- 渲染器 ------------------------------------------
+// 每帧把 scene 里可见 Mesh 的几何变换到世界坐标，打包成 i32 定点顶点
+// （12 int32 / 顶点，布局见 tools/clc/sl_gpu_rt.c 顶部注释）提交 gpu.mesh。
+// sl_gpu_mesh 是【追加】语义：每次调用把 nVerts 个顶点写进当前帧的顶点缓冲，
+// 所以每个 Mesh 打包一批、提交一批，提交后写指针归零（与 win32_3d_game 同款）。
+s3VB = []
+s3VI = 0
+
+// ⚠ ACAE 坑：在 Scene.render() 的 while 循环里直接写 `s3VI = 0` 会被
+// 循环局部化成 `_wl_s3VI = 0`，只在循环局部生效；Mesh.pack() 读的是全局
+// sl_s3VI，拿到的是累加值 → 后续 Mesh 全写到 s3VB 尾部，而 gpu.mesh(s3VB, nv)
+// 永远读数组头，画面只剩第一个 Mesh（地面）。封装成顶层函数调用，
+// 函数体内的全局写入不会被 ACAE 局部化。
+fn s3ResetVB() {
+    s3VI = 0
+    return 0
+}
+
+// 顶层入口只做分派：打包本体在 Mesh.pack() 里（this 作根，链路类型稳定）。
+// 形参的类标注让调用点生成的实参类型与函数体内的方法分派对齐。
+fn s3PackMesh(mesh: Mesh) {
+    return mesh.pack()
+}
+
+fn s3Render(scene: Scene) {
+    return scene.render()
+}

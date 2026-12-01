@@ -1,0 +1,229 @@
+﻿// ============================================================
+// pptx_zip.seed —— 纯 Seed 实现的 ZIP(store) 写入器 + PPTX 打包
+//
+// v6：运行时补了 readFileBytes / writeFileBytes（0..255 数字数组进出），
+// 不再需要「全 ASCII + 字段搜索」，任意字节直写、二进制媒体照原样嵌入。
+//
+// 写这段代码时踩到并已修掉的 parser bug（parser.ts / isAdjacentToPrevious）：
+//   参数列表里 `f(a (b))` 的 `(b)` 曾被当成「调用 a」，于是
+//   `push(out (cr >>> 8) & 255)` 运行期报 "Cannot call non-function: array"。
+//   现在只有 '(' 紧贴前一个 token 才算调用，空格分隔的括号是下一个实参。
+//
+// 仍然要注意（不是 bug，是语言语义）：
+//   · 函数内 `x = 1` 会写穿到外层已存在的同名绑定（JS 非严格模式那套）。
+//     要局部就显式 `let x = 1` —— 下面工具函数的内部变量都用 let 声明。
+//   · 实参按引用传入，传表达式会被整体求值一次后绑定，别依赖多次求值。
+// ============================================================
+
+// ---- CRC32 表（多项式 0xEDB88320）----
+T = []
+_ti = 0
+while _ti < 256 {
+  _tc = _ti
+  _tk = 0
+  while _tk < 8 {
+    if _tc & 1 != 0 {
+      _tc = (_tc >>> 1) ^ 3988292384
+    } else {
+      _tc = _tc >>> 1
+    }
+    _tk = _tk + 1
+  }
+  push(T _tc)
+  _ti = _ti + 1
+}
+
+// ---- 小端写字段（实参只传变量 / 字面量，内部变量用 let 声明成局部）----
+fn w16(_wo _wv) {
+  push(_wo _wv & 255)
+  let _wx = (_wv >>> 8) & 255
+  push(_wo _wx)
+  return 1
+}
+
+fn w32(_wo _wv) {
+  push(_wo _wv & 255)
+  let _wx = (_wv >>> 8) & 255
+  push(_wo _wx)
+  let _wy = (_wv >>> 16) & 255
+  push(_wo _wy)
+  let _wz = (_wv >>> 24) & 255
+  push(_wo _wz)
+  return 1
+}
+
+// 字符串 → UTF-8 字节数组（支持 BMP 与增补平面）
+fn utf8Bytes(_us) {
+  let _uo = []
+  let _ui = 0
+  let _un = len(_us)
+  while _ui < _un {
+    let _uc = codePointAt(_us _ui)
+    if _uc < 128 {
+      push(_uo _uc)
+    } else if _uc < 2048 {
+      push(_uo 192 + (_uc >> 6))
+      push(_uo 128 + (_uc & 63))
+    } else if _uc < 65536 {
+      push(_uo 224 + (_uc >> 12))
+      push(_uo 128 + ((_uc >> 6) & 63))
+      push(_uo 128 + (_uc & 63))
+    } else {
+      push(_uo 240 + (_uc >> 18))
+      push(_uo 128 + ((_uc >> 12) & 63))
+      push(_uo 128 + ((_uc >> 6) & 63))
+      push(_uo 128 + (_uc & 63))
+      _ui = _ui + 1
+    }
+    _ui = _ui + 1
+  }
+  return _uo
+}
+
+fn crcOfBytes(_cb) {
+  let _cc = 4294967295
+  let _ci = 0
+  let _cn = len(_cb)
+  while _ci < _cn {
+    let _cv = _cb[_ci]
+    _cc = T[(_cc ^ _cv) & 255] ^ (_cc >>> 8)
+    _ci = _ci + 1
+  }
+  return (_cc ^ 4294967295) >>> 0
+}
+
+// 部件内容可以是字符串（按 UTF-8 编码）也可以是现成字节数组
+fn asBytes(_ax) {
+  if type(_ax) == "string" {
+    return utf8Bytes(_ax)
+  }
+  return _ax
+}
+
+// ---- 打包主体 ----
+fn buildPptx(names bodies outPath) {
+  n = len(names)
+  datas = []
+  crcs = []
+  sizes = []
+  offsets = []
+
+  // `let`：函数内的循环计数必须显式局部化。裸赋值会写穿顶层同名循环变量，
+  // clc 严格模式直接拒绝编译（本文件因此让 corpus 测试一直红）。
+  let i = 0
+  while i < n {
+    bb = bodies[i]
+    b = asBytes(bb)
+    c = crcOfBytes(b)
+    push(datas b)
+    push(crcs c)
+    push(sizes len(b))
+    push(offsets 0)
+    i = i + 1
+  }
+
+  out = []
+
+
+  // ---- local file headers + 数据 ----
+  i = 0
+  while i < n {
+    offsets[i] = len(out)
+    nm_name = names[i]
+    nmb = utf8Bytes(nm_name)
+    nl = len(nmb)
+    cr = crcs[i]
+    sz = sizes[i]
+    dz = datas[i]
+    dl = len(dz)
+
+    push(out 80) push(out 75) push(out 3) push(out 4)
+    _r = w16(out 20)
+    _r = w16(out 0)
+    _r = w16(out 0)
+    _r = w16(out 0)
+    _r = w16(out 33)
+    _r = w32(out cr)
+    _r = w32(out sz)
+    _r = w32(out sz)
+    _r = w16(out nl)
+    _r = w16(out 0)
+
+    k = 0
+    while k < nl {
+      ch = nmb[k]
+      push(out ch)
+      k = k + 1
+    }
+    k = 0
+    while k < dl {
+      ch = dz[k]
+      push(out ch)
+      k = k + 1
+    }
+    i = i + 1
+  }
+
+  // ---- central directory ----
+  coff = len(out)
+  i = 0
+  while i < n {
+    nm_name = names[i]
+    nmb = utf8Bytes(nm_name)
+    nl = len(nmb)
+    cr = crcs[i]
+    sz = sizes[i]
+    ofs = offsets[i]
+
+    push(out 80) push(out 75) push(out 1) push(out 2)
+    _r = w16(out 20)
+    _r = w16(out 20)
+    _r = w16(out 0)
+    _r = w16(out 0)
+    _r = w16(out 0)
+    _r = w16(out 33)
+    _r = w32(out cr)
+    _r = w32(out sz)
+    _r = w32(out sz)
+    _r = w16(out nl)
+    _r = w16(out 0)
+    _r = w16(out 0)
+    _r = w16(out 0)
+    _r = w16(out 0)
+    _r = w32(out 0)
+    _r = w32(out ofs)
+
+    k = 0
+    while k < nl {
+      ch = nmb[k]
+      push(out ch)
+      k = k + 1
+    }
+    i = i + 1
+  }
+  csize = len(out) - coff
+
+  // ---- EOCD ----
+  push(out 80) push(out 75) push(out 5) push(out 6)
+  _r = w16(out 0)
+  _r = w16(out 0)
+  _r = w16(out n)
+  _r = w16(out n)
+  _r = w32(out csize)
+  _r = w32(out coff)
+  _r = w16(out 0)
+
+  writeFileBytes(outPath out)
+
+  maxByte = 0
+  i = 0
+  while i < len(out) {
+    if out[i] > maxByte { maxByte = out[i] }
+    i = i + 1
+  }
+  print("zip bytes  : " + toString(len(out)))
+  print("parts      : " + toString(n))
+  print("max byte   : " + toString(maxByte))
+  print("central    : off " + toString(coff) + "  size " + toString(csize))
+  return 1
+}

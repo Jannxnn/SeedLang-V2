@@ -1,0 +1,991 @@
+// =============================================================================
+// particle_water_win32.seed —— SeedLang + 内置 win32 原语实现的 2D 粒子水（含浮力）
+// -----------------------------------------------------------------------------
+// 编译运行（仓库根；会自动 gcc 链接出 exe 并跑起来）：
+//   node dist/cli.js examples/clc/particle_water_win32.seed --compile-c --subsystem windows -o build/particle_water.c
+// 交互：左键拖动 = 搅水，R = 重新灌水并复位浮体，ESC = 退出
+//
+// 三段，都是纯 SeedLang：
+//   1. 粒子水：PBD 位置约束。并行数组 + 均匀网格（6px 单元）查接触对，
+//      每帧「积分 → 建网格 → 6 轮非穿透投影（每轮重建网格）→ 浮体推挤 → 夹边界
+//      → 由本帧位移反推速度」。速度只由位移得出，水会自己停下来，也能被搅起漩涡。
+//   2. 浮力：4 个漂浮刚体（球/箱，密度不同）。从粗占位网格求出刚体附近的水面高度，
+//      按「排开体积 = 浸没比例」给竖直加速度（阿基米德）；同时做粒子↔刚体双向投影
+//      （刚体挤开水、水反推刚体），并让刚体随水流漂移。
+//   3. 渲染：全分辨率 metaball 密度场（抛物线核 R=8）给出液面，
+//      再从箱底向上灌满；上色用「离水面深度 → 6 档调色板 + 4×4 Bayer 抖动」，
+//      叠一层缓慢流动的焦散微光，得到连续渐变又保留像素质感；浮体按水线分干湿两段。
+//
+// 注意（CLC 踩坑记录，见 notes/win32-softraster-2026-11-25.md）：
+//   - 所有变量名全文件唯一（pw*/bw*/C_* 全局，各函数用自己的前缀），
+//     否则 CLC 会把不同函数的同名局部并成文件级变量，互相改写（曾把帧计数器写成斥力）。
+//   - if 是块级作用域：块内首次赋值的名字块外不可见。
+//   - 数组只在启动时 push 一次，运行期只做下标读写（不 realloc）。
+// =============================================================================
+
+// ---------------------------- 调参 -------------------------------------------
+pwCount = 3600            // 粒子数（间距 5.6px，能把箱子填到六成高）
+pwRest = 5.6              // 粒子静止间距（像素）
+pwRest2 = 31.36
+pwStiff = 0.90            // 每轮投影的修正比例
+pwIter = 5                // 每帧投影轮数
+pwGrav = 0.22             // 重力（像素/帧²）
+pwDamp = 0.985            // 速度阻尼（海水要晃得久，阻尼不能太大）
+pwMaxSp = 8.0             // 速度上限（像素/帧）
+pwWind = 0.014            // 水面扰动幅度
+
+pwR = 8                   // 密度场核半径（像素）
+pwKern = 17               // pwR * 2 + 1
+pwFW = 640                // 密度场宽（= 窗口宽，全分辨率）
+pwFH = 480
+pwFT = 90                 // 密度阈值。必须低于「相邻粒子中点」的密度（间距 5.6px 时约 110），
+                          // 否则水面会沿粒子间缝隙裂成一条条黑缝
+
+// 颜色（0xAARRGGBB；DIB 内存序是 BGRA）
+C_BG = 0xFF05080F
+C_TANK = 0xFF0A1524
+C_TANK2 = 0xFF13263F
+C_RIM = 0xFF2C4E7A
+C_RIMHI = 0xFF6FA8D8
+C_PANEL = 0xFF101C2E
+C_WHITE = 0xFFFFFFFF
+C_GRAY = 0xFF8FA6BE
+C_W0 = 0xFFEAF8FF        // 表面泡沫
+
+// ---------------------------- 全局状态 ---------------------------------------
+pwW = 640
+pwHH = 480
+pwBX0 = 60
+pwBY0 = 120
+pwBX1 = 580
+pwBY1 = 440
+
+pwCS = 6.0                // 网格单元边长（≥ 间距，3x3 邻域即可覆盖所有接触对）
+pwGW = 107
+pwGH = 80
+
+pwX = []
+pwY = []
+pwVX = []
+pwVY = []
+pwOX = []
+pwOY = []
+pwCellIdx = []
+pwCellCnt = []
+pwCellStart = []
+pwCellCursor = []
+pwBucket = []
+pwField = []
+pwKernel = []
+pwColTop = []
+pwTgt = []
+pwH = []
+pwHV = []
+pwLevel = 300.0
+pwPal = []
+pwBayer = []
+
+// 浮体：4 个（0/1/2 是球，3 是箱）
+bwN = 4
+bwX = []
+bwY = []
+bwVX = []
+bwVY = []
+bwR = []
+bwD = []                  // 密度比（相对水），决定漂浮时的吃水深度
+bwSub = []                // 上帧估计的浸没比例
+bwType = []
+bwWasIn = []
+
+pwFrame = 0
+pwFps = 60
+pwDripNext = 40
+pwDripIdx = 0
+pwDripX = 0.0
+pwLastMs = 16
+pwPrevMs = 0
+pwPrevR = 0
+pwSimMs = 0
+pwDrawMs = 0
+pwNextMs = 0
+
+// ---------------------------- 初始化 -----------------------------------------
+fn pwAlloc() {
+    al_i = 0
+    while al_i < pwCount {
+        push(pwX 0.0)
+        push(pwY 0.0)
+        push(pwVX 0.0)
+        push(pwVY 0.0)
+        push(pwOX 0.0)
+        push(pwOY 0.0)
+        push(pwCellIdx 0)
+        al_i = al_i + 1
+    }
+    al_cells = pwGW * pwGH
+    al_i = 0
+    while al_i < al_cells {
+        push(pwCellCnt 0)
+        push(pwCellStart 0)
+        push(pwCellCursor 0)
+        al_i = al_i + 1
+    }
+    al_i = 0
+    while al_i < pwCount + 1 {
+        push(pwBucket 0)
+        al_i = al_i + 1
+    }
+    al_i = 0
+    while al_i < pwFW * pwFH {
+        push(pwField 0)
+        al_i = al_i + 1
+    }
+    // 抛物线核：k(d) = R² - d²
+    al_ky = 0
+    while al_ky < pwKern {
+        al_kx = 0
+        while al_kx < pwKern {
+            al_dx = al_kx - pwR
+            al_dy = al_ky - pwR
+            al_d2 = al_dx * al_dx + al_dy * al_dy
+            al_w = 0
+            if al_d2 < pwR * pwR {
+                al_w = pwR * pwR - al_d2
+            }
+            push(pwKernel al_w)
+            al_kx = al_kx + 1
+        }
+        al_ky = al_ky + 1
+    }
+    al_i = 0
+    while al_i < pwFW {
+        push(pwColTop 10000)
+        push(pwTgt 0.0)
+        push(pwH 0.0)
+        push(pwHV 0.0)
+        al_i = al_i + 1
+    }
+    // 海水调色板：0 = 受光液面，7 = 深海；对比拉满
+    push(pwPal 0xFF8FE9FF)
+    push(pwPal 0xFF4FD0F2)
+    push(pwPal 0xFF25AEE0)
+    push(pwPal 0xFF1288C2)
+    push(pwPal 0xFF0C68A1)
+    push(pwPal 0xFF074C7C)
+    push(pwPal 0xFF04365C)
+    push(pwPal 0xFF022340)
+    push(pwBayer 0)
+    push(pwBayer 8)
+    push(pwBayer 2)
+    push(pwBayer 10)
+    push(pwBayer 12)
+    push(pwBayer 4)
+    push(pwBayer 14)
+    push(pwBayer 6)
+    push(pwBayer 3)
+    push(pwBayer 11)
+    push(pwBayer 1)
+    push(pwBayer 9)
+    push(pwBayer 15)
+    push(pwBayer 7)
+    push(pwBayer 13)
+    push(pwBayer 5)
+    al_i = 0
+    while al_i < bwN {
+        push(bwX 0.0)
+        push(bwY 0.0)
+        push(bwVX 0.0)
+        push(bwVY 0.0)
+        push(bwR 10.0)
+        push(bwD 0.5)
+        push(bwSub 0.0)
+        push(bwType 0)
+        push(bwWasIn 0)
+        al_i = al_i + 1
+    }
+    return 0
+}
+
+fn pwGeometry() {
+    pwW = win32.width()
+    pwHH = win32.height()
+    pwBX0 = floor(pwW * 0.095)
+    pwBX1 = pwW - pwBX0
+    pwBY0 = floor(pwHH * 0.25)
+    pwBY1 = pwHH - floor(pwHH * 0.085)
+    pwFW = pwW
+    pwFH = pwHH
+    pwGW = floor(pwW / pwCS) + 1
+    pwGH = floor(pwHH / pwCS) + 1
+    return 0
+}
+
+// 重新灌水：底部按静止间距铺满，抖动很小以避免第一帧互相穿插
+fn pwReset() {
+    rs_cols = floor((pwBX1 - pwBX0 - 24) / pwRest)
+    rs_rows = floor(pwCount / rs_cols)
+    rs_i = 0
+    while rs_i < pwCount {
+        rs_c = rs_i % rs_cols
+        rs_row = floor(rs_i / rs_cols)
+        rs_x = pwBX0 + 12.0 + rs_c * pwRest + random() * 0.8
+        rs_y = pwBY1 - 12.0 - rs_row * pwRest - random() * 0.8
+        pwX[rs_i] = rs_x
+        pwY[rs_i] = rs_y
+        pwOX[rs_i] = rs_x
+        pwOY[rs_i] = rs_y
+        pwVX[rs_i] = 0.0
+        pwVY[rs_i] = 0.0
+        rs_i = rs_i + 1
+    }
+    // 浮体摆在水面上方一点，落下后自己找到吃水线
+    rs_top = pwBY1 - 12.0 - rs_rows * pwRest
+    pwLevel = rs_top
+    rs_cx = 0
+    while rs_cx < pwFW {
+        pwH[rs_cx] = rs_top
+        pwHV[rs_cx] = 0.0
+        rs_cx = rs_cx + 1
+    }
+    bwX[0] = pwBX0 + (pwBX1 - pwBX0) * 0.26
+    bwY[0] = rs_top - 46.0
+    bwR[0] = 15.0
+    bwD[0] = 0.22
+    bwType[0] = 0
+    bwX[1] = pwBX0 + (pwBX1 - pwBX0) * 0.48
+    bwY[1] = rs_top - 92.0
+    bwR[1] = 20.0
+    bwD[1] = 0.55
+    bwType[1] = 0
+    bwX[2] = pwBX0 + (pwBX1 - pwBX0) * 0.70
+    bwY[2] = rs_top - 138.0
+    bwR[2] = 13.0
+    bwD[2] = 0.90
+    bwType[2] = 0
+    bwX[3] = pwBX0 + (pwBX1 - pwBX0) * 0.88
+    bwY[3] = rs_top - 176.0
+    bwR[3] = 17.0
+    bwD[3] = 0.62
+    bwType[3] = 1
+    rs_b = 0
+    while rs_b < bwN {
+        bwVX[rs_b] = 0.0
+        bwVY[rs_b] = 0.0
+        bwSub[rs_b] = 0.0
+        bwWasIn[rs_b] = 0
+        rs_b = rs_b + 1
+    }
+    pwFrame = 0
+    return 0
+}
+
+// ---------------------------- 粒子模拟 ---------------------------------------
+fn pwBuildGrid() {
+    bg_cells = pwGW * pwGH
+    bg_c = 0
+    while bg_c < bg_cells {
+        pwCellCnt[bg_c] = 0
+        bg_c = bg_c + 1
+    }
+    bg_i = 0
+    while bg_i < pwCount {
+        bg_cx = floor(pwX[bg_i] / pwCS)
+        bg_cy = floor(pwY[bg_i] / pwCS)
+        if bg_cx < 0 { bg_cx = 0 }
+        if bg_cx >= pwGW { bg_cx = pwGW - 1 }
+        if bg_cy < 0 { bg_cy = 0 }
+        if bg_cy >= pwGH { bg_cy = pwGH - 1 }
+        bg_c = bg_cy * pwGW + bg_cx
+        pwCellIdx[bg_i] = bg_c
+        pwCellCnt[bg_c] = pwCellCnt[bg_c] + 1
+        bg_i = bg_i + 1
+    }
+    bg_run = 0
+    bg_c = 0
+    while bg_c < bg_cells {
+        pwCellStart[bg_c] = bg_run
+        pwCellCursor[bg_c] = bg_run
+        bg_run = bg_run + pwCellCnt[bg_c]
+        bg_c = bg_c + 1
+    }
+    bg_i = 0
+    while bg_i < pwCount {
+        bg_c = pwCellIdx[bg_i]
+        bg_p = pwCellCursor[bg_c]
+        pwBucket[bg_p] = bg_i
+        pwCellCursor[bg_c] = bg_p + 1
+        bg_i = bg_i + 1
+    }
+    return 0
+}
+
+// 一轮非穿透投影：把距离小于 rest 的粒子对沿法向推开（各一半）
+fn pwSolve() {
+    rx_i = 0
+    while rx_i < pwCount {
+        rx_cx = floor(pwX[rx_i] / pwCS)
+        rx_cy = floor(pwY[rx_i] / pwCS)
+        rx_oy = 0 - 1
+        while rx_oy <= 1 {
+            rx_ox = 0 - 1
+            while rx_ox <= 1 {
+                rx_nx = rx_cx + rx_ox
+                rx_ny = rx_cy + rx_oy
+                if rx_nx >= 0 and rx_nx < pwGW and rx_ny >= 0 and rx_ny < pwGH {
+                    rx_c = rx_ny * pwGW + rx_nx
+                    rx_s = pwCellStart[rx_c]
+                    rx_e = rx_s + pwCellCnt[rx_c]
+                    rx_k = rx_s
+                    while rx_k < rx_e {
+                        rx_j = pwBucket[rx_k]
+                        rx_k = rx_k + 1
+                        if rx_j > rx_i {
+                            rx_dx = pwX[rx_j] - pwX[rx_i]
+                            rx_dy = pwY[rx_j] - pwY[rx_i]
+                            rx_d2 = rx_dx * rx_dx + rx_dy * rx_dy
+                            if rx_d2 < pwRest2 and rx_d2 > 0.0001 {
+                                rx_d = sqrt(rx_d2)
+                                rx_inv = 1.0 / rx_d
+                                rx_nx2 = rx_dx * rx_inv
+                                rx_ny2 = rx_dy * rx_inv
+                                rx_ov = (pwRest - rx_d) * pwStiff * 0.5
+                                pwX[rx_i] = pwX[rx_i] - rx_nx2 * rx_ov
+                                pwY[rx_i] = pwY[rx_i] - rx_ny2 * rx_ov
+                                pwX[rx_j] = pwX[rx_j] + rx_nx2 * rx_ov
+                                pwY[rx_j] = pwY[rx_j] + rx_ny2 * rx_ov
+                            }
+                        }
+                    }
+                }
+                rx_ox = rx_ox + 1
+            }
+            rx_oy = rx_oy + 1
+        }
+        rx_i = rx_i + 1
+    }
+    return 0
+}
+
+fn pwIntegrate() {
+    // 两个频率叠加：慢速晃荡（让整池水来回涌）+ 短波涟漪
+    ig_wind = sin(pwFrame * 0.012) * pwWind + sin(pwFrame * 0.058) * pwWind * 0.45
+    ig_i = 0
+    while ig_i < pwCount {
+        ig_vx = pwVX[ig_i] * pwDamp + ig_wind
+        ig_vy = pwVY[ig_i] * pwDamp + pwGrav
+        if ig_vy > pwMaxSp { ig_vy = pwMaxSp }
+        if ig_vx > pwMaxSp { ig_vx = pwMaxSp }
+        if ig_vx < 0.0 - pwMaxSp { ig_vx = 0.0 - pwMaxSp }
+        pwVX[ig_i] = ig_vx
+        pwVY[ig_i] = ig_vy
+        pwOX[ig_i] = pwX[ig_i]
+        pwOY[ig_i] = pwY[ig_i]
+        pwX[ig_i] = pwX[ig_i] + ig_vx
+        pwY[ig_i] = pwY[ig_i] + ig_vy
+        ig_i = ig_i + 1
+    }
+    return 0
+}
+
+fn pwWalls() {
+    wl_i = 0
+    while wl_i < pwCount {
+        wl_x = pwX[wl_i]
+        wl_y = pwY[wl_i]
+        if wl_x < pwBX0 + 2.0 { wl_x = pwBX0 + 2.0 }
+        if wl_x > pwBX1 - 2.0 { wl_x = pwBX1 - 2.0 }
+        if wl_y < pwBY0 + 2.0 { wl_y = pwBY0 + 2.0 }
+        if wl_y > pwBY1 - 2.0 { wl_y = pwBY1 - 2.0 }
+        pwX[wl_i] = wl_x
+        pwY[wl_i] = wl_y
+        wl_i = wl_i + 1
+    }
+    return 0
+}
+
+// 速度只由本帧位移反推：停下来的水速度自然归零，不会像纯受力模型那样持续自激
+fn pwVelocities() {
+    vv_i = 0
+    while vv_i < pwCount {
+        vv_vx = (pwX[vv_i] - pwOX[vv_i]) * pwDamp
+        vv_vy = (pwY[vv_i] - pwOY[vv_i]) * pwDamp
+        if vv_vx > pwMaxSp { vv_vx = pwMaxSp }
+        if vv_vx < 0.0 - pwMaxSp { vv_vx = 0.0 - pwMaxSp }
+        if vv_vy > pwMaxSp { vv_vy = pwMaxSp }
+        if vv_vy < 0.0 - pwMaxSp { vv_vy = 0.0 - pwMaxSp }
+        pwVX[vv_i] = vv_vx
+        pwVY[vv_i] = vv_vy
+        vv_i = vv_i + 1
+    }
+    return 0
+}
+
+// ---------------------------- 浮力 -------------------------------------------
+// 浸没比例：刚体左右两侧的波动水面高度（平滑、能跟上涟漪），避开它自己挤出的坑
+fn pwSubmerged(bi) {
+    sb_r = bwR[bi]
+    sb_xl = floor(bwX[bi] - sb_r - 38.0)
+    sb_xr = floor(bwX[bi] + sb_r + 38.0)
+    if sb_xl < 1 { sb_xl = 1 }
+    if sb_xr > pwFW - 2 { sb_xr = pwFW - 2 }
+    sb_surf = (pwH[sb_xl] + pwH[sb_xr]) * 0.5
+    sb_bot = bwY[bi] + sb_r
+    sb_sub = (sb_bot - sb_surf) / (sb_r * 2.0)
+    if sb_sub < 0.0 { sb_sub = 0.0 }
+    if sb_sub > 1.0 { sb_sub = 1.0 }
+    return sb_sub
+}
+
+// 浮体运动：重力 + 阿基米德浮力（按浸没比例）+ 水阻
+/**
+ * 入水：给水面一段向上的冲量，激起水面凹陷/涟漪并向外传开。
+ * cz ≈ 入水速度（1..3）。
+ */
+fn pwSplash(cx cz) {
+    sp_c = floor(cx)
+    if sp_c < 2 { sp_c = 2 }
+    if sp_c > pwFW - 3 { sp_c = pwFW - 3 }
+    sp_i = 0 - 10
+    while sp_i <= 10 {
+        sp_x = sp_c + sp_i
+        if sp_x >= 0 and sp_x < pwFW {
+            sp_f = 1.0 - abs(sp_i) / 11.0
+            pwHV[sp_x] = pwHV[sp_x] - cz * 2.2 * sp_f * sp_f
+        }
+        sp_i = sp_i + 1
+    }
+    return 0
+}
+
+fn pwBodiesStep() {
+    bs_i = 0
+    while bs_i < bwN {
+        bs_sub = pwSubmerged(bs_i)
+        bwSub[bs_i] = bs_sub
+        /**
+         * 入水瞬间：上一帧还没湿、这一帧真的碰到水面了且在下沉 → 给水面一个冲量。
+         * 「真的碰到」用粒子扫描出的真实水线判断（pwColTop），不能用 pwH：
+         * pwH 是波动场，波峰可能已经抬到刚体上方，会让刚体还在空中就激起涟漪。
+         */
+        bs_sc = floor(bwX[bs_i])
+        if bs_sc < 2 { bs_sc = 2 }
+        if bs_sc > pwFW - 3 { bs_sc = pwFW - 3 }
+        bs_sy = pwColTop[bs_sc]
+        if bs_sy > 9000.0 { bs_sy = pwH[bs_sc] }
+        bs_wet = 0
+        if bs_sub > 0.06 and bwY[bs_i] + bwR[bs_i] > bs_sy - 2.0 { bs_wet = 1 }
+        if bwWasIn[bs_i] == 0 and bs_wet == 1 and bwVY[bs_i] > 0.6 {
+            bs_cz = bwVY[bs_i] * 0.55
+            if bs_cz > 2.6 { bs_cz = 2.6 }
+            if bs_cz < 0.5 { bs_cz = 0.5 }
+            pwSplash(bwX[bs_i] bs_cz)
+        }
+        bwWasIn[bs_i] = bs_wet
+        bs_d = bwD[bs_i]
+        if bs_d < 0.05 { bs_d = 0.05 }
+        // 净竖直加速度：重力 - 浮力（系数略放大，接近全浸没的物体也能明显浮回来）
+        bs_ay = pwGrav * (1.0 - bs_sub / bs_d) * 1.6
+        bs_vx = bwVX[bs_i]
+        bs_vy = bwVY[bs_i] + bs_ay
+        if bs_sub > 0.0 {
+            // 水阻用平方项 + 很小的线性项：微弱净浮力（如接近全浸没的冰块）也能慢慢浮上来
+            bs_vx = bs_vx - bs_vx * abs(bs_vx) * 0.030 * bs_sub - bs_vx * 0.02 * bs_sub
+            bs_vy = bs_vy - bs_vy * abs(bs_vy) * 0.030 * bs_sub - bs_vy * 0.02 * bs_sub
+        }
+        if bs_vy > 8.0 { bs_vy = 8.0 }
+        if bs_vy < 0.0 - 8.0 { bs_vy = 0.0 - 8.0 }
+        if bs_vx > 6.0 { bs_vx = 6.0 }
+        if bs_vx < 0.0 - 6.0 { bs_vx = 0.0 - 6.0 }
+        bwVX[bs_i] = bs_vx
+        bwVY[bs_i] = bs_vy
+        bs_x = bwX[bs_i] + bs_vx
+        bs_y = bwY[bs_i] + bs_vy
+        bs_r = bwR[bs_i]
+        if bs_x < pwBX0 + bs_r + 2.0 {
+            bs_x = pwBX0 + bs_r + 2.0
+            if bs_vx < 0.0 { bs_vx = 0.0 - bs_vx * 0.3 }
+        }
+        if bs_x > pwBX1 - bs_r - 2.0 {
+            bs_x = pwBX1 - bs_r - 2.0
+            if bs_vx > 0.0 { bs_vx = 0.0 - bs_vx * 0.3 }
+        }
+        if bs_y > pwBY1 - bs_r - 2.0 {
+            bs_y = pwBY1 - bs_r - 2.0
+            if bs_vy > 0.0 { bs_vy = 0.0 - bs_vy * 0.3 }
+        }
+        if bs_y < pwBY0 + bs_r + 2.0 {
+            bs_y = pwBY0 + bs_r + 2.0
+            if bs_vy < 0.0 { bs_vy = 0.0 - bs_vy * 0.3 }
+        }
+        bwX[bs_i] = bs_x
+        bwY[bs_i] = bs_y
+        bwVX[bs_i] = bs_vx
+        bwVY[bs_i] = bs_vy
+        bs_i = bs_i + 1
+    }
+    return 0
+}
+
+// 粒子↔刚体双向投影：水被挤开，刚体收到反作用力，并按水中流速漂移。
+// 刚体入水那一刻按自身速度给水一个冲量，才会溅起来（否则只是「挖个洞」）。
+fn pwBodyPush() {
+    bp_b = 0
+    while bp_b < bwN {
+        bp_rr = bwR[bp_b] + pwRest * 0.45
+        bp_rr2 = bp_rr * bp_rr
+        bp_sumx = 0.0
+        bp_sumy = 0.0
+        bp_wvx = 0.0
+        bp_wvy = 0.0
+        bp_cnt = 0
+        bp_sp = sqrt(bwVX[bp_b] * bwVX[bp_b] + bwVY[bp_b] * bwVY[bp_b])
+        bp_kick = 0.0
+        if bp_sp > 1.5 and bwSub[bp_b] > 0.02 { bp_kick = (bp_sp - 1.5) * 0.35 }
+        bp_i = 0
+        while bp_i < pwCount {
+            bp_dx = pwX[bp_i] - bwX[bp_b]
+            bp_dy = pwY[bp_i] - bwY[bp_b]
+            bp_d2 = bp_dx * bp_dx + bp_dy * bp_dy
+            if bp_d2 < bp_rr2 and bp_d2 > 0.0001 {
+                bp_d = sqrt(bp_d2)
+                bp_inv = 1.0 / bp_d
+                bp_ov = (bp_rr - bp_d) * 0.45
+                if bp_ov > 1.5 { bp_ov = 1.5 }
+                bp_nx = bp_dx * bp_inv
+                bp_ny = bp_dy * bp_inv
+                /**
+                 * 刚体**下方**的粒子不要往下压：那会把水挤成一股向下的射流，
+                 * 画面里就是刚体屁股后面拖一条水下烟柱。改成横向挤开。
+                 */
+                if bp_dy > 0.0 {
+                    if bp_nx >= 0.0 { bp_nx = 1.0 } else { bp_nx = 0.0 - 1.0 }
+                    bp_ny = 0.0
+                }
+                pwX[bp_i] = pwX[bp_i] + bp_nx * bp_ov
+                pwY[bp_i] = pwY[bp_i] + bp_ny * bp_ov
+                if bp_kick > 0.0 {
+                    // 冲量方向 = 径向 + 随刚体下压方向下带
+                    pwVX[bp_i] = pwVX[bp_i] + bp_nx * bp_kick
+                    pwVY[bp_i] = pwVY[bp_i] + (bp_ny * 0.6 + bwVY[bp_b] * 0.5) * bp_kick
+                }
+                bp_sumx = bp_sumx - bp_nx * bp_ov
+                bp_sumy = bp_sumy - bp_ny * bp_ov
+                bp_wvx = bp_wvx + pwVX[bp_i]
+                bp_wvy = bp_wvy + pwVY[bp_i]
+                bp_cnt = bp_cnt + 1
+            }
+            bp_i = bp_i + 1
+        }
+        if bp_cnt > 0 {
+            /**
+             * 只保留**水平**反作用：竖直方向交给浮力模型。
+             * 之前把竖直反作用也加上，等于"水体上方的粒子在把刚体往下压"，
+             * 量级还大于浮力 —— 冰块/木箱因此被死死按在箱底。
+             */
+            bwVX[bp_b] = bwVX[bp_b] + bp_sumx * 0.020
+            bwVX[bp_b] = bwVX[bp_b] + (bp_wvx / bp_cnt - bwVX[bp_b]) * 0.08 * bwSub[bp_b]
+        }
+        bp_b = bp_b + 1
+    }
+    return 0
+}
+
+// 滴水扰动：每隔一段时间把 3 颗粒子聚成一团挪到箱子上方，落下来在水面砸出涟漪
+fn pwDrips() {
+    pwDripNext = pwDripNext - 1
+    if pwDripNext > 0 { return 0 }
+    pwDripNext = 30 + floor(random() * 26.0)
+    pwDripX = pwBX0 + 30.0 + random() * (pwBX1 - pwBX0 - 60.0)
+    pwDripIdx = (pwDripIdx + 41) % pwCount
+    dp_k = 0
+    while dp_k < 3 {
+        dp_i = (pwDripIdx + dp_k * 7) % pwCount
+        pwX[dp_i] = pwDripX + random() * pwRest * 0.6
+        pwY[dp_i] = pwBY0 + 12.0 + random() * pwRest * 0.6
+        pwVX[dp_i] = 0.0
+        pwVY[dp_i] = 1.5
+        dp_k = dp_k + 1
+    }
+    return 0
+}
+
+fn pwStep() {
+    pwDrips()
+    pwIntegrate()
+    pwBodiesStep()
+    pwBuildGrid()
+    it = 0
+    while it < pwIter {
+        pwSolve()
+        pwBuildGrid()
+        it = it + 1
+    }
+    pwBodyPush()
+    pwWalls()
+    pwVelocities()
+    pwFrame = pwFrame + 1
+    return 0
+}
+
+// 左键拖动搅水：以光标为中心的切向漩涡
+fn pwStir() {
+    if win32.isMouseDown(0) == 0 { return 0 }
+    st_mx = win32.mouseX()
+    st_my = win32.mouseY()
+    st_i = 0
+    while st_i < pwCount {
+        st_dx = pwX[st_i] - st_mx
+        st_dy = pwY[st_i] - st_my
+        st_d2 = st_dx * st_dx + st_dy * st_dy
+        if st_d2 < 10000.0 and st_d2 > 4.0 {
+            st_inv = 1.0 / sqrt(st_d2)
+            st_f = (1.0 - st_d2 / 10000.0) * 1.2
+            pwVX[st_i] = pwVX[st_i] + (0.0 - st_dy) * st_inv * st_f
+            pwVY[st_i] = pwVY[st_i] + st_dx * st_inv * st_f
+        }
+        st_i = st_i + 1
+    }
+    return 0
+}
+
+// ---------------------------- 渲染 -------------------------------------------
+fn pwSplat() {
+    sp_i = 0
+    while sp_i < pwCount {
+        sp_sx = floor(pwX[sp_i])
+        sp_sy = floor(pwY[sp_i])
+        sp_ky = 0
+        while sp_ky < pwKern {
+            sp_py = sp_sy - pwR + sp_ky
+            if sp_py >= 0 and sp_py < pwFH {
+                sp_row = sp_py * pwFW
+                sp_kx = 0
+                while sp_kx < pwKern {
+                    sp_px = sp_sx - pwR + sp_kx
+                    if sp_px >= 0 and sp_px < pwFW {
+                        sp_w = pwKernel[sp_ky * pwKern + sp_kx]
+                        if sp_w > 0 {
+                            sp_idx = sp_row + sp_px
+                            pwField[sp_idx] = pwField[sp_idx] + sp_w
+                        }
+                    }
+                    sp_kx = sp_kx + 1
+                }
+            }
+            sp_ky = sp_ky + 1
+        }
+        sp_i = sp_i + 1
+    }
+    return 0
+}
+
+/**
+ * 水面：逐列扫描密度场得到「目标水面」，再跑一维波动方程。
+ *
+ * 直接用扫描结果当水面会有两个死结：粒子堆里的空隙把水柱切断 → 一条条黑缝；
+ * 为了补缝又要平滑/夹取 → 涟漪被抹平、落水瞬间看着是平的。
+ * 波动方程把「目标」当外力，邻列耦合负责把扰动沿水面传开，阻尼负责收住。
+ */
+fn pwCompose() {
+    cp_x0 = floor(pwBX0)
+    cp_x1 = floor(pwBX1)
+    cp_y0 = floor(pwBY0)
+    cp_y1 = floor(pwBY1)
+    // 1) 目标水面
+    cp_x = cp_x0
+    while cp_x < cp_x1 {
+        cp_gap = 0
+        cp_top = cp_y1
+        cp_y = cp_y1 - 1
+        while cp_y >= cp_y0 {
+            if pwField[cp_y * pwFW + cp_x] > pwFT {
+                cp_top = cp_y
+                cp_gap = 0
+            } else {
+                cp_gap = cp_gap + 1
+                if cp_gap > 14 and cp_top < cp_y1 {
+                    cp_y = cp_y0 - 1
+                }
+            }
+            cp_y = cp_y - 1
+        }
+        pwColTop[cp_x] = cp_top
+        cp_x = cp_x + 1
+    }
+    // 1b) 目标做 5 点平滑：逐列扫描本身有 ±10px 的粒子噪声，直接喂给波动方程会激起锯齿
+    cp_x = cp_x0
+    while cp_x < cp_x1 {
+        cp_s = 0.0
+        cp_n = 0
+        cp_k = cp_x - 4
+        while cp_k <= cp_x + 4 {
+            if cp_k >= cp_x0 and cp_k < cp_x1 and pwColTop[cp_k] < cp_y1 {
+                cp_s = cp_s + pwColTop[cp_k]
+                cp_n = cp_n + 1
+            }
+            cp_k = cp_k + 1
+        }
+        if cp_n >= 5 {
+            pwTgt[cp_x] = cp_s / cp_n
+        } else {
+            pwTgt[cp_x] = pwLevel + 20.0
+        }
+        cp_x = cp_x + 1
+    }
+    /**
+     * 刚体正下方的列，粒子被挤走形成「坑」，扫描到的水面会深一大截。
+     * 这段直接喂给波动方程就会在水面砸出 V 形深坑（看起来像水被捅穿）。
+     * 刚体占位的这段水面取两侧的有效值。
+     */
+    cp_bb = 0
+    while cp_bb < bwN {
+        cp_lx = floor(bwX[cp_bb] - bwR[cp_bb] - 14.0)
+        cp_rx = floor(bwX[cp_bb] + bwR[cp_bb] + 14.0)
+        if cp_lx < cp_x0 + 1 { cp_lx = cp_x0 + 1 }
+        if cp_rx >= cp_x1 - 1 { cp_rx = cp_x1 - 2 }
+        cp_lv = pwTgt[cp_lx]
+        if pwTgt[cp_rx] < cp_lv { cp_lv = pwTgt[cp_rx] }
+        cp_x = cp_lx
+        while cp_x <= cp_rx {
+            pwTgt[cp_x] = cp_lv
+            cp_x = cp_x + 1
+        }
+        cp_bb = cp_bb + 1
+    }
+    /**
+     * 2) 波动方程：吸附目标 + 邻列耦合（±1 / ±2）+ 阻尼。
+     *
+     * ⚠️ 边界**不能**钉在 pwLevel 上：那样两端会随全局均值一起上下，等于给整池注入
+     * 一个"涌浪"模态（实测整池水面上下摆 45px）。这里越界邻居取自身值 —— 反射边界，
+     * 扰动只在局部传，不会把整池顶起来。
+     */
+    cp_x = cp_x0
+    while cp_x < cp_x1 {
+        cp_tgt = pwTgt[cp_x]
+        if cp_tgt > pwLevel + 50.0 { cp_tgt = pwLevel + 50.0 }
+        if cp_tgt < pwLevel - 70.0 { cp_tgt = pwLevel - 70.0 }
+        cp_a = cp_tgt - pwH[cp_x]
+        cp_l1 = cp_x - 1
+        if cp_l1 < cp_x0 { cp_l1 = cp_x }
+        cp_r1 = cp_x + 1
+        if cp_r1 >= cp_x1 { cp_r1 = cp_x }
+        cp_l2 = cp_x - 2
+        if cp_l2 < cp_x0 { cp_l2 = cp_x }
+        cp_r2 = cp_x + 2
+        if cp_r2 >= cp_x1 { cp_r2 = cp_x }
+        cp_b = pwH[cp_l1] + pwH[cp_r1] - 2.0 * pwH[cp_x]
+        cp_c = pwH[cp_l2] + pwH[cp_r2] - 2.0 * pwH[cp_x]
+        pwHV[cp_x] = (pwHV[cp_x] + cp_a * 0.12 + cp_b * 0.13 + cp_c * 0.04) * 0.90
+        cp_x = cp_x + 1
+    }
+    cp_x = cp_x0
+    while cp_x < cp_x1 {
+        cp_h = pwH[cp_x] + pwHV[cp_x]
+        if cp_h < pwBY0 + 8.0 { cp_h = pwBY0 + 8.0 }
+        if cp_h > pwBY1 - 2.0 { cp_h = pwBY1 - 2.0 }
+        pwH[cp_x] = cp_h
+        cp_x = cp_x + 1
+    }
+    // 2b) 低通：专门压掉 2 格波长的高频抖动（不然振起来就是锯齿轮廓）
+    cp_x = cp_x0 + 1
+    while cp_x < cp_x1 - 1 {
+        pwH[cp_x] = pwH[cp_x] * 0.70 + (pwH[cp_x - 1] + pwH[cp_x + 1]) * 0.15
+        cp_x = cp_x + 1
+    }
+    // 3) 全局水位：只跟「粒子目标」走，不拿 h 自己求均值（否则形成正反馈）
+    cp_sum = 0.0
+    cp_cnt = 0
+    cp_x = cp_x0
+    while cp_x < cp_x1 {
+        cp_sum = cp_sum + pwTgt[cp_x]
+        cp_cnt = cp_cnt + 1
+        cp_x = cp_x + 1
+    }
+    if cp_cnt > 0 {
+        pwLevel = pwLevel * 0.90 + (cp_sum / cp_cnt) * 0.10
+    }
+    /**
+     * 删掉整池「涌浪」模态：波动方程天然有一个所有列同相上下摆的低频模态，
+     * 起振后要好几秒才衰减，看起来就是整池水一起被顶起来。
+     * 这里把 h 的**整体偏移**拉回目标均值（只动整体偏移，不动波形起伏）。
+     */
+    cp_sum = 0.0
+    cp_x = cp_x0
+    while cp_x < cp_x1 {
+        cp_sum = cp_sum + pwH[cp_x]
+        cp_x = cp_x + 1
+    }
+    if cp_cnt > 0 {
+        cp_shift = ((cp_sum / cp_cnt) - pwLevel) * 0.08
+        cp_x = cp_x0
+        while cp_x < cp_x1 {
+            pwH[cp_x] = pwH[cp_x] - cp_shift
+            cp_x = cp_x + 1
+        }
+    }
+    cp_dep = cp_y1 - pwLevel
+    if cp_dep < 80.0 { cp_dep = 80.0 }
+    // 4) 上色
+    cp_x = cp_x0
+    while cp_x < cp_x1 {
+        cp_h = floor(pwH[cp_x])
+        cp_y = cp_h
+        while cp_y < cp_y1 {
+            cp_d = cp_y - cp_h
+            if cp_d < 1 {
+                cp_col = 0xFFF7FDFF        // 液面高光
+            } else {
+                cp_v = (cp_y - pwLevel) / cp_dep
+                if cp_d < 10 {
+                    cp_v2 = cp_d / 10.0 * 0.30
+                    if cp_v2 < cp_v { cp_v = cp_v2 }
+                }
+                if cp_v < 0.0 { cp_v = 0.0 }
+                if cp_v > 0.999 { cp_v = 0.999 }
+                cp_f = cp_v * 7.0
+                cp_i = floor(cp_f)
+                cp_frac = cp_f - cp_i
+                cp_b = pwBayer[(cp_x & 3) + (cp_y & 3) * 4]
+                if cp_frac * 16.0 > cp_b { cp_i = cp_i + 1 }
+                if cp_i > 7 { cp_i = 7 }
+                cp_col = pwPal[cp_i]
+            }
+            win32.setPixelUnsafe(cp_x cp_y cp_col)
+            cp_y = cp_y + 1
+        }
+        cp_x = cp_x + 1
+    }
+    return 0
+}
+
+fn pwDrawTank() {
+    dt_x0 = pwBX0
+    dt_y0 = pwBY0
+    dt_w = pwBX1 - pwBX0
+    dt_h = pwBY1 - pwBY0
+    win32.fillRect(dt_x0 - 4 dt_y0 - 4 dt_w + 8 dt_h + 8 C_RIM)
+    win32.fillRect(dt_x0 dt_y0 dt_w dt_h C_TANK)
+    // 玻璃内壁的高光条
+    win32.fillRect(dt_x0 + 10 dt_y0 + 10 2 dt_h - 20 C_TANK2)
+    win32.fillRect(dt_x0 + dt_w - 12 dt_y0 + 10 2 dt_h - 20 C_TANK2)
+    win32.fillRect(dt_x0 + 2 pwBY1 - 4 dt_w - 4 3 C_RIMHI)
+    return 0
+}
+
+fn pwDrawBodies() {
+    db_i = 0
+    while db_i < bwN {
+        db_x = floor(bwX[db_i])
+        db_y = floor(bwY[db_i])
+        db_r = floor(bwR[db_i])
+        db_surf = pwH[db_x]
+        db_dry = 0xFFC89A5A
+        db_wet = 0xFF8F6D42
+        if db_i == 1 {
+            db_dry = 0xFF9A6633
+            db_wet = 0xFF66401F
+        }
+        if db_i == 2 {
+            db_dry = 0xFF7FBFE0
+            db_wet = 0xFF4A7794
+        }
+        if db_i == 3 {
+            db_dry = 0xFFB07A3C
+            db_wet = 0xFF77501F
+        }
+        // 逐行光栅：水线以下用「湿色」，水线那两行给一圈亮边 —— 视觉上才真的泡在水里
+        db_ky = 0 - db_r
+        while db_ky <= db_r {
+            db_hw = db_r
+            if bwType[db_i] == 0 {
+                db_hw = floor(sqrt(db_r * db_r - db_ky * db_ky))
+            }
+            db_yy = db_y + db_ky
+            db_col = db_dry
+            if db_yy > db_surf { db_col = db_wet }
+            if db_yy >= db_surf and db_yy <= db_surf + 1.5 { db_col = 0xFFBFE4FA }
+            if db_ky <= 0 - db_r + 1 or db_ky >= db_r - 1 { db_col = 0xFF16202E }
+            win32.fillSpan(db_x - db_hw db_yy db_hw * 2 + 1 db_col)
+            win32.setPixel(db_x - db_hw db_yy 0xFF16202E)
+            win32.setPixel(db_x + db_hw db_yy 0xFF16202E)
+            db_ky = db_ky + 1
+        }
+        if bwType[db_i] == 1 {
+            // 木箱的十字箍
+            win32.fillRect(db_x - db_r + 3 db_y - 2 db_r * 2 - 6 3 0xFF6B4520)
+            win32.fillRect(db_x - 2 db_y - db_r + 3 3 db_r * 2 - 6 0xFF6B4520)
+        } else {
+            win32.fillCircle(db_x - floor(db_r * 0.35) db_y - floor(db_r * 0.45) floor(db_r * 0.2) 0xFFEFF8FF)
+        }
+        db_i = db_i + 1
+    }
+    return 0
+}
+
+fn pwDrawHud() {
+    win32.fillRect(14 14 300 70 C_PANEL)
+    win32.fillRect(14 14 3 70 C_RIMHI)
+    win32.drawText(26 20 C_WHITE "SEEDLANG  PARTICLE WATER + BUOYANCY")
+    win32.drawText(26 40 C_GRAY "PARTICLES")
+    win32.drawInt(140 40 C_WHITE pwCount)
+    win32.drawText(190 40 C_GRAY "FLOATS")
+    win32.drawInt(264 40 C_WHITE bwN)
+    win32.drawText(26 58 C_GRAY "FPS")
+    win32.drawInt(66 58 C_WHITE pwFps)
+    win32.drawText(110 58 C_GRAY "SIM")
+    win32.drawInt(150 58 C_WHITE pwSimMs)
+    win32.drawText(196 58 C_GRAY "DRAW")
+    win32.drawInt(246 58 C_WHITE pwDrawMs)
+    win32.drawText(320 20 C_GRAY "DRAG: STIR    R: REFILL    ESC: QUIT")
+    return 0
+}
+
+fn pwRender() {
+    win32.clear(C_BG)
+    pwDrawTank()
+    fp_i = 0
+    while fp_i < pwFW * pwFH {
+        pwField[fp_i] = 0
+        fp_i = fp_i + 1
+    }
+    pwSplat()
+    pwCompose()
+    pwDrawBodies()
+    pwDrawHud()
+    win32.present()
+    return 0
+}
+
+// ---------------------------- 主循环 -----------------------------------------
+pwGeometry()
+pwAlloc()
+pwReset()
+win32.setWindowTitle("SeedLang Particle Water")
+pwPrevMs = win32.perfMillis()
+pwNextMs = pwPrevMs + 16
+
+while win32.pollEvents() {
+    if win32.isKeyDown(win32.VK_ESCAPE) { break }
+    pwNowMs = win32.perfMillis()
+    pwLastMs = pwNowMs - pwPrevMs
+    if pwLastMs < 1 { pwLastMs = 1 }
+    pwFps = floor(1000.0 / pwLastMs)
+    pwPrevMs = pwNowMs
+    pwKeyR = win32.isKeyDown(win32.VK_R)
+    if pwKeyR == 1 and pwPrevR == 0 {
+        pwReset()
+    }
+    pwPrevR = pwKeyR
+    pwStir()
+    pwT0 = win32.perfMillis()
+    pwStep()
+    pwT1 = win32.perfMillis()
+    pwRender()
+    pwT2 = win32.perfMillis()
+    pwSimMs = pwT1 - pwT0
+    pwDrawMs = pwT2 - pwT1
+    // 固定 60fps 节流：物理是按帧推进的，不锁帧会让水看起来快三倍
+    pwNextMs = pwNextMs + 16
+    if pwT2 > pwNextMs + 64 { pwNextMs = pwT2 }
+    if pwNextMs > pwT2 { sleep(pwNextMs - pwT2) }
+}

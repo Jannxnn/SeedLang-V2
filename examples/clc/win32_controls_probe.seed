@@ -1,0 +1,73 @@
+// Win32 标准控件 / 对话框 / 字体 / 音频 / 缩放探针（2026-11-26）
+// 在 AUTOCLOSE=1 下 MessageBox 自动返回 IDOK、文件对话框返回空串，CI 不会卡住。
+// 每个 API 成功后点亮一个绿色块，工具统计块数。
+
+win32.setWindowTitle("Win32 controls probe")
+win32.clear(4278190080)
+
+n = 0
+
+fn mark() {
+    n = n + 1
+    win32.fillRect(n * 10 0 8 8 4278255360)
+}
+
+// 字体（改大小后画文字确认没崩）
+win32.setFont("Consolas" 18)
+win32.drawText(5 30 4294967295 "FONT-18")
+mark()
+
+win32.setFont("Consolas" 13)
+win32.drawText(5 55 4294967295 "FONT-13")
+mark()
+
+// 消息框（headless 下立即返回 1）
+mb = win32.messageBox("probe body" "probe caption" 0)
+if mb == 1 {
+    mark()
+}
+
+// 文件对话框（headless 下返回空串）
+p = win32.openFileDialog("All files (*.*)\0*.*\0" "Open")
+if len(p) == 0 {
+    mark()
+}
+q = win32.saveFileDialog("Text (*.txt)\0*.txt\0" "Save")
+if len(q) == 0 {
+    mark()
+}
+
+// 蜂鸣（headless 下静默返回）
+win32.beep(440 10)
+mark()
+
+// WAV 播放（headless 下静默返回 0）
+ps = win32.playSound("no-such-file.wav" 1)
+if ps == 0 {
+    mark()
+}
+ss = win32.stopSound()
+if ss == 0 {
+    mark()
+}
+
+// 缩放到 800x600，确认帧缓冲重建后仍能绘制
+ok = win32.resize(800 600)
+if ok == 1 {
+    mark()
+}
+win32.fillRect(700 550 40 30 4286647807)
+mark()
+
+win32.drawInt(5 100 4294967295 n)
+win32.present()
+
+startMs = win32.perfMillis()
+elapsed = 0
+while elapsed < 2500 {
+    alive = win32.pollEvents()
+    if alive == 0 {
+        elapsed = 2500
+    }
+    elapsed = win32.perfMillis() - startMs
+}

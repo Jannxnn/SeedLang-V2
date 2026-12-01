@@ -1,0 +1,4 @@
+fn addv(a b) { return a + b }
+x = 2
+print("plain: " + toString(addv(x 3)))
+print("paren: " + toString(addv(x (3))))

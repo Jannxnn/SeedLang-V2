@@ -1,0 +1,118 @@
+// ============================================================================
+// 封闭房间 · 面到面光追（radiosity）测试
+// ============================================================================
+// 目的：验证「材质发光面把光照到其他面上」，包括多次反弹（间接光）。
+//   · 6 面封闭房间，法线全部朝内；无太阳（gpu.light 强度 0）、环境光极低
+//   · 天花板挂一块青色发光板（emis=255），是场景唯一光源
+//   · CUDA radiosity 把发光板当面光源照到地板/墙，反弹后继续照别的面
+//   · 相机在房间内，能看到地板与三面墙被照亮
+//
+// 运行：
+//   node dist/cli.js examples/clc/win32_radiosity_room.seed --compile-c \
+//     --subsystem windows -o scratch/win32_radiosity_room.c
+//   SEED_GPU_EM=1 SEED_GPU_RAD=1 SEED_GPU_RAD_BOUNCE=1 SEED_GPU_RADDEBUG=1 \
+//     SEED_WIN32_AUTOCLOSE=1 SEED_WIN32_AUTOCLOSE_MS=1000 \
+//     SEED_GPU_DUMP_BMP=scratch/rad_on.bmp SEED_GPU_DUMP_FRAME=5 \
+//     scratch/win32_radiosity_room.exe
+//   对照：去掉 SEED_GPU_RAD（发光板本体仍亮，但房间是黑的）
+// ============================================================================
+
+CW = win32.width()
+CH = win32.height()
+if CW <= 0 { CW = 1280 }
+if CH <= 0 { CH = 720 }
+W = win32.envInt("SEED_RENDER_W", CW)
+H = win32.envInt("SEED_RENDER_H", CH)
+
+VB = []
+VI = 0
+
+fn ci(r g b) {
+    return -16777216 + b * 65536 + g * 256 + r
+}
+
+fn vert(wx wy wz nx ny nz uu vv col emis alfa flags) {
+    VB[VI] = int(wx * 256.0)
+    VB[VI + 1] = int(wy * 256.0)
+    VB[VI + 2] = int(wz * 256.0)
+    VB[VI + 3] = int(nx * 256.0)
+    VB[VI + 4] = int(ny * 256.0)
+    VB[VI + 5] = int(nz * 256.0)
+    VB[VI + 6] = int(uu * 1024.0)
+    VB[VI + 7] = int(vv * 1024.0)
+    VB[VI + 8] = col
+    VB[VI + 9] = emis
+    VB[VI + 10] = alfa
+    VB[VI + 11] = flags
+    VI = VI + 12  // clc:global-ok
+}
+
+// 一个朝向指定法线的四边形（两个三角形），用于房间内表面。
+fn quad(ax ay az bx by bz cx cy cz dx dy dz nx ny nz col emis) {
+    vert(ax ay az nx ny nz 0.0 0.0 col emis 255 0)
+    vert(bx by bz nx ny nz 1.0 0.0 col emis 255 0)
+    vert(cx cy cz nx ny nz 1.0 1.0 col emis 255 0)
+    vert(ax ay az nx ny nz 0.0 0.0 col emis 255 0)
+    vert(cx cy cz nx ny nz 1.0 1.0 col emis 255 0)
+    vert(dx dy dz nx ny nz 0.0 1.0 col emis 255 0)
+}
+
+// 封闭房间：8×8 平面，高 6。所有面法线朝内。
+// 位置：x/z ∈ [-4,4]，y ∈ [0,6]
+fn buildRoom() {
+    wall = ci(150 155 165)
+    // 地板 y=0，法线朝上 (0,1,0)
+    quad(-4.0 0.0 -4.0  4.0 0.0 -4.0  4.0 0.0 4.0  -4.0 0.0 4.0  0.0 1.0 0.0 wall 0)
+    // 天花板 y=6，法线朝下 (0,-1,0)
+    quad(-4.0 6.0 4.0  4.0 6.0 4.0  4.0 6.0 -4.0  -4.0 6.0 -4.0  0.0 -1.0 0.0 wall 0)
+    // 后墙 z=-4，法线朝 +Z
+    quad(-4.0 0.0 -4.0  -4.0 6.0 -4.0  4.0 6.0 -4.0  4.0 0.0 -4.0  0.0 0.0 1.0 wall 0)
+    // 前墙 z=4，法线朝 -Z
+    quad(4.0 0.0 4.0  4.0 6.0 4.0  -4.0 6.0 4.0  -4.0 0.0 4.0  0.0 0.0 -1.0 wall 0)
+    // 左墙 x=-4，法线朝 +X
+    quad(-4.0 0.0 4.0  -4.0 6.0 4.0  -4.0 6.0 -4.0  -4.0 0.0 -4.0  1.0 0.0 0.0 wall 0)
+    // 右墙 x=4，法线朝 -X
+    quad(4.0 0.0 -4.0  4.0 6.0 -4.0  4.0 6.0 4.0  4.0 0.0 4.0  -1.0 0.0 0.0 wall 0)
+}
+
+// 天花板中央挂一块青色发光板，朝下（法线 -Y），是唯一光源。
+// 做成薄板：下表面发光（法线 -Y），参与 radiosity 积分。
+fn buildLightPanel() {
+    glow = ci(60 230 255)
+    quad(-1.5 5.9 -1.5  1.5 5.9 -1.5  1.5 5.9 1.5  -1.5 5.9 1.5  0.0 -1.0 0.0 glow 255)
+}
+
+gpu.init()
+gpu.res(W H)
+gpu.tex(0 ":2")
+gpu.fog(0.0 0.0 0.0 1000.0 2000.0)   // 关雾
+gpu.grade(1.6 0.22 0.8)
+
+// 相机在房间内、靠近前墙，俯视地板与发光板
+camX = 2.6
+camY = 2.6
+camZ = 3.2
+fx = 0.0
+fy = 2.4
+fz = -0.5
+
+while win32.pollEvents() {
+    win32.setWindowTitle("RADIOSITY ROOM  SEED_GPU_RAD=1 / =0 A-B")
+
+    gpu.begin(0.0 0.0 0.0)
+    gpu.camera(camX camY camZ fx fy fz 95.0 0.05 100.0)
+    // 无太阳：方向 0，颜色 0，环境光 0.008（几乎黑，只留一点避免纯黑不可读）
+    gpu.light(0.0 1.0 0.0 0.0 0.0 0.0)
+
+    gpu.bind(0)
+    VI = 0
+    buildRoom()
+    gpu.mesh(VB, VI / 12)
+
+    gpu.bind(1)
+    VI = 0
+    buildLightPanel()
+    gpu.mesh(VB, VI / 12)
+
+    gpu.end()
+}

@@ -1,0 +1,106 @@
+// gpu_resident_bench.seed —— 设备常驻张量 API 基准
+// 运行：
+//   node dist/cli.js bench/nn/gpu_resident_bench.seed --compile-c --gpu -o /tmp/gr.c
+// 依赖 cuBLAS（gpuBackend()==2）；没有则直接报错退出。
+
+M = 1024
+N = 1024
+P = 1024
+
+rngState = 12345
+
+fn rnd() {
+  rngState = (rngState * 16807) % 2147483647
+  return rngState / 2147483647.0
+}
+
+fn build_flat(rows cols) {
+  let a = []
+  let i = 0
+  while i < rows * cols {
+    push(a rnd() * 2.0 - 1.0)
+    i = i + 1
+  }
+  return a
+}
+
+fn ref_elem(flatA flatB i j) {
+  let s = 0.0
+  let k = 0
+  while k < N {
+    s = s + flatA[i * N + k] * flatB[k * P + j]
+    k = k + 1
+  }
+  return s
+}
+
+fn gflops(ms) {
+  if ms <= 0.0 {
+    return 0.0
+  }
+  return 2.0 * toFloat(M) * toFloat(N) * toFloat(P) / (ms / 1000.0) / 1000000000.0
+}
+
+print("==============================================================")
+print(" device-resident GEMM  " + toString(M) + "x" + toString(N) + " * " + toString(N) + "x" + toString(P))
+print(" gpuBackend=" + toString(gpuBackend()) + "  (2=cuBLAS)")
+print("==============================================================")
+
+let flatA = build_flat(M N)
+let flatB = build_flat(N P)
+
+let tUp = time()
+let hA = gpuUpload(flatA)
+let hB = gpuUpload(flatB)
+let upMs = time() - tUp
+if hA == 0 or hB == 0 {
+  print("cuBLAS 不可用（gpuBackend=" + toString(gpuBackend()) + "），退出")
+  exit(1)
+}
+print("upload 2x" + toString(M * N) + " float32: " + toString(upMs) + " ms")
+
+// 预热
+let warm = gpuMatmulR(hA hB M N P)
+gpuFree(warm)
+
+let hs = []
+let t0 = time()
+let r = 0
+while r < 100 {
+  push(hs gpuMatmulR(hA hB M N P))
+  r = r + 1
+}
+let ms = (time() - t0) / 100.0
+print("resident matmul : " + toString(round(ms * 1000) / 1000) + " ms   " + toString(round(gflops(ms) * 10) / 10) + " GFLOP/s")
+
+r = 0
+while r < len(hs) {
+  gpuFree(hs[r])
+  r = r + 1
+}
+
+// 下载并抽样校验
+let tDown = time()
+let hC = gpuMatmulR(hA hB M N P)
+let C = gpuDownload(hC M * P)
+let downMs = time() - tDown
+gpuFree(hC)
+let worst = 0.0
+let s = 0
+while s < 64 {
+  let i = s * 7 % M
+  let j = s * 13 % P
+  let d = C[i * P + j] - ref_elem(flatA flatB i j)
+  if d < 0.0 {
+    d = -d
+  }
+  if d > worst {
+    worst = d
+  }
+  s = s + 1
+}
+print("matmul+download : " + toString(downMs) + " ms   抽样最大误差 " + toString(worst))
+
+gpuFree(hA)
+gpuFree(hB)
+print("done")

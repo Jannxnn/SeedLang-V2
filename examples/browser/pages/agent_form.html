@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh">
+<head><meta charset="utf-8"><title>Agent 表单测试页</title></head>
+<body>
+<h1>浏览器 Agent 表单测试</h1>
+<p>本地页面，不依赖网络。供 agent_browser_multistep.seed 演示 fill / press / stop。</p>
+<form id="f">
+  <label>关键词：<input name="q" id="q" placeholder="输入后回车"></label>
+  <button type="submit">搜索</button>
+</form>
+<div id="result"></div>
+<script>
+document.getElementById('f').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var v = document.getElementById('q').value;
+  document.getElementById('result').textContent = 'QUERY_RESULT=' + v;
+});
+</script>
+</body>
+</html>

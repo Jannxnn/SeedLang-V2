@@ -1,0 +1,25 @@
+// 朴素递归 fib（--no-memo 编译，禁用自动记忆化，与 C/C++/Rust 做同样的重复计算）。
+// BENCH_REPS：单进程内重复次数，用于摊薄进程启动抖动（四个语言实现一致）。
+fn fib(n) {
+  if n <= 1 {
+    return n
+  }
+  return fib(n - 1) + fib(n - 2)
+}
+
+n = int(getEnv("BENCH_N"))
+if n < 1 {
+  n = 42
+}
+reps = int(getEnv("BENCH_REPS"))
+if reps < 1 {
+  reps = 1
+}
+
+total = 0
+r = 0
+while r < reps {
+  total = total + fib(n)
+  r = r + 1
+}
+print(total)

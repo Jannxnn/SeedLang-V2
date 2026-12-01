@@ -1,0 +1,358 @@
+// gpt_persist.seed —— 实验 17：参数 save/load、断点续训、续训曲线与架构消融；末尾释放模型
+
+// ---------------- 参数持久化 ----------------
+// 文本格式：按参数组顺序、每个数一行（toString 最短往返，float32 无损）。
+GP_CKPT = "bench/nn/gpt_params.ckpt"
+
+fn gp_save(path: string) {
+  let lines = []
+  let i = 0
+  while i < GNP {
+    let hv = gpuTensorTo(G_H[i] G_SZ[i])
+    let j = 0
+    while j < G_SZ[i] {
+      push(lines toString(hv[j]))
+      j = j + 1
+    }
+    i = i + 1
+  }
+  writeFile(path join(lines "\n"))
+}
+
+fn gp_load(path: string) {
+  let lines = split(readFile(path) "\n")
+  let k = 0
+  let i = 0
+  while i < GNP {
+    let n = G_SZ[i]
+    let hv = []
+    let j = 0
+    while j < n {
+      push(hv toFloat(lines[k]))
+      k = k + 1
+      j = j + 1
+    }
+    gpuTensorFree(G_H[i])
+    G_H[i] = gpuTensorFrom(hv)
+    i = i + 1
+  }
+}
+
+// 保存 -> 随机覆盖 -> 加载 -> 重算 logits，返回最大差
+fn gp_persist_check(path: string) {
+  gp_batch(0)
+  ag_reset()
+  let lg = gp_forward()
+  let ref = gpuTensorTo(AG_H[lg] GBL * GV)
+  ag_free_vals()
+  gpuTensorFree(G_XOH)
+  gpuTensorFree(G_TYB)
+
+  gp_save(path)
+  let i = 0
+  while i < GNP {
+    gpuTensorFree(G_H[i])
+    G_H[i] = gpuTensorFrom(init_w(G_SZ[i] G_SCALE[i]))
+    i = i + 1
+  }
+  gp_load(path)
+
+  gp_batch(0)
+  ag_reset()
+  lg = gp_forward()
+  let now = gpuTensorTo(AG_H[lg] GBL * GV)
+  ag_free_vals()
+  gpuTensorFree(G_XOH)
+  gpuTensorFree(G_TYB)
+
+  let maxd = 0.0
+  i = 0
+  while i < GBL * GV {
+    let d = now[i] - ref[i]
+    if d < 0.0 {
+      d = -d
+    }
+    if d > maxd {
+      maxd = d
+    }
+    i = i + 1
+  }
+  return maxd
+}
+
+// ---------------- 断点续训 ----------------
+GP_CKPT2 = "bench/nn/gpt_resume.ckpt"
+
+// 完整状态：step / rngState / params / AdamW m / AdamW v
+fn gp_save_full(path: string) {
+  let lines = []
+  push(lines toString(toFloat(GSTEP)))
+  push(lines toString(toFloat(rngState)))
+  let i = 0
+  while i < GNP {
+    let hv = gpuTensorTo(G_H[i] G_SZ[i])
+    let j = 0
+    while j < G_SZ[i] {
+      push(lines toString(hv[j]))
+      j = j + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < GNP {
+    let hv = gpuTensorTo(G_M[i] G_SZ[i])
+    let j = 0
+    while j < G_SZ[i] {
+      push(lines toString(hv[j]))
+      j = j + 1
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < GNP {
+    let hv = gpuTensorTo(G_V[i] G_SZ[i])
+    let j = 0
+    while j < G_SZ[i] {
+      push(lines toString(hv[j]))
+      j = j + 1
+    }
+    i = i + 1
+  }
+  writeFile(path join(lines "\n"))
+}
+
+fn gp_load_full(path: string) {
+  let lines = split(readFile(path) "\n")
+  GSTEP = toInt(toFloat(lines[0]))
+  rngState = toInt(toFloat(lines[1]))
+  let k = 2
+  let i = 0
+  while i < GNP {
+    let n = G_SZ[i]
+    let hv = []
+    let j = 0
+    while j < n {
+      push(hv toFloat(lines[k]))
+      k = k + 1
+      j = j + 1
+    }
+    gpuTensorFree(G_H[i])
+    G_H[i] = gpuTensorFrom(hv)
+    i = i + 1
+  }
+  i = 0
+  while i < GNP {
+    let n = G_SZ[i]
+    let hv = []
+    let j = 0
+    while j < n {
+      push(hv toFloat(lines[k]))
+      k = k + 1
+      j = j + 1
+    }
+    gpuTensorFree(G_M[i])
+    G_M[i] = gpuTensorFrom(hv)
+    i = i + 1
+  }
+  i = 0
+  while i < GNP {
+    let n = G_SZ[i]
+    let hv = []
+    let j = 0
+    while j < n {
+      push(hv toFloat(lines[k]))
+      k = k + 1
+      j = j + 1
+    }
+    gpuTensorFree(G_V[i])
+    G_V[i] = gpuTensorFrom(hv)
+    i = i + 1
+  }
+}
+
+// 保存 -> 随机破坏 params/moments/step/rng -> 加载 -> 校验并继续训练 2 步
+fn gp_resume_check(path: string) {
+  gp_batch(0)
+  ag_reset()
+  let lg = gp_forward()
+  let refL = gpuTensorTo(AG_H[lg] GBL * GV)
+  ag_free_vals()
+  gpuTensorFree(G_XOH)
+  gpuTensorFree(G_TYB)
+  let refM = gpuTensorTo(G_M[1] 4)
+  let savedM = []
+  let i = 0
+  while i < 4 {
+    push(savedM refM[i])
+    i = i + 1
+  }
+  let refStep = GSTEP
+
+  gp_save_full(path)
+
+  i = 0
+  while i < GNP {
+    gpuTensorFree(G_H[i])
+    G_H[i] = gpuTensorFrom(init_w(G_SZ[i] 0.3))
+    gpuTensorFree(G_M[i])
+    G_M[i] = gpuTensorFrom(zeros(G_SZ[i]))
+    gpuTensorFree(G_V[i])
+    G_V[i] = gpuTensorFrom(zeros(G_SZ[i]))
+    i = i + 1
+  }
+  GSTEP = 0
+  rngState = 12345
+
+  gp_load_full(path)
+
+  gp_batch(0)
+  ag_reset()
+  lg = gp_forward()
+  let nowL = gpuTensorTo(AG_H[lg] GBL * GV)
+  ag_free_vals()
+  gpuTensorFree(G_XOH)
+  gpuTensorFree(G_TYB)
+  let nowM = gpuTensorTo(G_M[1] 4)
+
+  let maxd = 0.0
+  i = 0
+  while i < GBL * GV {
+    let d = nowL[i] - refL[i]
+    if d < 0.0 {
+      d = -d
+    }
+    if d > maxd {
+      maxd = d
+    }
+    i = i + 1
+  }
+  let mdiff = 0.0
+  i = 0
+  while i < 4 {
+    let d = nowM[i] - savedM[i]
+    if d < 0.0 {
+      d = -d
+    }
+    if d > mdiff {
+      mdiff = d
+    }
+    i = i + 1
+  }
+  if GSTEP != refStep {
+    mdiff = 1000000.0
+  }
+
+  // 用恢复的状态继续训练 2 步
+  let hLoss = gpuTensorFrom(zeros(GBL))
+  let n2 = 0
+  while n2 < 2 {
+    let mm = 0
+    while mm < GACC {
+      gp_micro(mm hLoss)
+      mm = mm + 1
+    }
+    gp_opt_step(gp_lr(GSTEP) 1.0 - gp_bc(GSTEP + 1 B1) 1.0 - gp_bc(GSTEP + 1 B2))
+    GSTEP = GSTEP + 1
+    n2 = n2 + 1
+  }
+  gpuTensorFree(hLoss)
+
+  print("  resume: logits max|diff|=" + toString(round(maxd * 1000000.0) / 1000000.0) + "  m max|diff|=" + toString(round(mdiff * 1000000.0) / 1000000.0) + "  step " + toString(refStep) + "->" + toString(GSTEP))
+  if maxd > 0.000001 {
+    return 1
+  }
+  if mdiff > 0.000001 {
+    return 1
+  }
+  return 0
+}
+
+// 用固定 PRNG 种子重建参数与优化器状态（两次调用得到完全相同的初值）
+fn gp_curve_reinit() {
+  rngState = 777777
+  let i = 0
+  while i < GNP {
+    gpuTensorFree(G_H[i])
+    G_H[i] = gpuTensorFrom(init_w(G_SZ[i] G_SCALE[i]))
+    gpuTensorFree(G_M[i])
+    G_M[i] = gpuTensorFrom(zeros(G_SZ[i]))
+    gpuTensorFree(G_V[i])
+    G_V[i] = gpuTensorFrom(zeros(G_SZ[i]))
+    i = i + 1
+  }
+  GSTEP = 0
+  let k = 0
+  while k < GTOT {
+    GACC_FLAT[k] = 0.0
+    k = k + 1
+  }
+}
+
+// 曲线等价：同一初值下，连续训练 30 轮 vs 15 轮 + 中断恢复 + 15 轮，
+// 两者末轮损失必须完全一致。返回 [连续, 续训]。
+fn gp_curve_check() {
+  let hLoss = gpuTensorFrom(zeros(GBL))
+  let half = toInt(GEPOCHS / 2)
+
+  gp_curve_reinit()
+  let cont = gp_run_epochs(GEPOCHS hLoss 0)
+
+  gp_curve_reinit()
+  gp_run_epochs(half hLoss 0)
+  gp_save_full(GP_CKPT2)
+  // 模拟进程重启：破坏全部状态
+  let i = 0
+  while i < GNP {
+    gpuTensorFree(G_H[i])
+    G_H[i] = gpuTensorFrom(init_w(G_SZ[i] 0.3))
+    gpuTensorFree(G_M[i])
+    G_M[i] = gpuTensorFrom(zeros(G_SZ[i]))
+    gpuTensorFree(G_V[i])
+    G_V[i] = gpuTensorFrom(zeros(G_SZ[i]))
+    i = i + 1
+  }
+  GSTEP = 0
+  rngState = 1
+  gp_load_full(GP_CKPT2)
+  let resumed = gp_run_epochs(GEPOCHS - half hLoss 0)
+
+  gpuTensorFree(hLoss)
+  return [cont resumed]
+}
+
+// 架构消融：按层数/RoPE/绑定重建模型，训练固定轮数后返回验证损失
+fn gp_ablate_run(layers: int rope: int tie: int epochs: int) {
+  GNB = layers
+  GUSE_ROPE = rope
+  GUSE_TIE = tie
+  GEPOCHS = epochs
+  GSTEP = 0
+  gp_init()
+  let hLoss = gpuTensorFrom(zeros(GBL))
+  gp_run_epochs(epochs hLoss 0)
+  gpuTensorFree(hLoss)
+  return gp_eval()
+}
+
+fn gp_free() {
+  let i = 0
+  while i < GNP {
+    gpuTensorFree(G_H[i])
+    gpuTensorFree(G_M[i])
+    gpuTensorFree(G_V[i])
+    i = i + 1
+  }
+  gpuTensorFree(ROPE_P)
+  gpuTensorFree(ROPE_C)
+  gpuTensorFree(ROPE_S)
+  gpuTensorFree(G_MASK)
+  if GC_INITED != 0 {
+    i = 0
+    while i < GNB * GNH {
+      gpuTensorFree(toInt(GC_KD[i]))
+      gpuTensorFree(toInt(GC_VD[i]))
+      i = i + 1
+    }
+  }
+}
+

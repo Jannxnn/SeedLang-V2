@@ -1,0 +1,360 @@
+// SEED//MINI-BROWSER —— 用 SeedLang CLC 的自绘 Win32 能力做的极简 HTML 浏览器
+//
+// 这是「不新增运行时、不接 WebView2/CEF」的尝试：
+//   * 窗口、像素、文字、鼠标键盘全部来自现有 win32.* builtin
+//   * HTML 解析只用现有字符串/数组 builtin（indexOf / substring / split / replace ...）
+//   * 只支持一个很小的 HTML 子集：<title> <h1> <h2> <p> <li> <br> <a href="...">
+//   * 外链（http/https）交给 win32.shellExec 打开系统浏览器
+//
+// 构建：双击 run_mini_browser.bat，或：
+//   node dist/cli.js examples/browser/mini_browser.seed --compile-c --subsystem windows -o build/mini_browser.c
+//   gcc -O2 -I tools/clc -o build/mini_browser.exe build/mini_browser.c tools/clc/sl_win32_rt.c ^
+//       -luser32 -lgdi32 -lwinmm -mwindows -municode -lm
+//
+// 操作：1/2/3/4 切本地页（4 = tools/fetch_page.js 抓取的网页），B 后退，
+//       滚轮/上下键滚动，点击蓝色链接，ESC 退出。
+
+WINW = 760
+WINH = 520
+PAGE_Y = 56
+ROW_H = 19
+ROWS = 21
+MAXLINKS = 64
+
+PAGE_HOME = "examples/browser/pages/home.html"
+PAGE_ABOUT = "examples/browser/pages/about.html"
+PAGE_HISTORY = "examples/browser/pages/history.html"
+PAGE_FETCHED = "examples/browser/pages/fetched.html"
+
+fn irgb(r g b) {
+    irR = r
+    irG = g
+    irB = b
+    if irR < 0 { irR = 0 }
+    if irR > 255 { irR = 255 }
+    if irG < 0 { irG = 0 }
+    if irG > 255 { irG = 255 }
+    if irB < 0 { irB = 0 }
+    if irB > 255 { irB = 255 }
+    return 4278190080 + irB + irG * 256 + irR * 65536
+}
+
+BG = irgb(14 17 23)
+BAR = irgb(24 29 38)
+PAPER = irgb(245 246 248)
+LINE = irgb(48 56 70)
+TEXT = irgb(236 241 248)
+INK = irgb(30 36 46)
+MUTED = irgb(145 158 176)
+DIM = irgb(96 108 126)
+LINK = irgb(30 105 220)
+H1C = irgb(18 24 34)
+H2C = irgb(52 66 86)
+GREEN = irgb(64 200 140)
+
+// ---------- 小工具 ----------
+fn hit(px py x y w h) {
+    if px < x { return 0 }
+    if px >= x + w { return 0 }
+    if py < y { return 0 }
+    if py >= y + h { return 0 }
+    return 1
+}
+
+fn cut(s n) {
+    if len(s) > n {
+        return substring(s, 0, n) + "..."
+    }
+    return s
+}
+
+// 返回 open 与 close 之间的文本；所有返回都是 substring/trim 产生的自有内存
+fn between(s open close) {
+    btA = indexOf(s, open)
+    if btA < 0 { return substring(s, 0, 0) }
+    btRest = substring(s, btA + len(open))
+    btB = indexOf(btRest, close)
+    if btB < 0 { return trim(btRest) }
+    return trim(substring(btRest, 0, btB))
+}
+
+fn stripTags(s) {
+    stOut = substring(s, 0, 0)
+    stI = 0
+    stN = len(s)
+    stIn = 0
+    while stI < stN {
+        stCh = charAt(s, stI)
+        if stCh == "<" { stIn = 1 }
+        if stIn == 0 { stOut = stOut + stCh }
+        if stCh == ">" { stIn = 0 }
+        stI = stI + 1
+    }
+    stOut = replace(stOut, "&amp;", "&")
+    stOut = replace(stOut, "&nbsp;", " ")
+    return trim(stOut)
+}
+
+fn linkHref(s) {
+    lhA = indexOf(s, "href=\"")
+    if lhA < 0 { return substring(s, 0, 0) }
+    lhRest = substring(s, lhA + 6)
+    lhB = indexOf(lhRest, "\"")
+    if lhB < 0 { return substring(s, 0, 0) }
+    return substring(lhRest, 0, lhB)
+}
+
+fn linkLabel(s) {
+    return between(s, ">", "</a>")
+}
+
+// ---------- 文档状态 ----------
+gTitle = ""
+gCur = ""
+gPrev = ""
+gLines = []
+gKinds = []
+gHrefs = []
+gScroll = 0
+
+// 每帧重建的链接命中区
+lkX = []
+lkY = []
+lkW = []
+lkH = []
+lkUrl = []
+lkCount = 0
+lkInit = 0
+while lkInit < MAXLINKS {
+    push(lkX, 0)
+    push(lkY, 0)
+    push(lkW, 0)
+    push(lkH, 0)
+    push(lkUrl, "")
+    lkInit = lkInit + 1
+}
+
+// ---------- 加载 / 解析一页 HTML ----------
+fn loadPage(name) {
+    lpHtml = readFile(name)
+    lpTitle = between(lpHtml, "<title>", "</title>")
+    if len(lpTitle) == 0 { lpTitle = name }
+    gTitle = lpTitle  // clc:global-ok
+    gCur = trim(name)  // clc:global-ok
+    gLines = []  // clc:global-ok
+    gKinds = []  // clc:global-ok
+    gHrefs = []  // clc:global-ok
+
+    lpParts = split(lpHtml, "\n")
+    lpI = 0
+    while lpI < len(lpParts) {
+        lpRaw = trim(lpParts[lpI])
+        lpN = len(lpRaw)
+        if lpN == 0 {
+            push(gLines, substring(lpRaw, 0, 0))
+            push(gKinds, 0)
+            push(gHrefs, substring(lpRaw, 0, 0))
+        } else if startsWith(lpRaw, "<html") {
+            // 跳过 <html><head> 包装行；标题由 <title> 单独取
+        } else if startsWith(lpRaw, "<h1>") {
+            push(gLines, between(lpRaw, "<h1>", "</h1>"))
+            push(gKinds, 1)
+            push(gHrefs, substring(lpRaw, 0, 0))
+        } else if startsWith(lpRaw, "<h2>") {
+            push(gLines, between(lpRaw, "<h2>", "</h2>"))
+            push(gKinds, 2)
+            push(gHrefs, substring(lpRaw, 0, 0))
+        } else if startsWith(lpRaw, "<a ") {
+            push(gLines, linkLabel(lpRaw))
+            push(gKinds, 3)
+            push(gHrefs, linkHref(lpRaw))
+        } else if startsWith(lpRaw, "<li>") {
+            push(gLines, "- " + between(lpRaw, "<li>", "</li>"))
+            push(gKinds, 0)
+            push(gHrefs, substring(lpRaw, 0, 0))
+        } else if startsWith(lpRaw, "<br") {
+            push(gLines, substring(lpRaw, 0, 0))
+            push(gKinds, 0)
+            push(gHrefs, substring(lpRaw, 0, 0))
+        } else {
+            push(gLines, stripTags(lpRaw))
+            push(gKinds, 0)
+            push(gHrefs, substring(lpRaw, 0, 0))
+        }
+        lpI = lpI + 1
+    }
+    gScroll = 0  // clc:global-ok
+}
+
+fn gotoPage(name) {
+    if name == gCur { return }
+    gPrev = trim(gCur)  // clc:global-ok
+    loadPage(name)
+}
+
+fn backPage() {
+    bpTarget = trim(gPrev)
+    if len(bpTarget) > 0 {
+        gPrev = trim(gCur)  // clc:global-ok
+        loadPage(bpTarget)
+    }
+}
+
+loadPage(PAGE_HOME)
+
+// ---------- 输入边沿 ----------
+prevLeft = 0
+prevUp = 0
+prevDown = 0
+prev1 = 0
+prev2 = 0
+prev3 = 0
+prev4 = 0
+prevB = 0
+
+win32.setWindowTitle("SEED//MINI-BROWSER - CLC Win32")
+
+while win32.pollEvents() {
+    frMx = win32.mouseX()
+    frMy = win32.mouseY()
+    frLeft = win32.isMouseDown(0)
+    frWheel = win32.mouseWheel()
+    frClick = 0
+    if frLeft == 1 {
+        if prevLeft == 0 { frClick = 1 }
+    }
+    prevLeft = frLeft  // clc:global-ok
+
+    if win32.isKeyDown(27) == 1 { break }
+
+    kUp = win32.isKeyDown(38)
+    kDown = win32.isKeyDown(40)
+    k1 = win32.isKeyDown(49)
+    k2 = win32.isKeyDown(50)
+    k3 = win32.isKeyDown(51)
+    k4 = win32.isKeyDown(52)
+    kB = win32.isKeyDown(66)
+
+    if kUp == 1 {
+        if prevUp == 0 { gScroll = gScroll - 1 }  // clc:global-ok
+    }
+    if kDown == 1 {
+        if prevDown == 0 { gScroll = gScroll + 1 }  // clc:global-ok
+    }
+    if k1 == 1 {
+        if prev1 == 0 { gotoPage(PAGE_HOME) }
+    }
+    if k2 == 1 {
+        if prev2 == 0 { gotoPage(PAGE_ABOUT) }
+    }
+    if k3 == 1 {
+        if prev3 == 0 { gotoPage(PAGE_HISTORY) }
+    }
+    if k4 == 1 {
+        if prev4 == 0 { gotoPage(PAGE_FETCHED) }
+    }
+    if kB == 1 {
+        if prevB == 0 { backPage() }
+    }
+    prevUp = kUp  // clc:global-ok
+    prevDown = kDown  // clc:global-ok
+    prev1 = k1  // clc:global-ok
+    prev2 = k2  // clc:global-ok
+    prev3 = k3  // clc:global-ok
+    prev4 = k4  // clc:global-ok
+    prevB = kB  // clc:global-ok
+
+    if frWheel > 0 {
+        gScroll = gScroll - 1  // clc:global-ok
+    }
+    if frWheel < 0 {
+        gScroll = gScroll + 1  // clc:global-ok
+    }
+
+    maxScroll = len(gLines) - ROWS
+    if maxScroll < 0 { maxScroll = 0 }
+    if gScroll > maxScroll { gScroll = maxScroll }  // clc:global-ok
+    if gScroll < 0 { gScroll = 0 }  // clc:global-ok
+
+    // 点击已渲染的链接区
+    if frClick == 1 {
+        ci = 0
+        while ci < lkCount {
+            if hit(frMx frMy lkX[ci] lkY[ci] lkW[ci] lkH[ci]) == 1 {
+                cu = lkUrl[ci]
+                if startsWith(cu, "http") {
+                    win32.shellExec(cu)
+                } else {
+                    if len(cu) > 0 { gotoPage(cu) }
+                }
+                ci = lkCount
+            }
+            ci = ci + 1
+        }
+    }
+
+    // ---------- 绘制 ----------
+    win32.clear(BG)
+    win32.fillRect(0 0 WINW 44 BAR)
+    win32.fillRect(0 43 WINW 1 LINE)
+    win32.drawText(14 9 TEXT "SEED//MINI-BROWSER")
+    win32.drawText(14 25 MUTED "a hand-rolled HTML viewer in SeedLang CLC")
+    win32.drawText(430 9 MUTED "addr:")
+    win32.drawText(480 9 GREEN cut(gCur, 40))
+    win32.drawText(430 25 MUTED "title:")
+    win32.drawText(480 25 TEXT cut(gTitle, 40))
+
+    win32.fillRect(10 52 740 402 PAPER)
+    win32.fillRect(10 52 740 1 LINE)
+    win32.fillRect(10 453 740 1 LINE)
+
+    lkCount = 0  // clc:global-ok
+    ri = 0
+    while ri < ROWS {
+        li = gScroll + ri
+        if li < len(gLines) {
+            ry = PAGE_Y + ri * ROW_H
+            kind = gKinds[li]
+            txt = gLines[li]
+            if kind == 1 {
+                win32.drawText(20 ry H1C cut(txt, 90))
+            } else if kind == 2 {
+                win32.drawText(24 ry H2C cut(txt, 88))
+            } else if kind == 3 {
+                win32.drawText(20 ry LINK cut(txt, 90))
+                lw = 16 + len(txt) * 7
+                if lw > 700 { lw = 700 }
+                if lkCount < MAXLINKS {
+                    lkX[lkCount] = 16
+                    lkY[lkCount] = ry - 2
+                    lkW[lkCount] = lw
+                    lkH[lkCount] = 16
+                    lkUrl[lkCount] = trim(gHrefs[li])
+                    lkCount = lkCount + 1
+                }
+                ulw = lw - 6
+                if ulw > 690 { ulw = 690 }
+                win32.fillRect(20 ry + 14 ulw 1 LINK)
+            } else {
+                win32.drawText(20 ry INK cut(txt, 94))
+            }
+        }
+        ri = ri + 1
+    }
+
+    // 右侧滚动条
+    win32.fillRect(748 52 3 402 irgb(220 224 230))
+    if maxScroll > 0 {
+        thumb = int(400 / (maxScroll + 1))
+        if thumb < 12 { thumb = 12 }
+        ty = 52 + int(gScroll * 400 / (maxScroll + 1))
+        win32.fillRect(748 ty 3 thumb irgb(120 132 150))
+    }
+
+    win32.fillRect(0 464 WINW 1 LINE)
+    win32.drawText(14 482 MUTED "1/2/3/4 pages   B back   wheel / arrows scroll   click links   ESC quit")
+    win32.drawText(660 482 DIM str(gScroll) + "/" + str(maxScroll))
+
+    win32.present()
+    sleep(16)
+}

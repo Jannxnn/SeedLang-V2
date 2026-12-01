@@ -175,6 +175,16 @@ function main() {
 
     // --- Run benchmarks ---
     console.log('-- Running benchmarks --');
+    /**
+     * 说明（2026-11-23 实测）：本套件的六项负载都是**编译期常量**，
+     * gcc/LLVM 会把整段循环折叠成常量输出（nested 6400 次外层循环实测仍是 56ms），
+     * 于是 native 侧真实计算只有 0~15ms，其余 ~52ms 全是 Windows 进程启动。
+     * 这里的比率主要由启动开销与噪声决定，**不能**用来判断代码生成质量。
+     * 真实计算对比见 `node bench/honest/run.js`（规模取自运行期，无法折叠）。
+     */
+    console.log('  Note: workloads are compile-time constants and get folded by the');
+    console.log('        optimizer; ~52ms process startup dominates. For real compute,');
+    console.log('        use `node bench/honest/run.js` (runtime-sized, non-foldable).');
     console.log();
 
     const langConfigs = [

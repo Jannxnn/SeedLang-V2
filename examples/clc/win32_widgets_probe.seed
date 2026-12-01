@@ -1,0 +1,43 @@
+// Win32 即时模式控件探针（2026-11-26）
+// 按钮 / 菜单项 / 列表框：每帧先 pollEvents，再画控件，最后 present。
+// 点击命中后对应绿块永久点亮，AUTOCLOSE 导出的 BMP 里数绿块验证交互链路。
+// 窗口标题固定为 SEED_WIDGETS_PROBE，供 PostMessage 定位。
+
+win32.setWindowTitle("SEED_WIDGETS_PROBE")
+
+btnHit = 0
+menuHit = 0
+listSel = -1
+
+fn mark(x y) {
+    win32.fillRect(x y 8 8 4278255360)
+}
+
+while win32.pollEvents() == 1 {
+    win32.clear(4278190080)
+    win32.drawText(10 10 4294967295 "WIDGETS PROBE")
+
+    b = win32.button(100 60 120 30 "OK")
+    if b == 1 {
+        btnHit = 1
+    }
+    m = win32.menu(250 60 80 30 "File")
+    if m == 1 {
+        menuHit = 1
+    }
+    s = win32.listBox(100 110 200 90 "apple|banana|cherry" 0)
+    if s >= 0 {
+        listSel = s
+    }
+
+    if btnHit == 1 {
+        mark(10 40)
+    }
+    if menuHit == 1 {
+        mark(20 40)
+    }
+    if listSel >= 0 {
+        mark(30 40)
+    }
+    win32.present()
+}

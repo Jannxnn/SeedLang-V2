@@ -1,0 +1,513 @@
+// gpu_lnn_smoke.seed —— 在 GPU tape 上做 BPTT，实现一个液态（输入依赖时间常数）递归单元
+//
+// 目标：
+//   1. 把整条序列的递归展开在**同一张 tape** 上（h_t 直接依赖 h_{t-1} 节点），
+//      一次反向就得到跨时间的参数梯度 —— 即 BPTT，无需主机侧 seed 传递。
+//   2. 液态单元：衰减系数由输入决定（"liquid time constant"）
+//        a    = relu(x V + c_v)          // 每个通道的时间常数倒数，随输入变化
+//        coef = relu(1 - dt * a)         // 离散化后的保留系数，relu 保证稳定
+//        h_t  = coef ⊙ h_{t-1} + dt * (x Wx + b_x)
+//        logits_t = h_t Wc + b_c
+//   3. 多根反向：每个时间步一个 softmax-CE，损失按步求和（ag_backward_all）。
+//   4. 有限差分对拍 V / c_v / Wx / b_x / Wc / b_c 的梯度。
+//   5. 延迟记忆任务：只有 t=0 给 cue，之后输入为噪声，但每一步都要输出类别 ——
+//      必须靠递归状态把 cue 记住。
+//   6. 标准 CfC 门控单元：f = xFx + hFh + bf, a = sigmoid(f),
+//      g = tanh(xGx + hGh + bg), h_t = (1-a)⊙g + a⊙h_{t-1}；
+//      同样做梯度对拍与训练（用到新增的 sigmoid/tanh 内核）。
+//   7. LTC：显式 ODE 向量场 dh/dt = -k(x,h)⊙h + f(x,h)，用 Euler 步进
+//      展开在 tape 上，对拍梯度并训练。
+//   8. RK4：四个子步的向量场求值，与主机侧 RK4 参考解对拍单步输出，
+//      并对全部 8 组参数做 BPTT 梯度校验。
+//   9. NCP 风格稀疏接线：CfC 的递归矩阵 Fh/Gh 固定 30% 连接（掩码投影），
+//      重新初始化后训练，与稠密版本对比最终损失。
+//  10. 同任务对比：因果注意力 Transformer block（2 头 + FFN + 残差/LN），
+//      打印参数量、最终损失与训练耗时，与 CfC/LTC 并列。
+//  11. Hybrid：注意力主干（无自身 CE）→ 按步切片（可微 gather/scatter-add）
+//      → CfC 递归头 → 每步分类，端到端训练。
+//  12. 严格 LTC：dh/dt = -(1/τ)⊙h + f⊙(A-h)，τ_j=exp(tauRaw_j) 逐通道可学习，
+//      A_j 为可学习反转电位（用到新增 exp/sub 节点）。
+//  13. 结构化 NCP：H 按四等分分成 sensory[0,H/4)/inter[H/4,H/2)/motor[H/2,H)，输入进三组、
+//      递归按 sensory→inter→(inter|motor) 接线、只有 motor 组读出。
+//  14. 截断 BPTT：64 步序列按 K=8 窗口训练，carry 状态跨窗口保留但切断梯度。
+//  15. GPT 风格词级因果语言模型：one-hot 查表嵌入 + RoPE 位置编码 +
+//      4 层因果注意力 block（RoPE 位置编码，128 维）+ 末层 LN + next-token CE
+//      （输出投影与词嵌入绑定）；训练含 train/val 划分与
+//      困惑度、全局梯度范数裁剪、余弦 LR 衰减。
+//  16. KV cache 增量解码：逐 token 只算新 q/k/v 并复用（显存常驻）缓存，与整段
+//      前向对拍 logits；解码支持贪心 / 温度 / top-k / top-p / 重复惩罚与批量生成。
+//  17. 参数持久化与断点续训：checkpoint 含 params / AdamW m,v / 步数 / PRNG，
+//      随机破坏后加载必须一致，并可从恢复状态继续训练。
+//
+// 运行：
+//   node dist/cli.js bench/nn/gpu_lnn_smoke.seed --compile-c --gpu
+//
+// 模块拆分（import 在编译期内联，模块里的全局常量/函数先于主流程生效）：
+//   lib/lnn_core.seed    —— 全局常量 / PRNG / 数据构造 / GPU tape
+//   lib/lnn_models.seed  —— 实验 1-14：液态单元 / CfC / LTC / RK4 / Transformer / Hybrid
+//   lib/gpt_lm.seed      —— 实验 15-17：GPT 语言模型 / KV cache / 持久化与续训
+
+import "./lib/lnn_core"
+import "./lib/lnn_models"
+import "./lib/gpt_lm"
+
+// ---------------- 主流程 ----------------
+print("==============================================================")
+print(" GPU BPTT + 液态递归单元  B=" + toString(B) + " L=" + toString(L) + " H=" + toString(H))
+print(" gpuTensorReady = " + toString(gpuTensorReady()) + "   gpuBackend = " + toString(gpuBackend()))
+print("==============================================================")
+
+if gpuTensorReady() == 0 {
+  print("OpenCL 不可用，退出")
+  exit(1)
+}
+
+// 只跑长距离遗忘扫描：跳过前置实验，便于按种子低成本重复。
+// lnn_init() 负责创建 H_ONES（TBPTT 的 (1-a) 项用到），不能省。
+if SWEEP_ONLY == 1 {
+  ag_init()
+  build_data()
+  lnn_init()
+  tb_forget_sweep()
+  tb_free()
+  print("SWEEP ONLY DONE")
+  exit(0)
+}
+
+ag_init()
+build_data()
+lnn_init()
+lnn_adam_init()
+
+let hXall = gpuTensorFrom(DX)
+let hYall = gpuTensorFrom(DY)
+let hChkLoss = gpuTensorFrom(zeros(L * B))
+
+// 用第一个 batch 做梯度校验
+gather_batch(hXall hYall 0)
+let gradFails = grad_check(hChkLoss)
+print("--------------------------------------------------------------")
+print("BPTT grad check failures = " + toString(gradFails))
+if gradFails > 0 {
+  exit(1)
+}
+free_batch()
+
+// 训练
+let t0 = time()
+let finalLoss = lnn_train(hXall hYall)
+let ms = time() - t0
+print("--------------------------------------------------------------")
+print("lnn final loss = " + toString(round(finalLoss * 1000000.0) / 1000000.0))
+print("train time     = " + toString(round(ms * 100.0) / 100.0) + " ms")
+if finalLoss > 0.2 {
+  print("FAIL 液态单元未学会记忆任务")
+  exit(1)
+}
+print("LNN BPTT SMOKE PASS")
+
+// ---------------- CfC 门控单元：对拍 + 训练 ----------------
+cfc_init()
+cfc_make_masks()
+cfc_make_ncp()
+gather_batch(hXall hYall 0)
+let cfcFails = cfc_grad_check(hChkLoss)
+print("--------------------------------------------------------------")
+print("CfC grad check failures = " + toString(cfcFails))
+if cfcFails > 0 {
+  exit(1)
+}
+free_batch()
+
+let t1 = time()
+let cfcFinal = cfc_train(hXall hYall)
+let ms2 = time() - t1
+print("--------------------------------------------------------------")
+print("cfc final loss = " + toString(round(cfcFinal * 1000000.0) / 1000000.0))
+print("cfc train time = " + toString(round(ms2 * 100.0) / 100.0) + " ms")
+if cfcFinal > 0.2 {
+  print("FAIL CfC 单元未学会记忆任务")
+  exit(1)
+}
+print("CFC GATE SMOKE PASS")
+
+// NCP 风格稀疏接线：Fh/Gh 只保留 30% 连接，重新初始化后训练同样轮数
+cfc_reset()
+SPARSE = 1
+CFC_EP = 10
+cfc_project()
+let t1b = time()
+let sparseFinal = cfc_train(hXall hYall)
+let ms2b = time() - t1b
+print("--------------------------------------------------------------")
+print("cfc sparse(30%) final loss = " + toString(round(sparseFinal * 1000000.0) / 1000000.0))
+print("cfc sparse train time = " + toString(round(ms2b * 100.0) / 100.0) + " ms")
+if sparseFinal > 0.2 {
+  print("FAIL 稀疏接线未学会记忆任务")
+  exit(1)
+}
+print("NCP SPARSE WIRING PASS")
+
+// ---------------- 结构化 NCP：sensory → inter → motor ----------------
+cfc_reset()
+SPARSE = 2
+CFC_EP = 20
+cfc_project_ncp()
+let t1c = time()
+let ncpFinal = cfc_train(hXall hYall)
+let ms2c = time() - t1c
+print("--------------------------------------------------------------")
+print("cfc ncp(sensory/inter/motor) final loss = " + toString(round(ncpFinal * 1000000.0) / 1000000.0))
+print("cfc ncp train time = " + toString(round(ms2c * 100.0) / 100.0) + " ms")
+if ncpFinal > 0.2 {
+  print("FAIL 结构化 NCP 未学会记忆任务")
+  exit(1)
+}
+print("NCP STRUCTURED WIRING PASS")
+cfc_free()
+
+// ---------------- LTC：ODE 向量场 + Euler 积分 ----------------
+ltc_init()
+gather_batch(hXall hYall 0)
+let ltcFails = ltc_grad_check(hChkLoss)
+print("--------------------------------------------------------------")
+print("LTC grad check failures = " + toString(ltcFails))
+if ltcFails > 0 {
+  exit(1)
+}
+free_batch()
+
+let t2 = time()
+let ltcFinal = ltc_train(hXall hYall)
+let ms3 = time() - t2
+print("--------------------------------------------------------------")
+print("ltc final loss = " + toString(round(ltcFinal * 1000000.0) / 1000000.0))
+print("ltc train time = " + toString(round(ms3 * 100.0) / 100.0) + " ms")
+if ltcFinal > 0.2 {
+  print("FAIL LTC 单元未学会记忆任务")
+  exit(1)
+}
+print("LTC EULER SMOKE PASS")
+
+// ---------------- RK4：参考解对拍 + 梯度校验 ----------------
+gather_batch(hXall hYall 0)
+let rk4Ref = rk4_ref_check()
+let rk4Fails = rk4_grad_check(hChkLoss)
+print("--------------------------------------------------------------")
+print("RK4 grad check failures = " + toString(rk4Fails) + "  refFail=" + toString(rk4Ref))
+if rk4Ref > 0 or rk4Fails > 0 {
+  exit(1)
+}
+free_batch()
+print("RK4 LTC SMOKE PASS")
+ltc_free()
+
+// ---------------- 同任务对比：Transformer block ----------------
+let pcfc = 0
+let pi = 0
+while pi < CNP {
+  pcfc = pcfc + CSZ[pi]
+  pi = pi + 1
+}
+tf_init()
+tf_make_consts()
+tf_batch(0)
+let tfFails = tf_grad_check(hChkLoss)
+print("--------------------------------------------------------------")
+print("TF grad check failures = " + toString(tfFails))
+if tfFails > 0 {
+  exit(1)
+}
+gpuTensorFree(TXB)
+gpuTensorFree(TYB)
+
+let ptf = 0
+pi = 0
+while pi < TNP {
+  ptf = ptf + TF_SZ[pi]
+  pi = pi + 1
+}
+print("params: cfc=" + toString(pcfc) + "  ltc=" + toString(IN * H * 2 + H * H * 2 + H * 2 + H * C + C) + "  tf=" + toString(ptf))
+
+let t3 = time()
+let tfFinal = tf_train()
+let ms4 = time() - t3
+print("--------------------------------------------------------------")
+print("tf final loss = " + toString(round(tfFinal * 1000000.0) / 1000000.0))
+print("tf train time = " + toString(round(ms4 * 100.0) / 100.0) + " ms")
+print("compare: cfc=" + toString(round(cfcFinal * 1000000.0) / 1000000.0) + "  cfc_sparse=" + toString(round(sparseFinal * 1000000.0) / 1000000.0) + "  ltc=" + toString(round(ltcFinal * 1000000.0) / 1000000.0) + "  tf=" + toString(round(tfFinal * 1000000.0) / 1000000.0))
+if tfFinal > 0.2 {
+  print("FAIL Transformer 未学会记忆任务")
+  exit(1)
+}
+print("TRANSFORMER BENCH PASS")
+
+// ---------------- Hybrid：主干 + 液态递归头 ----------------
+tf_reset()
+hy_init()
+tf_batch(0)
+let hyFails = hy_grad_check(hChkLoss)
+print("--------------------------------------------------------------")
+print("Hybrid grad check failures = " + toString(hyFails))
+if hyFails > 0 {
+  exit(1)
+}
+gpuTensorFree(TXB)
+gpuTensorFree(TYB)
+
+let t4 = time()
+let hyFinal = hy_train()
+let ms5 = time() - t4
+print("--------------------------------------------------------------")
+print("hybrid final loss = " + toString(round(hyFinal * 1000000.0) / 1000000.0))
+print("hybrid train time = " + toString(round(ms5 * 100.0) / 100.0) + " ms")
+if hyFinal > 0.2 {
+  print("FAIL Hybrid 未学会记忆任务")
+  exit(1)
+}
+print("HYBRID SMOKE PASS")
+hy_free()
+tf_free()
+
+// ---------------- 严格 LTC：逐通道 τ + 反转电位 ----------------
+tl_init()
+gather_batch(hXall hYall 0)
+let tlFails = tl_grad_check(hChkLoss)
+print("--------------------------------------------------------------")
+print("StrictLTC grad check failures = " + toString(tlFails))
+if tlFails > 0 {
+  exit(1)
+}
+free_batch()
+
+let t5 = time()
+let tlFinal = tl_train(hXall hYall)
+let ms6 = time() - t5
+print("--------------------------------------------------------------")
+print("strict ltc final loss = " + toString(round(tlFinal * 1000000.0) / 1000000.0))
+print("strict ltc train time = " + toString(round(ms6 * 100.0) / 100.0) + " ms")
+if tlFinal > 0.2 {
+  print("FAIL 严格 LTC 未学会记忆任务")
+  exit(1)
+}
+print("STRICT LTC SMOKE PASS")
+tl_free()
+
+// ---------------- 截断 BPTT：L=64 ----------------
+tb_init()
+tb_build_data()
+// 修好梯度槽二次释放后，窗口梯度的累积更慢，主实验补足更新次数（扫描协议不受影响）
+TB_NWMAX = 64
+let t6 = time()
+let tbFinal = tb_train()
+let ms7 = time() - t6
+print("--------------------------------------------------------------")
+print("tbptt final loss = " + toString(round(tbFinal * 1000000.0) / 1000000.0))
+print("tbptt train time = " + toString(round(ms7 * 100.0) / 100.0) + " ms")
+if tbFinal > 1.2 {
+  print("FAIL 截断 BPTT 在 64 步记忆任务上未生效")
+  exit(1)
+}
+print("TRUNCATED BPTT SMOKE PASS")
+tb_free()
+
+// ---------------- GPT：词级因果语言模型 ----------------
+gp_init()
+gp_make_consts()
+gp_build_data()
+gp_batch(0)
+let hGptLoss = gpuTensorFrom(zeros(GBL))
+let gFails = gp_grad_check(hGptLoss)
+print("--------------------------------------------------------------")
+print("GPT grad check failures = " + toString(gFails))
+if gFails > 0 {
+  exit(1)
+}
+let gClipFails = gp_clip_check(hGptLoss)
+print("GPT grad clip check failures = " + toString(gClipFails))
+if gClipFails > 0 {
+  exit(1)
+}
+gpuTensorFree(G_XOH)
+gpuTensorFree(G_TYB)
+
+let t7 = time()
+let gFinal = gp_train()
+let ms8 = time() - t7
+print("--------------------------------------------------------------")
+print("gpt final loss = " + toString(round(gFinal * 1000000.0) / 1000000.0))
+print("gpt val loss   = " + toString(round(GVAL_LOSS * 1000000.0) / 1000000.0) + "   ppl = " + toString(round(exp(GVAL_LOSS) * 1000.0) / 1000.0))
+print("gpt train time = " + toString(round(ms8 * 100.0) / 100.0) + " ms")
+let msTok = gp_bench_decode(50)
+print("gpt params = " + toString(GTOT) + "   train " + toString(round(toFloat(GEPOCHS * GNTRAIN * GBL) * 1000.0 / ms8)) + " tok/s   decode " + toString(round(1000.0 / msTok * 100.0) / 100.0) + " tok/s")
+if gFinal > 1.2 {
+  print("FAIL GPT 语言模型未学会词预测")
+  exit(1)
+}
+if GVAL_LOSS > 1.2 {
+  print("FAIL GPT 验证集损失过高")
+  exit(1)
+}
+gp_probe()
+print("GPT CAUSAL LM SMOKE PASS")
+
+// ---------------- 参数持久化：save/load 往返 ----------------
+let pDiff = gp_persist_check(GP_CKPT)
+print("--------------------------------------------------------------")
+print("checkpoint save/load max |diff| = " + toString(pDiff))
+if pDiff > 0.000001 {
+  print("FAIL 参数保存/加载不一致")
+  exit(1)
+}
+print("GPT CHECKPOINT ROUNDTRIP PASS")
+
+// ---------------- KV cache 增量解码 ----------------
+let kvDiff = gp_kv_check()
+print("--------------------------------------------------------------")
+print("KV cache vs full-forward max |diff| = " + toString(kvDiff))
+if kvDiff > 0.001 {
+  print("FAIL KV cache 与整段前向不一致")
+  exit(1)
+}
+let genIds = gp_gen_ids(3 0.0 1 1.0 1.0)
+print("greedy  from 'sat': " + gp_ids_text(genIds))
+// 语料中 sat(3) 的唯一后继是 on(5)
+let gbad = 0
+if len(genIds) != GT {
+  gbad = 1
+} else {
+  if toInt(genIds[0]) != 3 {
+    gbad = 1
+  }
+  if toInt(genIds[1]) != 5 {
+    gbad = 1
+  }
+}
+if gbad == 1 {
+  print("FAIL 贪心解码与预期序列不一致")
+  exit(1)
+}
+print("temp1.0 from 'the': " + gp_ids_text(gp_gen_ids(0 1.0 0 1.0 1.0)))
+print("temp1.0 from 'the': " + gp_ids_text(gp_gen_ids(0 1.0 0 1.0 1.0)))
+print("temp2.0 from 'the': " + gp_ids_text(gp_gen_ids(0 2.0 0 1.0 1.0)))
+print("top-3   from 'the': " + gp_ids_text(gp_gen_ids(0 1.0 3 1.0 1.0)))
+print("top-1   from 'the': " + gp_ids_text(gp_gen_ids(0 1.0 1 1.0 1.0)))
+print("top-p.9 from 'the': " + gp_ids_text(gp_gen_ids(0 1.0 0 0.9 1.0)))
+print("top-p.9 pen5 'the': " + gp_ids_text(gp_gen_ids(0 1.0 0 0.9 5.0)))
+print("batch top-p.95 from 'the':")
+gp_gen_batch(0 1.0 0 0.95 1.0 4)
+print("--------------------------------------------------------------")
+let rFails = gp_resume_check(GP_CKPT2)
+print("gpt resume check failures = " + toString(rFails))
+if rFails > 0 {
+  print("FAIL 断点续训恢复不一致")
+  exit(1)
+}
+print("GPT RESUME CHECKPOINT PASS")
+let curve = gp_curve_check()
+let cdiff = curve[1] - curve[0]
+if cdiff < 0.0 {
+  cdiff = -cdiff
+}
+print("  resume-curve: continuous=" + toString(round(curve[0] * 1000000.0) / 1000000.0) + "  resumed=" + toString(round(curve[1] * 1000000.0) / 1000000.0) + "  diff=" + toString(round(cdiff * 1000000000.0) / 1000000000.0))
+if cdiff > 0.000001 {
+  print("FAIL 续训曲线与连续训练不一致")
+  exit(1)
+}
+print("GPT RESUME CURVE PASS")
+print("attention score work: naive=" + toString(GT * GT * GT) + "  cache=" + toString(GT * (GT + 1) / 2))
+print("KV CACHE DECODE SMOKE PASS")
+// 批量并行解码：B 条序列同步推进，每步只做一次 logits 传输
+gp_batch_init()
+let bseeds = []
+let bsi = 0
+while bsi < B {
+  push(bseeds toFloat(bsi % GV))
+  bsi = bsi + 1
+}
+let tb0 = time()
+let bhist = gp_gen_parallel(bseeds 0.0 1 1.0 1.0 GT - 1)
+let tbm = time() - tb0
+print("batch decode (B=" + toString(B) + "): " + toString(round(toFloat(B * (GT - 1)) * 1000.0 / tbm)) + " tok/s")
+let bmism = 0
+bsi = 0
+while bsi < B {
+  let single = gp_gen_ids(toInt(bseeds[bsi]) 0.0 1 1.0 1.0)
+  let k2 = 1
+  while k2 < GT {
+    if toInt(bhist[bsi * GT + k2]) != toInt(single[k2]) {
+      bmism = bmism + 1
+    }
+    k2 = k2 + 1
+  }
+  bsi = bsi + 1
+}
+print("batch vs single greedy mismatches = " + toString(bmism))
+if bmism != 0 {
+  print("FAIL 批量解码与单条贪心不一致")
+  exit(1)
+}
+print("BATCH DECODE SMOKE PASS")
+print("--------------------------------------------------------------")
+let abL1 = gp_ablate_run(1 1 1 10)
+let abL2 = gp_ablate_run(2 1 1 10)
+let abNR = gp_ablate_run(2 0 1 10)
+let abNT = gp_ablate_run(2 1 0 10)
+print("ablation val loss (10 epochs):")
+print("  1 layer      = " + toString(round(abL1 * 10000.0) / 10000.0))
+print("  2 layers     = " + toString(round(abL2 * 10000.0) / 10000.0))
+print("  2L no-rope   = " + toString(round(abNR * 10000.0) / 10000.0))
+print("  2L no-tie    = " + toString(round(abNT * 10000.0) / 10000.0))
+let abBad = 0
+if abL1 > 10.0 {
+  abBad = 1
+}
+if abL2 > 10.0 {
+  abBad = 1
+}
+if abNR > 10.0 {
+  abBad = 1
+}
+if abNT > 10.0 {
+  abBad = 1
+}
+if abBad == 1 {
+  print("FAIL 架构消融出现退化解")
+  exit(1)
+}
+if abL2 < abL1 {
+  print("  (2L 优于 1L: " + toString(round((abL1 - abL2) * 10000.0) / 10000.0) + ")")
+}
+if abNR > abL2 {
+  print("  (去掉 RoPE 变差: +" + toString(round((abNR - abL2) * 10000.0) / 10000.0) + ")")
+}
+print("GPT ABLATION PASS")
+gp_free()
+
+// ---------------- 长距离遗忘扫描：S=16..256，K=8 与全序列 BPTT 对照 ----------------
+tb_forget_sweep()
+print("LONG-RANGE FORGET SWEEP PASS")
+
+gpuTensorFree(hXall)
+gpuTensorFree(hYall)
+gpuTensorFree(hChkLoss)
+gpuTensorFree(H_V)
+gpuTensorFree(H_CV)
+gpuTensorFree(H_WX)
+gpuTensorFree(H_BX)
+gpuTensorFree(H_WC)
+gpuTensorFree(H_BC)
+gpuTensorFree(H_ONES)
+gpuTensorFree(H_H0)
+gpuTensorFree(MV)
+gpuTensorFree(VV)
+gpuTensorFree(MCV)
+gpuTensorFree(VCV)
+gpuTensorFree(MWX)
+gpuTensorFree(VWX)
+gpuTensorFree(MBX)
+gpuTensorFree(VBX)
+gpuTensorFree(MWC)
+gpuTensorFree(VWC)
+gpuTensorFree(MBC)
+gpuTensorFree(VBC)

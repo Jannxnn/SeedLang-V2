@@ -1,0 +1,894 @@
+/**
+ * ASHEN GRID —— Win32 软件 3D 建造演示（SeedLang / CLC）
+ *
+ * 渲染分层：
+ *   Seed 侧  相机、投影、光照、雾、背面剔除、场景/交互逻辑
+ *   运行期   三角形光栅化 + 深度缓冲（sl_r3d_*，链接期 C，不占生成代码）
+ *
+ * 坐标：Y 上，X 右，Z 前（相机朝 +Z）。
+ */
+
+// ============================ 视口 ============================
+W = win32.width()
+H = win32.height()
+CXF = W * 0.5
+CYF = H * 0.5
+FOVD = 640.0
+
+// ============================ 地形 ============================
+TG = 34                     // 每边格数
+TS = 1.7                    // 格边长（世界单位）
+TORG = -TG * TS * 0.5
+NVX = TG + 1
+NVN = NVX * NVX
+
+// 顶点世界坐标
+TX = []
+TY = []
+TZ = []
+// 顶点屏幕坐标（16.16 定点）与 1/w（1<<20 定点）
+SXP = []
+SYP = []
+IZP = []
+// 每格亮度（0..255）
+FG = []
+
+// ============================ 方块 ============================
+BMAX = 720
+BX = []
+BY = []
+BZ = []
+BT = []
+BI = []                    // 每栋建筑/独立方块的分组号（用于配色）
+ti = 0
+while ti < BMAX {
+    BX[ti] = 0
+    BY[ti] = 0
+    BZ[ti] = 0
+    BT[ti] = 0
+    BI[ti] = 0
+    ti = ti + 1
+}
+BN = 0
+
+// ============================ 相机 ============================
+camYaw = 0.62
+camPitch = 0.62
+camDist = 34.0
+focX = 0.0
+focY = 1.0
+focZ = 0.0
+
+camX = 0.0
+camY = 0.0
+camZ = 0.0
+fwdX = 0.0
+fwdY = 0.0
+fwdZ = 0.0
+rgtX = 1.0
+rgtY = 0.0
+rgtZ = 0.0
+upX = 0.0
+upY = 1.0
+upZ = 0.0
+
+// ============================ 输入 ============================
+prevLeft = 0
+prevRight = 0
+prevWheel = 0
+prevgX = -1
+prevgY = -1
+dragMode = 0
+aimGX = 0
+aimGY = 0
+aimGZ = 0
+aimNX = 0
+aimNY = 0
+aimNZ = 0
+aimOn = 0
+
+// ============================ 状态 ============================
+selType = 0
+frameCnt = 0
+fpsVal = 0
+fpsMark = 0
+msVal = 0
+trisVal = 0
+pxVal = 0
+
+// ============================ 调色 ============================
+fn ci(r g b) {
+    rr = r
+    if rr < 0 {
+        rr = 0
+    }
+    if rr > 255 {
+        rr = 255
+    }
+    gg = g
+    if gg < 0 {
+        gg = 0
+    }
+    if gg > 255 {
+        gg = 255
+    }
+    bb = b
+    if bb < 0 {
+        bb = 0
+    }
+    if bb > 255 {
+        bb = 255
+    }
+    // 帧缓冲是 BGRA（小端 0xAARRGGBB），所以 r 在**高位**。
+    // 写成 bb*65536 会让整幅画红蓝互换、全部偏橙。
+    return 4278190080 + rr * 65536 + gg * 256 + bb
+}
+
+// 雾：把基色按距离拉向雾色
+FN = 32.0
+FF = 118.0
+fn fogOf(col dist) {
+    t = (dist - FN) / (FF - FN)
+    if t <= 0.0 {
+        return col
+    }
+    if t > 0.94 {
+        t = 0.94
+    }
+    r0 = (col >> 16) & 255
+    g0 = (col >> 8) & 255
+    b0 = col & 255
+    r1 = r0 + (FOG_R - r0) * t
+    g1 = g0 + (FOG_G - g0) * t
+    b1 = b0 + (FOG_B - b0) * t
+    return 4278190080 + int(r1) * 65536 + int(g1) * 256 + int(b1)
+}
+
+FOG_R = 26
+FOG_G = 38
+FOG_B = 52
+
+// ============================ 地形高度 ============================
+fn heightAt(wx wz) {
+    rad = sqrt(wx * wx + wz * wz)
+    bowl = rad * rad * 0.0062
+    n1 = sin(wx * 0.185) * cos(wz * 0.163) * 1.9
+    n2 = sin(wx * 0.43 + 1.7) * cos(wz * 0.37 - 0.6) * 0.85
+    n3 = sin((wx + wz) * 0.62) * 0.45
+    return bowl - 1.1 + n1 + n2 + n3
+}
+
+// 表面法线（有限差分），返回亮度 0..255
+fn lightAt(wx wz) {
+    hL = heightAt(wx - 0.8 wz)
+    hR = heightAt(wx + 0.8 wz)
+    hD = heightAt(wx wz - 0.8)
+    hU = heightAt(wx wz + 0.8)
+    nx = (hL - hR) / 1.6
+    nz = (hD - hU) / 1.6
+    ny = 1.0
+    ln = sqrt(nx * nx + ny * ny + nz * nz)
+    nx = nx / ln
+    ny = ny / ln
+    nz = nz / ln
+    // 主光（低角度，来自左后）
+    d1 = nx * SUNX + ny * SUNY + nz * SUNZ
+    if d1 < 0.0 {
+        d1 = 0.0
+    }
+    // 补光（右前，冷色）
+    d2 = nx * FILLX + ny * FILLY + nz * FILLZ
+    if d2 < 0.0 {
+        d2 = 0.0
+    }
+    v = 34.0 + d1 * 116.0 + d2 * 30.0
+    if v > 255.0 {
+        v = 255.0
+    }
+    return int(v)
+}
+
+SUNX = -0.44
+SUNY = 0.72
+SUNZ = -0.53
+FILLX = 0.62
+FILLY = 0.35
+FILLZ = 0.70
+
+// ============================ 初始化地形 ============================
+ti = 0
+while ti < NVN {
+    tjj = int(ti / NVX)
+    tii = ti - tjj * NVX
+    wxx = TORG + tii * TS
+    wzz = TORG + tjj * TS
+    TX[ti] = wxx
+    TY[ti] = heightAt(wxx wzz)
+    TZ[ti] = wzz
+    SXP[ti] = 0.0
+    SYP[ti] = 0.0
+    IZP[ti] = 0
+    ti = ti + 1
+}
+
+ti = 0
+while ti < TG * TG {
+    tjj = int(ti / TG)
+    tii = ti - tjj * TG
+    cxw = TORG + (tii + 0.5) * TS
+    czw = TORG + (tjj + 0.5) * TS
+    FG[ti] = lightAt(cxw czw)
+    ti = ti + 1
+}
+
+// ============================ 方块工具 ============================
+// 注意：内部索引必须用**专属名字**（bak）。CLC 把函数内未声明的名字提升成
+// 文件级变量，用 k 会改写调用方（buildScene / 主循环）的循环计数器，
+// 表现为「循环只跑一次」—— 曾经 6 根柱子只建出 1 根。
+fn blockAt(gx gy gz) {
+    bak = 0
+    while bak < BN {
+        if BX[bak] == gx {
+            if BY[bak] == gy {
+                if BZ[bak] == gz {
+                    return bak
+                }
+            }
+        }
+        bak = bak + 1
+    }
+    return -1
+}
+
+fn addBlock(gx gy gz tp) {
+    if BN >= BMAX {
+        return -1
+    }
+    if blockAt(gx gy gz) >= 0 {
+        return -1
+    }
+    BX[BN] = gx
+    BY[BN] = gy
+    BZ[BN] = gz
+    BT[BN] = tp
+    BI[BN] = BN
+    BN = BN + 1
+    return BN - 1
+}
+
+fn delBlock(gx gy gz) {
+    dlk = blockAt(gx gy gz)
+    if dlk < 0 {
+        return 0
+    }
+    BN = BN - 1
+    BX[dlk] = BX[BN]
+    BY[dlk] = BY[BN]
+    BZ[dlk] = BZ[BN]
+    BT[dlk] = BT[BN]
+    BI[dlk] = BI[BN]
+    return 1
+}
+
+// ============================ 相机 ============================
+fn updateCamera() {
+    cp = cos(camPitch)
+    sp = sin(camPitch)
+    cyw = cos(camYaw)
+    syw = sin(camYaw)
+    fwdX = syw * cp
+    fwdY = -sp
+    fwdZ = cyw * cp
+    camX = focX - fwdX * camDist
+    camY = focY - fwdY * camDist
+    camZ = focZ - fwdZ * camDist
+    rgtX = cyw
+    rgtY = 0.0
+    rgtZ = -syw
+    upX = -fwdY * syw
+    upY = cp
+    upZ = -fwdY * cyw
+}
+
+// 世界点 -> 屏幕（写回全局 lastSX/lastSY/lastIZ），返回可见性
+lastSX = 0.0
+lastSY = 0.0
+lastIZ = 0
+lastD = 0.0
+fn projectPoint(wx wy wz) {
+    ddx = wx - camX
+    ddy = wy - camY
+    ddz = wz - camZ
+    cxx = ddx * rgtX + ddy * rgtY + ddz * rgtZ
+    cyy = ddx * upX + ddy * upY + ddz * upZ
+    czz = ddx * fwdX + ddy * fwdY + ddz * fwdZ
+    lastD = czz
+    if czz < 0.35 {
+        return 0
+    }
+    invz = FOVD / czz
+    lastSX = CXF + cxx * invz
+    lastSY = CYF - cyy * invz
+    lastIZ = int(1048576.0 / czz)
+    return 1
+}
+
+// ============================ 渲染：天空 ============================
+fn drawSky() {
+    horizon = CYF + camPitch * FOVD * 0.92
+    band = 0
+    y0 = 0
+    while band < 18 {
+        y1 = int(horizon * (band + 1) / 18.0)
+        if y1 > H {
+            y1 = H
+        }
+        if y1 > y0 {
+            t = band / 17.0
+            tt = t * t
+            rr = 13 + tt * 62.0
+            gg = 16 + tt * 38.0
+            bb = 30 + tt * 8.0
+            hz = 0.0
+            if t > 0.72 {
+                hz = (t - 0.72) / 0.28
+            }
+            rr = rr + hz * 74.0
+            gg = gg + hz * 34.0
+            bb = bb - hz * 6.0
+            bh = y1 - y0
+            win32.fillRect(0 y0 W bh ci(int(rr) int(gg) int(bb)))
+        }
+        y0 = y1
+        band = band + 1
+    }
+    if y0 < H {
+        rh = H - y0
+        win32.fillRect(0 y0 W rh ci(9 12 17))
+    }
+    // 地表以下的暗场
+    gh = H - int(CYF + 6)
+    win32.fillRect(0 int(CYF + 6) W gh ci(9 11 15))
+}
+
+// ============================ 渲染：地形 ============================
+fn drawTerrain() {
+    // 投影全体顶点
+    ti = 0  // clc:global-ok
+    while ti < NVN {
+        if projectPoint(TX[ti] TY[ti] TZ[ti]) == 1 {
+            SXP[ti] = lastSX * 65536.0
+            SYP[ti] = lastSY * 65536.0
+            IZP[ti] = lastIZ
+        } else {
+            SXP[ti] = 0.0
+            SYP[ti] = 0.0
+            IZP[ti] = 0
+        }
+        ti = ti + 1  // clc:global-ok
+    }
+
+    tjj = 0  // clc:global-ok
+    while tjj < TG {
+        tii = 0  // clc:global-ok
+        while tii < TG {
+            a = tjj * NVX + tii
+            b = a + 1
+            c = a + NVX
+            d = c + 1
+            lum = FG[tjj * TG + tii]
+            col = ci(int(lum * 1.06) int(lum * 0.99) int(lum * 0.88))
+            // 两个三角形，屏幕空间叉积做背面剔除。
+            // 必须在 double 域算：SXP 是 16.16 定点，|值| 可达 4.8e9，
+            // 两两相乘是 2.3e19，已超 int64（9.2e18）→ 溢出后符号翻转，
+            // 表现为「一半三角形随机消失」。
+            crf = (SXP[c] - SXP[a]) * (SYP[b] - SYP[a]) - (SYP[c] - SYP[a]) * (SXP[b] - SXP[a])
+            if crf > 0.0 {
+                dist = sqrt((TX[a] - camX) * (TX[a] - camX) + (TZ[a] - camZ) * (TZ[a] - camZ))
+                fc = fogOf(col dist)
+                win32.r3dTri(int(SXP[a]) int(SYP[a]) IZP[a] fc int(SXP[c]) int(SYP[c]) IZP[c] fc int(SXP[b]) int(SYP[b]) IZP[b] fc)
+            }
+            // 第二个三角的绕序必须与第一个同向：a,c,b 对应 b,c,d
+            crf = (SXP[c] - SXP[b]) * (SYP[d] - SYP[b]) - (SYP[c] - SYP[b]) * (SXP[d] - SXP[b])
+            if crf > 0.0 {
+                dist = sqrt((TX[b] - camX) * (TX[b] - camX) + (TZ[b] - camZ) * (TZ[b] - camZ))
+                fc = fogOf(col dist)
+                win32.r3dTri(int(SXP[b]) int(SYP[b]) IZP[b] fc int(SXP[c]) int(SYP[c]) IZP[c] fc int(SXP[d]) int(SYP[d]) IZP[d] fc)
+            }
+            tii = tii + 1  // clc:global-ok
+        }
+        tjj = tjj + 1  // clc:global-ok
+    }
+}
+
+// ============================ 渲染：网格线 ============================
+fn drawGridLines() {
+    step = 4
+    g = 0
+    while g <= TG {
+        if g % step == 0 {
+            // 沿 j 方向的一条线（x 固定）
+            j = 0
+            while j < TG {
+                i0 = j * NVX + g
+                i1 = (j + 1) * NVX + g
+                projectPoint(TX[i0] TY[i0] + 0.04 TZ[i0])
+                x0 = lastSX * 65536.0
+                y0 = lastSY * 65536.0
+                z0 = lastIZ
+                projectPoint(TX[i1] TY[i1] + 0.04 TZ[i1])
+                if lastD > 0.35 {
+                    win32.r3dLine(int(x0) int(y0) z0 int(lastSX * 65536.0) int(lastSY * 65536.0) lastIZ ci(38 62 78))
+                }
+                j = j + 1
+            }
+            // 沿 i 方向
+            i = 0
+            while i < TG {
+                j0 = g * NVX + i
+                j1 = g * NVX + i + 1
+                projectPoint(TX[j0] TY[j0] + 0.04 TZ[j0])
+                x0 = lastSX * 65536.0
+                y0 = lastSY * 65536.0
+                z0 = lastIZ
+                projectPoint(TX[j1] TY[j1] + 0.04 TZ[j1])
+                if lastD > 0.35 {
+                    win32.r3dLine(int(x0) int(y0) z0 int(lastSX * 65536.0) int(lastSY * 65536.0) lastIZ ci(38 62 78))
+                }
+                i = i + 1
+            }
+        }
+        g = g + 1
+    }
+}
+
+// ============================ 渲染：方块 ============================
+// 一个方块 6 面，每面 2 三角。按面号给定亮度，靠深度测试自然遮挡。
+fn drawBlock(k) {
+    gx = BX[k]
+    gy = BY[k]
+    gz = BZ[k]
+    tp = BT[k]
+    // 世界坐标（格 -> 世界）。
+    // 注意：方块格号以**原点**为中心（buildScene/拾取都用这套），
+    // 地形才是从 TORG 起算的。这里加 TORG 会把整座城推到地形外 30 米。
+    wx = gx * TS
+    wy = gy * TS
+    wz = gz * TS
+    s = TS * 0.5
+    // 8 个角
+    // 面：+X, -X, +Y, -Y, +Z, -Z
+    // 每个面用两个三角形，逐面提交
+    baseR = 104
+    baseG = 112
+    baseB = 124
+    if tp == 1 {
+        baseR = 24
+        baseG = 96
+        baseB = 112
+    }
+    if tp == 2 {
+        baseR = 104
+        baseG = 76
+        baseB = 46
+    }
+    if tp == 3 {
+        baseR = 132
+        baseG = 54
+        baseB = 54
+    }
+    // 六面亮度系数（近似方向光）。
+    // 注意：CLC 的实参分隔符是**空格**不是逗号，带运算符的表达式要先落成变量。
+    fsxs = wx + s
+    fsxm = wx - s
+    fsys = wy + s
+    fsym = wy - s
+    fszs = wz + s
+    fszm = wz - s
+    faceShade(fsxs wy wz s baseR baseG baseB 0)
+    faceShade(fsxm wy wz s baseR baseG baseB 1)
+    faceShade(wx fsys wz s baseR baseG baseB 2)
+    faceShade(wx fsym wz s baseR baseG baseB 3)
+    faceShade(wx wy fszs s baseR baseG baseB 4)
+    faceShade(wx wy fszm s baseR baseG baseB 5)
+}
+
+// 提交一个面（4 角 -> 2 三角）
+fn faceShade(fx fy fz s rr gg bb axis) {
+    m = 1.0
+    if axis == 0 {
+        m = 1.16
+    }
+    if axis == 1 {
+        m = 0.74
+    }
+    if axis == 2 {
+        m = 1.42
+    }
+    if axis == 3 {
+        m = 0.52
+    }
+    if axis == 4 {
+        m = 0.94
+    }
+    if axis == 5 {
+        m = 0.66
+    }
+    col = ci(int(rr * m) int(gg * m) int(bb * m))
+
+    // 面四角
+    p0x = fx
+    p0y = fy
+    p0z = fz
+    p1x = fx
+    p1y = fy
+    p1z = fz
+    p2x = fx
+    p2y = fy
+    p2z = fz
+    p3x = fx
+    p3y = fy
+    p3z = fz
+    if axis == 0 {
+        p0x = fx
+        p0y = fy - s
+        p0z = fz - s
+        p1x = fx
+        p1y = fy - s
+        p1z = fz + s
+        p2x = fx
+        p2y = fy + s
+        p2z = fz + s
+        p3x = fx
+        p3y = fy + s
+        p3z = fz - s
+    }
+    if axis == 1 {
+        p0x = fx
+        p0y = fy - s
+        p0z = fz + s
+        p1x = fx
+        p1y = fy - s
+        p1z = fz - s
+        p2x = fx
+        p2y = fy + s
+        p2z = fz - s
+        p3x = fx
+        p3y = fy + s
+        p3z = fz + s
+    }
+    if axis == 2 {
+        p0x = fx - s
+        p0y = fy
+        p0z = fz + s
+        p1x = fx + s
+        p1y = fy
+        p1z = fz + s
+        p2x = fx + s
+        p2y = fy
+        p2z = fz - s
+        p3x = fx - s
+        p3y = fy
+        p3z = fz - s
+    }
+    if axis == 3 {
+        p0x = fx - s
+        p0y = fy
+        p0z = fz - s
+        p1x = fx + s
+        p1y = fy
+        p1z = fz - s
+        p2x = fx + s
+        p2y = fy
+        p2z = fz + s
+        p3x = fx - s
+        p3y = fy
+        p3z = fz + s
+    }
+    if axis == 4 {
+        p0x = fx + s
+        p0y = fy - s
+        p0z = fz
+        p1x = fx - s
+        p1y = fy - s
+        p1z = fz
+        p2x = fx - s
+        p2y = fy + s
+        p2z = fz
+        p3x = fx + s
+        p3y = fy + s
+        p3z = fz
+    }
+    if axis == 5 {
+        p0x = fx - s
+        p0y = fy - s
+        p0z = fz
+        p1x = fx + s
+        p1y = fy - s
+        p1z = fz
+        p2x = fx + s
+        p2y = fy + s
+        p2z = fz
+        p3x = fx - s
+        p3y = fy + s
+        p3z = fz
+    }
+
+    ok0 = projectPoint(p0x p0y p0z)
+    q0x = lastSX * 65536.0
+    q0y = lastSY * 65536.0
+    q0z = lastIZ
+    ok1 = projectPoint(p1x p1y p1z)
+    q1x = lastSX * 65536.0
+    q1y = lastSY * 65536.0
+    q1z = lastIZ
+    ok2 = projectPoint(p2x p2y p2z)
+    q2x = lastSX * 65536.0
+    q2y = lastSY * 65536.0
+    q2z = lastIZ
+    ok3 = projectPoint(p3x p3y p3z)
+    q3x = lastSX * 65536.0
+    q3y = lastSY * 65536.0
+    q3z = lastIZ
+
+    if ok0 + ok1 + ok2 + ok3 < 4 {
+        return 0
+    }
+
+    dx0 = p0x - camX
+    dy0 = p0y - camY
+    dz0 = p0z - camZ
+    dist = sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0)
+    fc = fogOf(col dist)
+
+    // 面朝检测（世界空间法线）
+    nvx = 0.0
+    nvy = 0.0
+    nvz = 0.0
+    if axis == 0 {
+        nvx = 1.0
+    }
+    if axis == 1 {
+        nvx = -1.0
+    }
+    if axis == 2 {
+        nvy = 1.0
+    }
+    if axis == 3 {
+        nvy = -1.0
+    }
+    if axis == 4 {
+        nvz = 1.0
+    }
+    if axis == 5 {
+        nvz = -1.0
+    }
+    // 视线方向：面中心 - 相机
+    vvx = fx - camX
+    vvy = fy - camY
+    vvz = fz - camZ
+    if nvx * vvx + nvy * vvy + nvz * vvz >= 0.0 {
+        return 0
+    }
+
+    // 方块是凸体，世界空间法线剔除已经够用。
+    // 屏幕空间叉积在这里是**多余且有害**的：侧面与顶面的屏幕绕序相反，
+    // 再加一道会把塔的四个侧面全部踢掉，只剩顶面薄片。
+    win32.r3dTri(int(q0x) int(q0y) q0z fc int(q1x) int(q1y) q1z fc int(q2x) int(q2y) q2z fc)
+    win32.r3dTri(int(q0x) int(q0y) q0z fc int(q2x) int(q2y) q2z fc int(q3x) int(q3y) q3z fc)
+    return 1
+}
+
+// ============================ 场景 ============================
+fn buildScene() {
+    BN = 0
+    // 主塔：中心偏左
+    h = 0
+    while h < 7 {
+        addBlock(-2 h -3 0)
+        addBlock(-1 h -3 0)
+        addBlock(-2 h -2 0)
+        addBlock(-1 h -2 0)
+        h = h + 1
+    }
+    addBlock(-2 7 -3 3)
+    addBlock(-1 7 -3 3)
+    // 侧楼
+    h = 0
+    while h < 4 {
+        addBlock(4 h 2 2)
+        addBlock(5 h 2 2)
+        addBlock(4 h 3 2)
+        addBlock(5 h 3 2)
+        h = h + 1
+    }
+    addBlock(4 4 2 1)
+    // 低矮连线
+    h = 0
+    while h < 2 {
+        addBlock(1 h 0 1)
+        addBlock(2 h 0 1)
+        h = h + 1
+    }
+    // 外圈柱：2 层会被地形起伏埋掉大半，至少 4 层才看得出轮廓
+    pck = 0
+    while pck < 6 {
+        ang = pck * 1.047
+        gx = int(cos(ang) * 9.0)
+        gz = int(sin(ang) * 9.0)
+        addBlock(gx 0 gz 3)
+        addBlock(gx 1 gz 3)
+        addBlock(gx 2 gz 3)
+        addBlock(gx 3 gz 3)
+        pck = pck + 1
+    }
+}
+
+// ============================ HUD ============================
+fn drawHud() {
+    // 顶部左：标题条
+    win32.fillRect(0 0 268 26 ci(10 14 19))
+    win32.fillRect(0 26 268 1 ci(30 44 56))
+    win32.drawText(10 6 ci(120 200 220) "ASHEN GRID")
+    win32.drawText(96 6 ci(54 76 90) "// SECTOR 07")
+
+    // 顶部右：读数
+    win32.fillRect(W - 236 0 236 26 ci(10 14 19))
+    win32.fillRect(W - 236 26 236 1 ci(30 44 56))
+    win32.drawText(W - 228 6 ci(54 76 90) "TRIS")
+    win32.drawInt(W - 190 6 ci(150 210 226) trisVal)
+    win32.drawText(W - 130 6 ci(54 76 90) "FPS")
+    win32.drawInt(W - 98 6 ci(150 210 226) fpsVal)
+
+    // 底部左：坐标
+    win32.fillRect(0 H - 24 250 24 ci(10 14 19))
+    win32.fillRect(0 H - 25 250 1 ci(30 44 56))
+    win32.drawText(10 H - 18 ci(54 76 90) "FOCUS")
+    win32.drawInt(70 H - 18 ci(140 190 210) int(focX * 10.0) / 10)
+    win32.drawInt(130 H - 18 ci(140 190 210) int(focZ * 10.0) / 10)
+
+    // 底部右：提示
+    win32.fillRect(W - 300 H - 24 300 24 ci(10 14 19))
+    win32.fillRect(W - 300 H - 25 300 1 ci(30 44 56))
+    win32.drawText(W - 292 H - 18 ci(58 82 96) "LMB PLACE   RMB ERASE   1-4 TYPE")
+
+    // 准星
+    mx = win32.mouseX()  // clc:global-ok
+    my = win32.mouseY()  // clc:global-ok
+    half = 6
+    win32.fillRect(mx - half my 4 1 ci(120 210 230))
+    win32.fillRect(mx + 3 my 4 1 ci(120 210 230))
+    win32.fillRect(mx my - half 1 4 ci(120 210 230))
+    win32.fillRect(mx my + 3 1 4 ci(120 210 230))
+}
+
+// ============================ 主循环 ============================
+buildScene()
+updateCamera()
+print("ASHEN GRID " + str(W) + "x" + str(H) + " blocks=" + str(BN))
+
+while win32.pollEvents() {
+    fstart = win32.perfMillis()
+    now = fstart
+
+    // ---- 输入 ----
+    mx = win32.mouseX()
+    my = win32.mouseY()
+    left = win32.isMouseDown(0)
+    right = win32.isMouseDown(1)
+    wheel = win32.mouseWheel()
+
+    if left == 1 {
+        if prevLeft == 0 {
+            dragMode = 1
+        }
+    } else {
+        if dragMode == 1 {
+            dragMode = 0
+        }
+    }
+    if right == 1 {
+        if prevRight == 0 {
+            dragMode = 2
+        }
+    } else {
+        if dragMode == 2 {
+            dragMode = 0
+        }
+    }
+    if dragMode == 1 {
+        if prevgX >= 0 {
+            camYaw = camYaw - (mx - prevgX) * 0.0072
+            camPitch = camPitch + (my - prevgY) * 0.0055
+            if camPitch < 0.06 {
+                camPitch = 0.06
+            }
+            if camPitch > 1.36 {
+                camPitch = 1.36
+            }
+        }
+    }
+    if wheel != 0 {
+        camDist = camDist - wheel * 1.6
+        if camDist < 6.0 {
+            camDist = 6.0
+        }
+        if camDist > 70.0 {
+            camDist = 70.0
+        }
+    }
+    prevgX = mx
+    prevgY = my
+    prevLeft = left
+    prevRight = right
+
+    // 键盘：1-4 选类型，WASD 平移
+    if win32.isKeyDown(49) == 1 {
+        selType = 0
+    }
+    if win32.isKeyDown(50) == 1 {
+        selType = 1
+    }
+    if win32.isKeyDown(51) == 1 {
+        selType = 2
+    }
+    if win32.isKeyDown(52) == 1 {
+        selType = 3
+    }
+    spd = 0.55
+    syw2 = sin(camYaw)
+    cyw2 = cos(camYaw)
+    if win32.isKeyDown(87) == 1 {
+        focX = focX + syw2 * spd
+        focZ = focZ + cyw2 * spd
+    }
+    if win32.isKeyDown(83) == 1 {
+        focX = focX - syw2 * spd
+        focZ = focZ - cyw2 * spd
+    }
+    if win32.isKeyDown(65) == 1 {
+        focX = focX - cyw2 * spd
+        focZ = focZ + syw2 * spd
+    }
+    if win32.isKeyDown(68) == 1 {
+        focX = focX + cyw2 * spd
+        focZ = focZ - syw2 * spd
+    }
+
+    updateCamera()
+
+    // ---- 渲染 ----
+    drawSky()
+    win32.r3dBegin()
+    drawTerrain()
+    drawGridLines()
+    k = 0
+    while k < BN {
+        drawBlock(k)
+        k = k + 1
+    }
+
+    trisVal = win32.r3dStat(0)
+    pxVal = win32.r3dStat(1)
+
+    drawHud()
+    win32.present()
+
+    // ---- 统计 ----
+    frameCnt = frameCnt + 1
+    if now - fpsMark >= 500 {
+        el = now - fpsMark
+        if el < 1 {
+            el = 1
+        }
+        fpsVal = int(frameCnt * 1000 / el)
+        frameCnt = 0
+        fpsMark = now
+        win32.setWindowTitle("ASHEN GRID  fps=" + str(fpsVal) + "  tris=" + str(trisVal) + "  px=" + str(pxVal) + "  blocks=" + str(BN))
+    }
+
+    spent = win32.perfMillis() - fstart
+    if spent < 16 {
+        sleep(16 - spent)
+    }
+}

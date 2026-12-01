@@ -1,0 +1,435 @@
+﻿// ============================================================================
+// 黑暗大厅 · 多灯 radiosity（面到面光追）观感测试
+// ============================================================================
+// 目的：在「没有太阳、几乎没有环境光」的暗房里放 7 盏不同颜色的灯，
+//       看面光源 + 多次反弹能不能真的把房间照亮，以及颜色渗色、遮挡阴影。
+//
+//   · 房间 16(x) × 20(z) × 7(y)，全部内表面法线朝内，无太阳、环境光 0
+//   · 地板/天花板/墙按 CELL 米铺网格——radiosity 是逐三角形常量辐照度，
+//     不细分的话一整面墙只有一个颜色，看不到灯打出来的光斑
+//   · 4 根方柱 + 1 个矮台，用来制造遮挡（柱后应该更暗，不是硬阴影）
+//   · 灯：天花中央暖白主灯、四角青/品红/琥珀/蓝小灯、两侧暖黄壁灯
+//
+// 运行：
+//   node dist/cli.js examples/clc/win32_dark_hall.seed --compile-c \
+//     --subsystem windows -o scratch/win32_dark_hall.c
+//   SEED_GPU_EM=1 SEED_GPU_EM_COLLECT_ONLY=1 SEED_GPU_RAD=1 \
+//     SEED_GPU_RAD_BOUNCE=2 SEED_GPU_RADDEBUG=1 \
+//     SEED_WIN32_AUTOCLOSE=1 SEED_WIN32_AUTOCLOSE_MS=5000 \
+//     SEED_GPU_DUMP_BMP=scratch/dark_on.bmp SEED_GPU_DUMP_FRAME=12 \
+//     scratch/win32_dark_hall.exe
+//   对照：去掉 SEED_GPU_RAD（只剩灯板自己亮 + 极低环境光，房间近黑）
+//   EM_COLLECT_ONLY：只要发光面参与 radiosity，不要 XZ 贴图那一路（否则地板重复计光）
+//   细分：SEED_DEMO_CELLX100=50 → 0.50 米（默认）；25 → 0.25；20 → 0.20；100 → 1.0
+// ============================================================================
+
+CW = win32.width()
+CH = win32.height()
+if CW <= 0 { CW = 1280 }
+if CH <= 0 { CH = 720 }
+W = win32.envInt("SEED_RENDER_W", CW)
+H = win32.envInt("SEED_RENDER_H", CH)
+
+// 网格边长（米）。房间尺寸取整数，CELL 必须能整除 16/20/7 与台子的 4。
+// radiosity 是逐三角形常量辐照度：格子越细块状越弱，面数与烘焙时间按平方涨。
+// 实测（bounce1，含 BVH 建树，首帧一次性；之后缓存命中 0ms）：
+//   1.00m →  2566 面 0.30s（明显低模块状）
+//   0.50m → 10206 面 0.70s（默认，近处仍见淡块）
+//   0.25m → 38958 面 3.10s（基本平滑）
+// 再细要靠"分批 mesh"绕过 SeedLang 数组上限（1e6 个 int = 83333 顶点），
+// 单次提交超过就会静默截断，症状是地板出现跨几米的巨大三角块。
+CELL = 0.5
+CELL100 = win32.envInt("SEED_DEMO_CELLX100", 50)   // 50 → 0.50 米，25 → 0.25，20 → 0.20
+if CELL100 >= 10 { CELL = CELL100 / 100.0 }
+
+VB = []
+VI = 0
+
+fn ci(r g b) {
+    return -16777216 + b * 65536 + g * 256 + r
+}
+
+fn vert(wx wy wz nx ny nz uu vv col emis alfa flags) {
+    VB[VI] = int(wx * 256.0)
+    VB[VI + 1] = int(wy * 256.0)
+    VB[VI + 2] = int(wz * 256.0)
+    VB[VI + 3] = int(nx * 256.0)
+    VB[VI + 4] = int(ny * 256.0)
+    VB[VI + 5] = int(nz * 256.0)
+    VB[VI + 6] = int(uu * 1024.0)
+    VB[VI + 7] = int(vv * 1024.0)
+    VB[VI + 8] = col
+    VB[VI + 9] = emis
+    VB[VI + 10] = alfa
+    VB[VI + 11] = flags
+    VI = VI + 12  // clc:global-ok
+}
+
+// 一个三角形对（四边形）。绕序照抄 win32_radiosity_room.seed，
+// 那里已验证可见；光照方向由顶点法线决定，与绕序无关。
+fn quad(ax ay az bx by bz cx cy cz dx dy dz nx ny nz col emis) {
+    vert(ax ay az nx ny nz 0.0 0.0 col emis 255 0)
+    vert(bx by bz nx ny nz 1.0 0.0 col emis 255 0)
+    vert(cx cy cz nx ny nz 1.0 1.0 col emis 255 0)
+    vert(ax ay az nx ny nz 0.0 0.0 col emis 255 0)
+    vert(cx cy cz nx ny nz 1.0 1.0 col emis 255 0)
+    vert(dx dy dz nx ny nz 0.0 1.0 col emis 255 0)
+}
+
+// ---- 地板（法线 +Y），1 格 = CELL 米 -------------------------------------
+fn buildFloor(col) {
+    gfx = -8.0
+    while gfx <= 8.001 - CELL {
+        gfz = -10.0
+        while gfz <= 10.001 - CELL {
+            quad(gfx 0.0 gfz  gfx+CELL 0.0 gfz  gfx+CELL 0.0 gfz+CELL  gfx 0.0 gfz+CELL  0.0 1.0 0.0 col 0)
+            gfz = gfz + CELL
+        }
+        gfx = gfx + CELL
+    }
+}
+
+// ---- 天花板（法线 -Y）---------------------------------------------------
+fn buildCeil(col) {
+    kx = -8.0
+    while kx <= 8.001 - CELL {
+        kz = -10.0
+        while kz <= 10.001 - CELL {
+            // slit: skip the 2 centre tiles so sunlight gets in (real godray)
+            cx = kx + CELL * 0.5
+            if cx <= -0.9 or cx >= 0.9 {
+                quad(kx 7.0 kz+CELL  kx+CELL 7.0 kz+CELL  kx+CELL 7.0 kz  kx 7.0 kz  0.0 -1.0 0.0 col 0)
+            }
+            kz = kz + CELL
+        }
+        kx = kx + CELL
+    }
+}
+
+// ---- 前后墙（z 固定，法线 ±Z）------------------------------------------
+fn buildWallsX(zPos ny col) {
+    wx = -8.0
+    while wx <= 8.001 - CELL {
+        wy = 0.0
+        while wy <= 7.001 - CELL {
+            wb = wx + CELL
+            wt = wy + CELL
+            if ny > 0.0 {
+                quad(wx wy zPos  wx wt zPos  wb wt zPos  wb wy zPos  0.0 0.0 ny  col 0)
+            } else {
+                quad(wb wy zPos  wb wt zPos  wx wt zPos  wx wy zPos  0.0 0.0 ny  col 0)
+            }
+            wy = wy + CELL
+        }
+        wx = wx + CELL
+    }
+}
+
+// ---- 左右墙（x 固定，法线 ±X）------------------------------------------
+fn buildWallsZ(xPos nx col) {
+    wz = -10.0
+    while wz <= 10.001 - CELL {
+        wy = 0.0
+        while wy <= 7.001 - CELL {
+            zb = wz + CELL
+            wt = wy + CELL
+            if nx > 0.0 {
+                quad(xPos wy zb  xPos wt zb  xPos wt wz  xPos wy wz  nx 0.0 0.0  col 0)
+            } else {
+                quad(xPos wy wz  xPos wt wz  xPos wt zb  xPos wy zb  nx 0.0 0.0  col 0)
+            }
+            wy = wy + CELL
+        }
+        wz = wz + CELL
+    }
+}
+
+// ---- 方柱（4 个外侧面，按高度分 CELL 段）--------------------------------
+fn pillar(px pz size col) {
+    phx = size * 0.5
+    p0 = px - phx
+    p1 = px + phx
+    q0 = pz - phx
+    q1 = pz + phx
+    // 柱子是竖直的，光照沿高度变化快，分段取网格的一半，否则会看到明显横条
+    ps = CELL * 0.5
+    py = 0.0
+    while py <= 7.001 - ps {
+        pt = py + ps
+        quad(p0 py q1  p0 pt q1  p1 pt q1  p1 py q1  0.0 0.0 1.0  col 0)
+        quad(p1 py q0  p1 pt q0  p0 pt q0  p0 py q0  0.0 0.0 -1.0 col 0)
+        quad(p1 py q1  p1 pt q1  p1 pt q0  p1 py q0  1.0 0.0 0.0  col 0)
+        quad(p0 py q0  p0 pt q0  p0 pt q1  p0 py q1  -1.0 0.0 0.0 col 0)
+        py = py + ps
+    }
+}
+
+// ---- 矮台（顶面 + 四侧，高 1 米）---------------------------------------
+fn dais(cx cz hw col) {
+    d0x = cx - hw
+    d1x = cx + hw
+    d0z = cz - hw
+    d1z = cz + hw
+    dx = d0x
+    while dx <= d1x + 0.001 - CELL {
+        dz = d0z
+        while dz <= d1z + 0.001 - CELL {
+            quad(dx 1.0 dz  dx+CELL 1.0 dz  dx+CELL 1.0 dz+CELL  dx 1.0 dz+CELL  0.0 1.0 0.0 col 0)
+            dz = dz + CELL
+        }
+        dx = dx + CELL
+    }
+    dy = 0.0
+    while dy <= 1.001 - CELL {
+        dt = dy + CELL
+        quad(d0x dy d1z  d0x dt d1z  d1x dt d1z  d1x dy d1z  0.0 0.0 1.0  col 0)
+        quad(d1x dy d0z  d1x dt d0z  d0x dt d0z  d0x dy d0z  0.0 0.0 -1.0 col 0)
+        quad(d1x dy d1z  d1x dt d1z  d1x dt d0z  d1x dy d0z  1.0 0.0 0.0  col 0)
+        quad(d0x dy d0z  d0x dt d0z  d0x dt d1z  d0x dy d1z  -1.0 0.0 0.0 col 0)
+        dy = dy + CELL
+    }
+}
+
+// ---- 水平朝下的发光板（灯）---------------------------------------------
+// 四角异色的 quad：灯板亮度梯度靠顶点色插值，天然平滑，不会出格子台阶
+fn quad4c(ax ay az bx by bz cx cy cz dx dy dz nx ny nz ca cb cc cd emis) {
+    vert(ax ay az nx ny nz 0.0 0.0 ca emis 255 0)
+    vert(bx by bz nx ny nz 1.0 0.0 cb emis 255 0)
+    vert(cx cy cz nx ny nz 1.0 1.0 cc emis 255 0)
+    vert(ax ay az nx ny nz 0.0 0.0 ca emis 255 0)
+    vert(cx cy cz nx ny nz 1.0 1.0 cc emis 255 0)
+    vert(dx dy dz nx ny nz 0.0 1.0 cd emis 255 0)
+}
+
+// 灯罩亮度衰减：r=0 中心 → 1.0，r=1 边缘 → 0.92。
+// 平板灯是均匀漫射体，大暗角是错的：试过边缘 0.70，线性亮度只剩 45%，
+// bloom 提取量跟着砍到 1/4，光晕整圈消失（实测剖面 147→46），画面反而更"假"。
+// 只留极轻微的边缘衰减，消掉"纯平色块"的死板，不做成灯罩暗角。
+fn lampFall(plx plz pcx pcz phx phz) {
+    lmX = (plx - pcx) / phx
+    lmZ = (plz - pcz) / phz
+    lmR = lmX * lmX + lmZ * lmZ
+    if lmR > 1.0 { lmR = 1.0 }
+    return 1.0 - 0.08 * lmR
+}
+
+fn lampDown(x0 x1 z0 z1 y cr cg cb) {
+    lmCX = (x0 + x1) * 0.5
+    lmCZ = (z0 + z1) * 0.5
+    lmHX = (x1 - x0) * 0.5
+    lmHZ = (z1 - z0) * 0.5
+    lmI = 0
+    while lmI < 3 {
+        lmJ = 0
+        while lmJ < 3 {
+            lmAX = x0 + (x1 - x0) * (lmI / 3.0)
+            lmBX = x0 + (x1 - x0) * ((lmI + 1) / 3.0)
+            lmAZ = z0 + (z1 - z0) * (lmJ / 3.0)
+            lmBZ = z0 + (z1 - z0) * ((lmJ + 1) / 3.0)
+            lmKA = lampFall(lmAX lmAZ lmCX lmCZ lmHX lmHZ)
+            lmKB = lampFall(lmBX lmAZ lmCX lmCZ lmHX lmHZ)
+            lmKC = lampFall(lmBX lmBZ lmCX lmCZ lmHX lmHZ)
+            lmKD = lampFall(lmAX lmBZ lmCX lmCZ lmHX lmHZ)
+            quad4c(lmAX y lmAZ  lmBX y lmAZ  lmBX y lmBZ  lmAX y lmBZ  0.0 -1.0 0.0
+                   ci(int(cr * lmKA) int(cg * lmKA) int(cb * lmKA))
+                   ci(int(cr * lmKB) int(cg * lmKB) int(cb * lmKB))
+                   ci(int(cr * lmKC) int(cg * lmKC) int(cb * lmKC))
+                   ci(int(cr * lmKD) int(cg * lmKD) int(cb * lmKD))
+                   255)
+            lmJ = lmJ + 1
+        }
+        lmI = lmI + 1
+    }
+}
+
+// ---- 竖直朝内的壁灯（x 固定）-------------------------------------------
+fn lampWall(xPos y0 y1 z0 z1 nx cr cg cb) {
+    lcol = ci(cr cg cb)
+    if nx > 0.0 {
+        quad(xPos y0 z1  xPos y1 z1  xPos y1 z0  xPos y0 z0  nx 0.0 0.0 lcol 255)
+    } else {
+        quad(xPos y0 z0  xPos y1 z0  xPos y1 z1  xPos y0 z1  nx 0.0 0.0 lcol 255)
+    }
+}
+
+// 暗材质：sRGB 顶点色在高光/自发光之外都会被 pow(,2.2) 拉暗，
+// 所以数值不能太低，否则反弹光几乎为零。
+C_FLOOR = ci(112 108 102)
+C_WALL = ci(94 98 108)
+C_CEIL = ci(58 60 68)
+C_PILLAR = ci(104 94 84)
+C_DAIS = ci(126 116 106)
+
+// ---- 动态发光球 --------------------------------------------------------
+// flags=3：世界空间、受 HDR 自发光/bloom，但不进 radiosity 烘焙与包围盒。
+// radiosity 静态缓存按 recv+emit 内容哈希，运动顶点混进去会每帧重烤（700ms）。
+fn ball(cx cy cz rad col emis) {
+    blLa = 0
+    while blLa < 6 {
+        blT0 = 3.14159265 * blLa / 6.0
+        blT1 = 3.14159265 * (blLa + 1) / 6.0
+        blS0 = sin(blT0)
+        blC0 = cos(blT0)
+        blS1 = sin(blT1)
+        blC1 = cos(blT1)
+        blLo = 0
+        while blLo < 10 {
+            blP0 = 6.28318530 * blLo / 10.0
+            blP1 = 6.28318530 * (blLo + 1) / 10.0
+            blA0 = sin(blP0)
+            blA1 = cos(blP0)
+            blB0 = sin(blP1)
+            blB1 = cos(blP1)
+            blAx = cx + rad*blS0*blA1
+            blAy = cy + rad*blC0
+            blAz = cz + rad*blS0*blA0
+            blNax = blS0*blA1
+            blNay = blC0
+            blNaz = blS0*blA0
+            blBx = cx + rad*blS0*blB1
+            blBy = blAy
+            blBz = cz + rad*blS0*blB0
+            blNbx = blS0*blB1
+            blNby = blC0
+            blNbz = blS0*blB0
+            blDx = cx + rad*blS1*blA1
+            blDy = cy + rad*blC1
+            blDz = cz + rad*blS1*blA0
+            blNdx = blS1*blA1
+            blNdy = blC1
+            blNdz = blS1*blA0
+            blEx = cx + rad*blS1*blB1
+            blEy = blDy
+            blEz = cz + rad*blS1*blB0
+            blNex = blS1*blB1
+            blNey = blC1
+            blNez = blS1*blB0
+            vert(blAx blAy blAz blNax blNay blNaz 0.0 0.0 col emis 255 3)
+            vert(blBx blBy blBz blNbx blNby blNbz 0.0 0.0 col emis 255 3)
+            vert(blEx blEy blEz blNex blNey blNez 0.0 0.0 col emis 255 3)
+            vert(blAx blAy blAz blNax blNay blNaz 0.0 0.0 col emis 255 3)
+            vert(blEx blEy blEz blNex blNey blNez 0.0 0.0 col emis 255 3)
+            vert(blDx blDy blDz blNdx blNdy blNdz 0.0 0.0 col emis 255 3)
+            blLo = blLo + 1
+        }
+        blLa = blLa + 1
+    }
+}
+
+// ---- 动态发光代理面 ----------------------------------------------------
+// flags=4：只进 GPU 的逐面辐照度烘焙，shader 里裁掉不渲染。
+// 3 个正交双面四边形等效各向同性球面光源（面积按 4πr² 配平），
+// 每球 18 顶点，比渲染用的 360 顶点球便宜 20 倍。
+fn giQuad(ax ay az bx by bz cx cy cz dx dy dz nx ny nz col emis) {
+    vert(ax ay az nx ny nz 0.0 0.0 col emis 255 4)
+    vert(bx by bz nx ny nz 0.0 0.0 col emis 255 4)
+    vert(cx cy cz nx ny nz 0.0 0.0 col emis 255 4)
+    vert(ax ay az nx ny nz 0.0 0.0 col emis 255 4)
+    vert(cx cy cz nx ny nz 0.0 0.0 col emis 255 4)
+    vert(dx dy dz nx ny nz 0.0 0.0 col emis 255 4)
+}
+
+fn ballGI(cx cy cz rad col emis) {
+    giH = 1.447 * rad
+    giQuad(cx-giH cy-giH cz  cx+giH cy-giH cz  cx+giH cy+giH cz  cx-giH cy+giH cz  0.0 0.0 1.0 col emis)
+    giQuad(cx cy-giH cz-giH  cx cy-giH cz+giH  cx cy+giH cz+giH  cx cy+giH cz-giH  1.0 0.0 0.0 col emis)
+    giQuad(cx-giH cy cz-giH  cx+giH cy cz-giH  cx+giH cy cz+giH  cx-giH cy cz+giH  0.0 1.0 0.0 col emis)
+}
+
+gpu.init()
+gpu.res(W H)
+gpu.tex(0 ":4")   // 纯白：测试光照时不要网格/噪点图案干扰
+gpu.fog(0.0 0.0 0.0 1000.0 2000.0)   // 关雾
+gpu.grade(2.6 0.17 0.8)
+// [丁达尔专用测试场景] 屋顶开缝 + 斜射太阳，光柱由平行光阴影图切出
+// 体积光（丁达尔）：种子语言内置 gpu.godray(sigmaS, sigmaT, winR)
+//   sigmaS = 散射系数(1/米)，sigmaT = 消光系数(1/米，必须 >= sigmaS)，winR = 作用半径(0=不截断)
+//   发光体不用列举：渲染器按顶点 emis 自动聚类，并逐光源渲立方体阴影做遮挡，
+//   所以柱子/台座会在雾里切出硬边光柱。gpu.godray() 空参 = 关闭。
+gpu.godray(0.014 0.017 0.0)
+gpu.godNoise(1.2 0.0)   // 密度噪声：本场景是宽面光源，噪声切不出光柱，默认关(0)
+
+// 第 7 参是 FOV（度）：100° 才装得下两侧壁灯 + 天花板主灯
+camX = 0.0
+camY = 2.0
+camZ = 8.0
+tgtX = 0.0
+tgtY = 4.4
+tgtZ = -3.0
+ballF = 0
+
+while win32.pollEvents() {
+    win32.setWindowTitle("DARK HALL  SEED_GPU_RAD=1 / =0 A-B")
+
+    gpu.begin(0.0 0.0 0.0)
+    gpu.camera(camX camY camZ tgtX tgtY tgtZ 100.0 0.05 100.0)
+    // 无太阳、无环境光：房间的亮全靠材质发光面 + radiosity 反弹
+    gpu.light(0.28 1.0 0.16 0.0 0.0 0.0)
+
+    // 房间壳体 —— 每个面单独 mesh 提交。
+    // SeedLang 数组上限 1e6 个 int = 83333 个顶点（每顶点 12 个），
+    // 0.25 米网格整间房有 11 万顶点，一次交会超限被截断（症状：地板出现巨大三角块）。
+    // 拆开后每批最多 3 万顶点，0.25/0.125 米都能跑。
+    gpu.bind(0)
+    VI = 0
+    buildFloor(C_FLOOR)
+    gpu.mesh(VB, VI / 12)
+    VI = 0
+    buildCeil(C_CEIL)
+    gpu.mesh(VB, VI / 12)
+    VI = 0
+    buildWallsX(-10.0 1.0 C_WALL)
+    gpu.mesh(VB, VI / 12)
+    VI = 0
+    buildWallsX(10.0 -1.0 C_WALL)
+    gpu.mesh(VB, VI / 12)
+    VI = 0
+    buildWallsZ(-8.0 1.0 C_WALL)
+    gpu.mesh(VB, VI / 12)
+    VI = 0
+    buildWallsZ(8.0 -1.0 C_WALL)
+    gpu.mesh(VB, VI / 12)
+
+    // 遮挡物
+    gpu.bind(0)
+    VI = 0
+    pillar(-4.2 -5.0 1.0 C_PILLAR)
+    pillar(4.2 -5.0 1.0 C_PILLAR)
+    pillar(-4.2 5.0 1.0 C_PILLAR)
+    pillar(4.2 5.0 1.0 C_PILLAR)
+    dais(0.0 -3.0 2.0 C_DAIS)
+    gpu.mesh(VB, VI / 12)
+
+    // 7 盏灯
+    gpu.bind(1)
+    VI = 0
+    lampDown(-2.0 2.0 -2.0 2.0 6.94  252 236 208)     // 中央暖白主灯 4×4
+    lampDown(-7.4 -5.8 -9.4 -7.8 6.94  60 235 240)    // 后左 青
+    lampDown(5.8 7.4 -9.4 -7.8 6.94  235 85 215)      // 后右 品红
+    lampDown(-7.4 -5.8 7.8 9.4 6.94  255 175 70)      // 前左 琥珀
+    lampDown(5.8 7.4 7.8 9.4 6.94  70 135 255)        // 前右 蓝
+    lampWall(-7.94 2.2 4.6 -4.4 -2.4 1.0  255 205 150) // 左壁灯
+    lampWall(7.94 2.2 4.6 2.4 4.4 -1.0  255 205 150)   // 右壁灯
+    gpu.mesh(VB, VI / 12)
+
+    // 3 颗移动光球：flags=3 世界空间 HDR 自发光，参与 bloom 但不进 GI 烘焙。
+    // 每帧只重建这 1080 个顶点，静态壳体仍命中 radiosity 缓存。
+    ballF = ballF + 1
+    ba = ballF * 0.021
+    VI = 0
+    ball(4.2*sin(ba)       2.8+0.7*sin(ba*1.7)  3.2*cos(ba)       0.35 ci(120 235 255) 110)
+    ball(3.6*sin(ba+2.1)   3.5+0.5*cos(ba*1.3)  4.0*cos(ba+2.1)   0.30 ci(255 130 210) 110)
+    ball(2.8*sin(ba+4.2)   2.2+0.9*cos(ba*0.9)  3.5*cos(ba+4.2)   0.26 ci(255 205 120) 110)
+    gpu.bind(0)
+    gpu.mesh(VB, VI / 12)
+
+    // 动态发光代理面：同一批球心/半径，低面数，只进辐照度烘焙。
+    // 单独一次 mesh 提交，flags=4 让收集器与渲染/阴影/AO 分流。
+    VI = 0
+    ballGI(4.2*sin(ba)       2.8+0.7*sin(ba*1.7)  3.2*cos(ba)       0.35 ci(120 235 255) 150)
+    ballGI(3.6*sin(ba+2.1)   3.5+0.5*cos(ba*1.3)  4.0*cos(ba+2.1)   0.30 ci(255 130 210) 110)
+    ballGI(2.8*sin(ba+4.2)   2.2+0.9*cos(ba*0.9)  3.5*cos(ba+4.2)   0.26 ci(255 205 120) 110)
+    gpu.mesh(VB, VI / 12)
+
+    gpu.end()
+}

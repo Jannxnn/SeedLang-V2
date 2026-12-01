@@ -1,0 +1,146 @@
+// M4b：语言级 COM —— 直接用 extern interface 的 vtable 走 DXGI，不经过 C shim。
+//
+// 生成 C 后编译（无需 sl_d3d12_shim.c）：
+//   gcc -O2 <生成的>.c -o d3d12_vtable_info.exe -ldxgi -ld3d12
+//
+// 输出与 d3d12_info_seed.seed（M4a）一致：适配器数量、每个适配器的
+// vendorId/deviceId/luidLow/luidHigh/isSoftware/描述首字符，最后是设备创建 HRESULT。
+c_link "dxgi" "d3d12"
+
+struct Guid {
+  Data1: u32
+  Data2: u16
+  Data3: u16
+  Data4: [u8; 8]
+}
+
+struct Luid {
+  low: u32
+  high: i32
+}
+
+struct AdapterDesc1 {
+  description: [u16; 128]
+  vendorId: u32
+  deviceId: u32
+  subSysId: u32
+  revision: u32
+  dedicatedVideoMemory: u64
+  dedicatedSystemMemory: u64
+  sharedSystemMemory: u64
+  luid: Luid
+  flags: u32
+}
+
+extern interface IUnknown {
+  fn QueryInterface(riid: *Guid out: **void): i32
+  fn AddRef(): u32
+  fn Release(): u32
+}
+
+extern interface IDXGIObject : IUnknown {
+  fn SetPrivateData(name: *Guid dataSize: u32 data: *void): i32
+  fn SetPrivateDataInterface(name: *Guid data: *void): i32
+  fn GetPrivateData(name: *Guid dataSize: *u32 data: *void): i32
+  fn GetParent(riid: *Guid out: **void): i32
+}
+
+extern interface IDXGIFactory : IDXGIObject {
+  fn EnumAdapters(adapter: u32 out: **void): i32
+  fn MakeWindowAssociation(hwnd: *void flags: u32): i32
+  fn GetWindowAssociation(hwnd: **void): i32
+  fn CreateSwapChain(device: *void desc: *void out: **void): i32
+  fn CreateSoftwareAdapter(module: *void out: **void): i32
+}
+
+extern interface IDXGIFactory1 : IDXGIFactory {
+  fn EnumAdapters1(adapter: u32 out: **void): i32
+  fn IsCurrent(): i32
+}
+
+extern interface IDXGIAdapter : IDXGIObject {
+  fn EnumOutputs(output: u32 out: **void): i32
+  fn GetDesc(desc: *void): i32
+  fn CheckInterfaceSupport(name: *Guid out: *void): i32
+}
+
+extern interface IDXGIAdapter1 : IDXGIAdapter {
+  fn GetDesc1(desc: *AdapterDesc1): i32
+}
+
+extern "C" {
+  fn CreateDXGIFactory1(riid: *Guid out: **void): i32
+  fn D3D12CreateDevice(adapter: *void level: i32 riid: *Guid out: **void): i32
+}
+
+fn make_iid_factory1(): Guid {
+  return Guid { Data1: 0x770aae78 Data2: 0xf26f Data3: 0x4dba Data4: [0xa8 0x29 0x25 0x3c 0x83 0xd1 0xb3 0x87] }
+}
+
+fn make_iid_device(): Guid {
+  return Guid { Data1: 0x189819f1 Data2: 0x1db6 Data3: 0x4b57 Data4: [0xbe 0x54 0x18 0x21 0x33 0x9b 0x85 0xf7] }
+}
+
+fn count_adapters(factory: *IDXGIFactory1): i32 {
+  let n: i32 = 0
+  let adapter: *IDXGIAdapter1 = null
+  let hr: i32 = factory.EnumAdapters1(n (&adapter as **void))
+  while hr == 0 {
+    n = n + 1
+    hr = factory.EnumAdapters1(n (&adapter as **void))
+  }
+  return n
+}
+
+fn dump_adapters(factory: *IDXGIFactory1): i32 {
+  let n: i32 = count_adapters(factory)
+  print(n)
+
+  let i: i32 = 0
+  while i < n {
+    let adapter: *IDXGIAdapter1 = null
+    if factory.EnumAdapters1(i (&adapter as **void)) != 0 {
+      print(-3)
+      return 2
+    }
+    let desc: AdapterDesc1 = AdapterDesc1 { vendorId: 0 }
+    if adapter.GetDesc1(&desc) != 0 {
+      print(-4)
+      return 3
+    }
+    print(desc.vendorId)
+    print(desc.deviceId)
+    print(desc.luid.low)
+    print(desc.luid.high)
+    print((desc.flags & 2) != 0)
+    print(desc.description[0])
+    i = i + 1
+  }
+  return 0
+}
+
+fn device_probe(): i32 {
+  let iid: Guid = make_iid_device()
+  let dev: *void = null
+  let hr: i32 = D3D12CreateDevice(null 0xb000 (&iid as *Guid) (&dev as **void))
+  print(hr)
+  return 0
+}
+
+fn run(): i32 {
+  let iid: Guid = make_iid_factory1()
+  let factory: *IDXGIFactory1 = null
+  let hr: i32 = CreateDXGIFactory1((&iid as *Guid) (&factory as **void))
+  if hr != 0 {
+    print(hr)
+    return 1
+  }
+  let rc: i32 = dump_adapters(factory)
+  if rc != 0 {
+    return rc
+  }
+  return device_probe()
+}
+
+let result = run()
+print(result)

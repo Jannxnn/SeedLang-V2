@@ -1,0 +1,321 @@
+// lnn_rnn.seed —— 液态递归单元（输入依赖时间常数）的 BPTT 展开、有限差分对拍与训练
+// 依赖 lnn_core.seed；fd_param/set_slot 仅本模块内部使用。
+// ---------------- 液态递归单元（整条序列展开在同一张 tape 上） ----------------
+H_V = 0
+H_CV = 0
+H_WX = 0
+H_BX = 0
+H_WC = 0
+H_BC = 0
+H_ONES = 0
+H_H0 = 0
+
+HXT = []   // 每步 gather 后的输入 handle
+HYT = []   // 每步 gather 后的标签 handle
+
+fn lnn_init() {
+  H_V = gpuTensorFrom(init_w(IN * H 0.3))
+  H_CV = gpuTensorFrom(init_w(H 0.1))
+  H_WX = gpuTensorFrom(init_w(IN * H 0.3))
+  H_BX = gpuTensorFrom(zeros(H))
+  H_WC = gpuTensorFrom(init_w(H * C 0.3))
+  H_BC = gpuTensorFrom(zeros(C))
+  let onesHost = []
+  let i = 0
+  while i < B * H {
+    push(onesHost 1.0)
+    i = i + 1
+  }
+  H_ONES = gpuTensorFrom(onesHost)
+  H_H0 = gpuTensorFrom(zeros(B * H))
+  let t = 0
+  while t < L {
+    push(HXT 0.0)
+    push(HYT 0.0)
+    t = t + 1
+  }
+}
+
+fn build_seq(hLoss: int) {
+  let vv = ag_leaf(H_V)
+  PV = vv
+  let cv = ag_leaf(H_CV)
+  PCV = cv
+  let wx = ag_leaf(H_WX)
+  PWX = wx
+  let bx = ag_leaf(H_BX)
+  PBX = bx
+  let wc = ag_leaf(H_WC)
+  PWC = wc
+  let bc = ag_leaf(H_BC)
+  PBC = bc
+  let ones = ag_leaf(H_ONES)
+  let prev = ag_leaf(H_H0)
+  let negdt = -DT
+  let t = 0
+  while t < L {
+    let x = ag_leaf(ag_rid(HXT t))
+    let ax = ag_matmul(x vv B IN H)
+    let axb = ag_addcols(ax cv B H)
+    let aan = ag_relu(axb B * H)
+    let at = ag_scale(aan negdt B * H)
+    let a1 = ag_add(at ones B * H)
+    let coef = ag_relu(a1 B * H)
+    let z0 = ag_matmul(x wx B IN H)
+    let z1 = ag_addcols(z0 bx B H)
+    let zd = ag_scale(z1 DT B * H)
+    let hm = ag_mul(coef prev B * H)
+    let h = ag_add(hm zd B * H)
+    let lg = ag_matmul(h wc B H C)
+    let lgb = ag_addcols(lg bc B C)
+    ag_ce(lgb ag_rid(HYT t) hLoss B C t * B)
+    prev = h
+    t = t + 1
+  }
+}
+
+// gather 当前 batch 的每步输入/标签（time-major 布局，batch 内连续）
+fn gather_batch(hXall: int hYall: int b: int) {
+  let t = 0
+  while t < L {
+    HXT[t] = gpuTensorGather(hXall (t * NSEQ + b * B) * IN B * IN)
+    HYT[t] = gpuTensorGather(hYall (t * NSEQ + b * B) B)
+    t = t + 1
+  }
+}
+
+fn free_batch() {
+  let t = 0
+  while t < L {
+    gpuTensorFree(ag_rid(HXT t))
+    gpuTensorFree(ag_rid(HYT t))
+    t = t + 1
+  }
+}
+
+fn loss_only(hLoss: int) {
+  ag_reset()
+  build_seq(hLoss)
+  let l = gpuTensorTo(hLoss L * B)
+  let s = 0.0
+  let i = 0
+  while i < len(l) {
+    s = s + l[i]
+    i = i + 1
+  }
+  if ACC_ON == 1 {
+    LAST_ACC = ce_accuracy()
+  }
+  ag_free_vals()
+  // CE 的梯度是「每步对 B 行取平均」，所以损失也按 Σ_t mean 计
+  return s / toFloat(B)
+}
+
+// 有限差分某个参数槽的第 k 个元素（槽由调用方临时替换全局 handle）
+fn fd_param(hLoss: int slot: int k: int cnt: int) {
+  let old = 0.0
+  if slot == 0 {
+    old = H_V
+  } else if slot == 1 {
+    old = H_CV
+  } else if slot == 2 {
+    old = H_WX
+  } else if slot == 3 {
+    old = H_BX
+  } else if slot == 4 {
+    old = H_WC
+  } else {
+    old = H_BC
+  }
+  let host = gpuTensorTo(toInt(old) cnt)
+  let base = host[k]
+  host[k] = base + FD_EPS
+  let hp = gpuTensorFrom(host)
+  set_slot(slot hp)
+  let lp = loss_only(hLoss)
+  set_slot(slot old)
+  gpuTensorFree(hp)
+  host[k] = base - FD_EPS
+  hp = gpuTensorFrom(host)
+  set_slot(slot hp)
+  let lm = loss_only(hLoss)
+  set_slot(slot old)
+  gpuTensorFree(hp)
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn set_slot(slot: int h: int) {
+  if slot == 0 {
+    H_V = h
+  } else if slot == 1 {
+    H_CV = h
+  } else if slot == 2 {
+    H_WX = h
+  } else if slot == 3 {
+    H_BX = h
+  } else if slot == 4 {
+    H_WC = h
+  } else {
+    H_BC = h
+  }
+}
+
+fn grad_check(hLoss: int) {
+  ag_reset()
+  build_seq(hLoss)
+  ag_backward_all()
+  let dV = gpuTensorTo(AG_GRAD[PV] IN * H)
+  let dCV = gpuTensorTo(AG_GRAD[PCV] H)
+  let dWX = gpuTensorTo(AG_GRAD[PWX] IN * H)
+  let dBX = gpuTensorTo(AG_GRAD[PBX] H)
+  let dWC = gpuTensorTo(AG_GRAD[PWC] H * C)
+  let dBC = gpuTensorTo(AG_GRAD[PBC] C)
+  ag_free_grads()
+  ag_free_vals()
+
+  let fails = 0
+  let fd = 0.0
+  // V 的门控可能整片饱和（relu 在 0 处），取解析梯度最大的元素再对拍
+  let bi = 0
+  let bv = 0.0
+  let ii = 0
+  while ii < IN * H {
+    let av = fabsd(dV[ii])
+    if av > bv {
+      bv = av
+      bi = ii
+    }
+    ii = ii + 1
+  }
+  fd = fd_param(hLoss 0 bi IN * H)
+  fails = fails + report("V[max]" fd dV[bi])
+  fd = fd_param(hLoss 1 7 H)
+  fails = fails + report("c_v[7]" fd dCV[7])
+  fd = fd_param(hLoss 2 11 IN * H)
+  fails = fails + report("Wx[11]" fd dWX[11])
+  fd = fd_param(hLoss 2 77 IN * H)
+  fails = fails + report("Wx[77]" fd dWX[77])
+  fd = fd_param(hLoss 3 5 H)
+  fails = fails + report("b_x[5]" fd dBX[5])
+  fd = fd_param(hLoss 4 9 H * C)
+  fails = fails + report("Wc[9]" fd dWC[9])
+  fd = fd_param(hLoss 5 2 C)
+  fails = fails + report("b_c[2]" fd dBC[2])
+  return fails
+}
+
+// ---------------- 训练 ----------------
+MV = 0
+VV = 0
+MCV = 0
+VCV = 0
+MWX = 0
+VWX = 0
+MBX = 0
+VBX = 0
+MWC = 0
+VWC = 0
+MBC = 0
+VBC = 0
+
+fn lnn_adam_init() {
+  MV = gpuTensorFrom(zeros(IN * H))
+  VV = gpuTensorFrom(zeros(IN * H))
+  MCV = gpuTensorFrom(zeros(H))
+  VCV = gpuTensorFrom(zeros(H))
+  MWX = gpuTensorFrom(zeros(IN * H))
+  VWX = gpuTensorFrom(zeros(IN * H))
+  MBX = gpuTensorFrom(zeros(H))
+  VBX = gpuTensorFrom(zeros(H))
+  MWC = gpuTensorFrom(zeros(H * C))
+  VWC = gpuTensorFrom(zeros(H * C))
+  MBC = gpuTensorFrom(zeros(C))
+  VBC = gpuTensorFrom(zeros(C))
+}
+
+fn lnn_step(hXall: int hYall: int b: int hLoss: int bc1: double bc2: double) {
+  gather_batch(hXall hYall b)
+  ag_reset()
+  build_seq(hLoss)
+  ag_backward_all()
+
+  let gv = AG_GRAD[PV]
+  let gcv = AG_GRAD[PCV]
+  let gwx = AG_GRAD[PWX]
+  let gbx = AG_GRAD[PBX]
+  let gwc = AG_GRAD[PWC]
+  let gbc = AG_GRAD[PBC]
+  if gv != 0.0 {
+    gpuTensorAdamW(H_V gv MV VV IN * H LR B1 B2 EPS WD bc1 bc2)
+  }
+  if gcv != 0.0 {
+    gpuTensorAdamW(H_CV gcv MCV VCV H LR B1 B2 EPS 0.0 bc1 bc2)
+  }
+  if gwx != 0.0 {
+    gpuTensorAdamW(H_WX gwx MWX VWX IN * H LR B1 B2 EPS WD bc1 bc2)
+  }
+  if gbx != 0.0 {
+    gpuTensorAdamW(H_BX gbx MBX VBX H LR B1 B2 EPS 0.0 bc1 bc2)
+  }
+  if gwc != 0.0 {
+    gpuTensorAdamW(H_WC gwc MWC VWC H * C LR B1 B2 EPS WD bc1 bc2)
+  }
+  if gbc != 0.0 {
+    gpuTensorAdamW(H_BC gbc MBC VBC C LR B1 B2 EPS 0.0 bc1 bc2)
+  }
+
+  ag_free_grads()
+  ag_free_vals()
+  free_batch()
+}
+
+fn lnn_train(hXall: int hYall: int) {
+  let hLoss = gpuTensorFrom(zeros(L * B))
+  let b1p = 1.0
+  let b2p = 1.0
+  let last = 0.0
+  let ep = 0
+  lr_reset()
+  while ep < EPOCHS {
+    lr_epoch(ep EPOCHS)
+    let b = 0
+    let lsum = 0.0
+    while b < NTRAIN {
+      b1p = b1p * B1
+      b2p = b2p * B2
+      lnn_step(hXall hYall b hLoss 1.0 - b1p 1.0 - b2p)
+      let lv = gpuTensorTo(hLoss L * B)
+      let s = 0.0
+      let i = 0
+      while i < L * B {
+        s = s + lv[i]
+        i = i + 1
+      }
+      lsum = lsum + s / toFloat(L * B)
+      b = b + 1
+    }
+    last = lsum / toFloat(NTRAIN)
+    print("lnn epoch " + toString(ep + 1) + "  loss " + toString(round(last * 1000000.0) / 1000000.0))
+    gpu_err_check("lnn")
+    ep = ep + 1
+  }
+  let vloss = 0.0
+  let vacc = 0.0
+  let vb = NTRAIN
+  val_step_reset()
+  ACC_ON = 1
+  while vb < BATCHES {
+    gather_batch(hXall hYall vb)
+    vloss = vloss + loss_only(hLoss)
+    vacc = vacc + LAST_ACC
+    val_step_add()
+    free_batch()
+    vb = vb + 1
+  }
+  ACC_ON = 0
+  print("lnn val loss " + toString(round((vloss / toFloat(NVAL)) * 1000000.0) / 1000000.0) +
+        "  acc " + toString(round((vacc / toFloat(NVAL)) * 10000.0) / 10000.0) + step_acc_line())
+  gpuTensorFree(hLoss)
+  return last
+}
+

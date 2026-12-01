@@ -1,0 +1,1028 @@
+// ============================================================================
+// ASHEN GRID —— SeedLang 3D 建造演示（Win32 + D3D12 硬件管线）
+// ============================================================================
+// 这条样例是把语言能力用满的靶子，不是一次性演示：
+//   · GPU 硬件管线      gpu.init / gpu.res / gpu.begin / gpu.mesh / gpu.end
+//   · 纹理采样          gpu.tex(槽 路径) + gpu.bind(槽)，":0"..":4" 是程序化纹理
+//   · alpha 混合        gpu.blend(1) + 顶点 alpha（玻璃预览、地块高亮、HUD）
+//   · 自发光 / 距离雾   gpu.light / gpu.fog；顶点 emis 0..255，flags=1 表示不受光
+//   · 分辨率解耦        SEED_WIN32_W/H 是窗口，SEED_RENDER_W/H 是交换链
+//                       所以能在 1600x900 的小窗里渲 4K，用于验证真实像素
+//
+// 操作：WASD 平移  Q/E 缩放  R 复位  左键放置  右键拆除  1/2/3 换材质
+// 无头出图：SEED_RENDER_W=3840 SEED_RENDER_H=2160 SEED_GPU_DUMP_BMP=out.bmp
+//           SEED_GPU_DUMP_FRAME=45 win32_3d_game.exe
+// 自动演示：SEED_AUTO=1（自己转视角、自己盖楼，不依赖鼠标键盘）
+//
+// 注意：CLC 生成 C 时按空格切分实参，多参调用里的每个实参都先落成局部变量，
+//       不要写 `hudq(a + 1.0 b - 2.0 ...)` 这类跨越实参的算术表达式。
+// ============================================================================
+
+CW = win32.width()
+CH = win32.height()
+if CW <= 0 {
+    CW = 1280
+}
+if CH <= 0 {
+    CH = 720
+}
+W = win32.envInt("SEED_RENDER_W", CW)
+H = win32.envInt("SEED_RENDER_H", CH)
+AUTO = win32.envInt("SEED_AUTO", 0)
+
+// ---- 顶点缓冲（i32 定点，每顶点 12 个 int32）
+// [0..2] 位置*256 [3..5] 法线*256 [6..7] UV*1024
+// [8] 颜色 0xFFRRGGBB（负数等位表示） [9] 自发光 [10] alpha [11] 标志（0=受光 1=不受光 2=NDC直通）
+VB = []
+VI = 0
+NV = 0
+
+// ---- 方块数据（整数 tile 坐标；浮点放进数组会被截断成整数，所以坐标一律用整数）
+MAXB = 900
+BX = []
+BY = []
+BZ = []
+BT = []
+BN = 0
+
+// ---- 相机（球坐标绕焦点）
+camYaw = 0.72
+camPitch = 0.52
+camDist = 28.0
+focusX = 0.0
+focusY = 3.0
+focusZ = 0.0
+eyeX = 0.0
+eyeY = 0.0
+eyeZ = 0.0
+
+// ---- 拾取 / 交互
+hitTileX = 0
+hitTileZ = 0
+hitTopY = 0
+hitOk = 0
+curType = 3
+prevL = 0
+prevR = 0
+
+// ---- 统计
+fps = 0
+frameN = 0
+markMs = 0
+trisNow = 0
+// A/B 对照专用：真实时间驱动下，两次运行的相机角度必然不同（跑得快的那次转得多），
+// 出图对比就永远对不齐。设 SEED_AUTO_FIXEDMS=16 后 now 由帧号算出，完全可复现。
+tickFix = win32.envInt("SEED_AUTO_FIXEDMS", 0)
+frameTick = 0
+animFrame = 0
+
+// 七段位掩码：bit0=a顶 bit1=b右上 bit2=c右下 bit3=d底 bit4=e左下 bit5=f左上 bit6=g中
+SEGM = [63 6 91 79 102 109 125 7 127 111]
+// 四座灯柱的位置（平铺数组，不用嵌套数组）
+PYLX = [-10 10 -10 10]
+PYLZ = [10 10 -10 -10]
+
+// ---------------------------------------------------------------- 顶点原语
+
+fn ci(r g b) {
+    // 0xFFRRGGBB 会超 int32 把数组升级成 I64，->i32 就变空指针，这里用等位负数。
+    return -16777216 + b * 65536 + g * 256 + r
+}
+
+fn vert(wx wy wz nx ny nz uu vv col emis alfa flags) {
+    vPx = int(wx * 256.0)
+    vPy = int(wy * 256.0)
+    vPz = int(wz * 256.0)
+    vQx = int(nx * 256.0)
+    vQy = int(ny * 256.0)
+    vQz = int(nz * 256.0)
+    vTu = int(uu * 1024.0)
+    vTv = int(vv * 1024.0)
+    VB[VI] = vPx
+    VB[VI + 1] = vPy
+    VB[VI + 2] = vPz
+    VB[VI + 3] = vQx
+    VB[VI + 4] = vQy
+    VB[VI + 5] = vQz
+    VB[VI + 6] = vTu
+    VB[VI + 7] = vTv
+    VB[VI + 8] = col
+    VB[VI + 9] = emis
+    VB[VI + 10] = alfa
+    VB[VI + 11] = flags
+    VI = VI + 12  // clc:global-ok
+    NV = NV + 1  // clc:global-ok
+}
+
+// 轴对齐立方体：顶面 + 四面（底面永远看不见）
+fn box5(cx cy cz hx hy hz ct cs emis alfa flags) {
+    yt = cy + hy
+    yb = cy - hy
+    xa = cx - hx
+    xb = cx + hx
+    za = cz - hz
+    zb = cz + hz
+    // +Y 顶
+    vert(xa yt za 0.0 1.0 0.0 0.0 0.0 ct emis alfa flags)
+    vert(xb yt za 0.0 1.0 0.0 1.0 0.0 ct emis alfa flags)
+    vert(xb yt zb 0.0 1.0 0.0 1.0 1.0 ct emis alfa flags)
+    vert(xa yt za 0.0 1.0 0.0 0.0 0.0 ct emis alfa flags)
+    vert(xb yt zb 0.0 1.0 0.0 1.0 1.0 ct emis alfa flags)
+    vert(xa yt zb 0.0 1.0 0.0 0.0 1.0 ct emis alfa flags)
+    // +X
+    vert(xb yb za 1.0 0.0 0.0 0.0 0.0 cs emis alfa flags)
+    vert(xb yb zb 1.0 0.0 0.0 1.0 0.0 cs emis alfa flags)
+    vert(xb yt zb 1.0 0.0 0.0 1.0 1.0 cs emis alfa flags)
+    vert(xb yb za 1.0 0.0 0.0 0.0 0.0 cs emis alfa flags)
+    vert(xb yt zb 1.0 0.0 0.0 1.0 1.0 cs emis alfa flags)
+    vert(xb yt za 1.0 0.0 0.0 0.0 1.0 cs emis alfa flags)
+    // -X
+    vert(xa yb za -1.0 0.0 0.0 0.0 0.0 cs emis alfa flags)
+    vert(xa yt zb -1.0 0.0 0.0 1.0 1.0 cs emis alfa flags)
+    vert(xa yb zb -1.0 0.0 0.0 1.0 0.0 cs emis alfa flags)
+    vert(xa yb za -1.0 0.0 0.0 0.0 0.0 cs emis alfa flags)
+    vert(xa yt za -1.0 0.0 0.0 0.0 1.0 cs emis alfa flags)
+    vert(xa yt zb -1.0 0.0 0.0 1.0 1.0 cs emis alfa flags)
+    // +Z
+    vert(xa yb zb 0.0 0.0 1.0 0.0 0.0 cs emis alfa flags)
+    vert(xb yt zb 0.0 0.0 1.0 1.0 1.0 cs emis alfa flags)
+    vert(xb yb zb 0.0 0.0 1.0 1.0 0.0 cs emis alfa flags)
+    vert(xa yb zb 0.0 0.0 1.0 0.0 0.0 cs emis alfa flags)
+    vert(xa yt zb 0.0 0.0 1.0 0.0 1.0 cs emis alfa flags)
+    vert(xb yt zb 0.0 0.0 1.0 1.0 1.0 cs emis alfa flags)
+    // -Z
+    vert(xa yb za 0.0 0.0 -1.0 0.0 0.0 cs emis alfa flags)
+    vert(xb yb za 0.0 0.0 -1.0 1.0 0.0 cs emis alfa flags)
+    vert(xb yt za 0.0 0.0 -1.0 1.0 1.0 cs emis alfa flags)
+    vert(xa yb za 0.0 0.0 -1.0 0.0 0.0 cs emis alfa flags)
+    vert(xb yt za 0.0 0.0 -1.0 1.0 1.0 cs emis alfa flags)
+    vert(xa yt za 0.0 0.0 -1.0 0.0 1.0 cs emis alfa flags)
+}
+
+// 水平面片：UV 取世界坐标的 1/4，让网格纹理按 4 单位一格平铺
+fn flat(x0 z0 x1 z1 yy col alfa flags) {
+    u0 = x0 * 0.25
+    u1 = x1 * 0.25
+    v0 = z0 * 0.25
+    v1 = z1 * 0.25
+    vert(x0 yy z0 0.0 1.0 0.0 u0 v0 col 0 alfa flags)
+    vert(x1 yy z0 0.0 1.0 0.0 u1 v0 col 0 alfa flags)
+    vert(x1 yy z1 0.0 1.0 0.0 u1 v1 col 0 alfa flags)
+    vert(x0 yy z0 0.0 1.0 0.0 u0 v0 col 0 alfa flags)
+    vert(x1 yy z1 0.0 1.0 0.0 u1 v1 col 0 alfa flags)
+    vert(x0 yy z1 0.0 1.0 0.0 u0 v1 col 0 alfa flags)
+}
+
+// ---------------------------------------------------------------- HUD（NDC 直通）
+
+fn hudq(nx0 ny0 nx1 ny1 col alfa) {
+    vert(nx0 ny0 0.0 0.0 0.0 1.0 0.0 0.0 col 0 alfa 2)
+    vert(nx1 ny0 0.0 0.0 0.0 1.0 1.0 0.0 col 0 alfa 2)
+    vert(nx1 ny1 0.0 0.0 0.0 1.0 1.0 1.0 col 0 alfa 2)
+    vert(nx0 ny0 0.0 0.0 0.0 1.0 0.0 0.0 col 0 alfa 2)
+    vert(nx1 ny1 0.0 0.0 0.0 1.0 1.0 1.0 col 0 alfa 2)
+    vert(nx0 ny1 0.0 0.0 0.0 1.0 0.0 1.0 col 0 alfa 2)
+}
+
+// 以中心 + 半宽画矩形，实参全是纯变量
+fn bar(cx cy hw hh col alfa) {
+    x0 = cx - hw
+    x1 = cx + hw
+    y0 = cy - hh
+    y1 = cy + hh
+    hudq(x0 y0 x1 y1 col alfa)
+}
+
+// 一位七段数字，nx/ny 为左下角
+fn segDigit(nx ny sw sh col alfa dg) {
+    m = SEGM[int(dg)]
+    // NDC 的 x / y 尺度不同（16:9 下 x 轴一格比 y 轴宽 1.78 倍），
+    // 横条厚度按 sw、竖条厚度按 sh 分别算，混用会把半宽算成负数、整条退化。
+    gTx = sw * 0.17
+    gTy = sh * 0.12
+    gXc = nx + sw * 0.5
+    gY1 = ny + sh
+    gY0 = ny
+    gYm = ny + sh * 0.5
+    gHwv = sw * 0.5 - gTx
+    gHhv = sh * 0.25 - gTy
+    // a 顶
+    gCx = gXc
+    gCy = gY1 - gTy
+    gHw = gHwv
+    gHh = gTy
+    if (m & 1) != 0 {
+        bar(gCx gCy gHw gHh col alfa)
+    }
+    // b 右上
+    gCx = nx + sw - gTx
+    gCy = gYm + sh * 0.25
+    gHw = gTx
+    gHh = gHhv
+    if (m & 2) != 0 {
+        bar(gCx gCy gHw gHh col alfa)
+    }
+    // c 右下
+    gCy = gYm - sh * 0.25
+    if (m & 4) != 0 {
+        bar(gCx gCy gHw gHh col alfa)
+    }
+    // d 底
+    gCx = gXc
+    gCy = gY0 + gTy
+    gHw = gHwv
+    gHh = gTy
+    if (m & 8) != 0 {
+        bar(gCx gCy gHw gHh col alfa)
+    }
+    // e 左下
+    gCx = nx + gTx
+    gCy = gYm - sh * 0.25
+    gHw = gTx
+    gHh = gHhv
+    if (m & 16) != 0 {
+        bar(gCx gCy gHw gHh col alfa)
+    }
+    // f 左上
+    gCy = gYm + sh * 0.25
+    if (m & 32) != 0 {
+        bar(gCx gCy gHw gHh col alfa)
+    }
+    // g 中
+    gCx = gXc
+    gCy = gYm
+    gHw = gHwv
+    gHh = gTy
+    if (m & 64) != 0 {
+        bar(gCx gCy gHw gHh col alfa)
+    }
+}
+
+// 四位读数（前导零保留，做仪表手感）
+fn num4(nx ny sw sh col alfa v) {
+    vv = int(v)
+    if vv < 0 {
+        vv = 0
+    }
+    d0 = int(vv / 1000)
+    d1 = int(vv / 100) - d0 * 10
+    d2 = int(vv / 10) - int(vv / 100) * 10
+    d3 = vv - int(vv / 10) * 10
+    if d0 > 9 {
+        d0 = 9
+    }
+    nGap = sw * 0.34
+    nStep = sw + nGap
+    nAx = nx
+    segDigit(nAx ny sw sh col alfa d0)
+    nAx = nx + nStep
+    segDigit(nAx ny sw sh col alfa d1)
+    nAx = nx + nStep * 2.0
+    segDigit(nAx ny sw sh col alfa d2)
+    nAx = nx + nStep * 3.0
+    segDigit(nAx ny sw sh col alfa d3)
+}
+
+// 两位读数：格坐标范围 0..40，画两位比四位清楚得多
+fn num2(nx ny sw sh col alfa v) {
+    vv2 = int(v)
+    if vv2 < 0 {
+        vv2 = 0
+    }
+    if vv2 > 99 {
+        vv2 = 99
+    }
+    dA = int(vv2 / 10)
+    dB = vv2 - dA * 10
+    segDigit(nx ny sw sh col alfa dA)
+    nx2 = nx + sw * 1.4
+    segDigit(nx2 ny sw sh col alfa dB)
+}
+
+// ---------------------------------------------------------------- 场景数据
+
+fn addBlock(bx by bz bt) {
+    if BN >= MAXB {
+        return 0
+    }
+    BX[BN] = int(bx)
+    BY[BN] = int(by)
+    BZ[BN] = int(bz)
+    BT[BN] = int(bt)
+    BN = BN + 1
+    return 1
+}
+
+fn topAt(tx tz) {
+    m = 0
+    b = 0
+    while b < BN {
+        if BX[b] == tx {
+            if BZ[b] == tz {
+                if BY[b] + 1 > m {
+                    m = BY[b] + 1
+                }
+            }
+        }
+        b = b + 1
+    }
+    return m
+}
+
+fn popAt(tx tz) {
+    k = -1
+    hi = -1
+    b = 0
+    while b < BN {
+        if BX[b] == tx {
+            if BZ[b] == tz {
+                if BY[b] > hi {
+                    hi = BY[b]
+                    k = b
+                }
+            }
+        }
+        b = b + 1
+    }
+    if k < 0 {
+        return 0
+    }
+    BN = BN - 1
+    BX[k] = BX[BN]
+    BY[k] = BY[BN]
+    BZ[k] = BZ[BN]
+    BT[k] = BT[BN]
+    return 1
+}
+
+// 初始城区：阶梯主塔 + 环形 8 座副塔 + 两段外墙
+fn seedCity() {
+    gx = -3
+    while gx <= 3 {
+        gz = -3
+        while gz <= 3 {
+            hgt = 9 - gx - gz
+            if gx < 0 {
+                hgt = 9 + gx - gz
+            }
+            if hgt > 9 {
+                hgt = 9
+            }
+            if hgt < 2 {
+                hgt = 2
+            }
+            yy = 0
+            while yy < hgt {
+                tp = 3
+                if yy == hgt - 1 {
+                    tp = 2
+                }
+                addBlock(gx yy gz tp)
+                yy = yy + 1
+            }
+            gz = gz + 1
+        }
+        gx = gx + 1
+    }
+    // 环形副塔：45 度一步，各自 2x2 见方
+    ring = 0
+    while ring < 8 {
+        step = ring * 0.7853981
+        scPx = int(sin(step) * 13.0)
+        scPz = int(cos(step) * 13.0)
+        scHh = 3 + (ring % 3) * 2
+        scDx = 0
+        while scDx < 2 {
+            scDz = 0
+            while scDz < 2 {
+                scYy = 0
+                while scYy < scHh {
+                    scTp = 1
+                    if ring % 2 == 0 {
+                        scTp = 3
+                    }
+                    if scYy == scHh - 1 {
+                        scTp = 2
+                    }
+                    addBlock(scPx + scDx scYy scPz + scDz scTp)
+                    scYy = scYy + 1
+                }
+                scDz = scDz + 1
+            }
+            scDx = scDx + 1
+        }
+        ring = ring + 1
+    }
+    // 远景天际线：雾里的剪影。没有这一层，地平线就是一条空荡荡的直线，
+    // 画面怎么调都像"技术演示"而不是一座城市。
+    sk = 0
+    while sk < 18 {
+        skA = sk * 0.3491
+        skR = 34.0 + (sk % 5) * 8.0
+        skX = int(sin(skA) * skR)
+        skZ = int(cos(skA) * skR)
+        skH = 5 + (sk * 7 + sk % 4) % 12
+        skY = 0
+        while skY < skH {
+            skTp = 3
+            if sk % 3 == 0 {
+                skTp = 1
+            }
+            if skY == skH - 1 {
+                skTp = 2
+            }
+            addBlock(skX skY skZ skTp)
+            if sk % 2 == 0 {
+                addBlock(skX + 1 skY skZ skTp)
+            }
+            skY = skY + 1
+        }
+        sk = sk + 1
+    }
+    // 外墙两段
+    wx = -20
+    while wx <= 20 {
+        if wx < -7 {
+            addBlock(wx 0 20 0)
+            addBlock(wx 1 20 0)
+        }
+        if wx > 7 {
+            addBlock(wx 0 20 0)
+            addBlock(wx 1 20 0)
+        }
+        wx = wx + 1
+    }
+}
+
+// ---------------------------------------------------------------- 相机 / 拾取
+
+fn updateCamera() {
+    cp = cos(camPitch)
+    sp = sin(camPitch)
+    eyeX = focusX + camDist * cp * sin(camYaw)
+    eyeY = focusY + camDist * sp
+    eyeZ = focusZ + camDist * cp * cos(camYaw)
+}
+
+fn updatePick() {
+    fx = focusX - eyeX
+    fy = focusY - eyeY
+    fz = focusZ - eyeZ
+    fl = sqrt(fx * fx + fy * fy + fz * fz)
+    if fl < 0.0001 {
+        fl = 1.0
+    }
+    fx = fx / fl
+    fy = fy / fl
+    fz = fz / fl
+    // 右向量与运行时 look_at 同约定：right = (fz, 0, -fx)
+    rl = sqrt(fz * fz + fx * fx)
+    if rl < 0.0001 {
+        rl = 1.0
+    }
+    rx = fz / rl
+    rz = -fx / rl
+    // up = forward × right
+    ux = fy * rz
+    uy = fz * rx - fx * rz
+    uz = -fy * rx
+    // 鼠标像素 -> NDC（客户区尺寸 CW/CH，与交换链同比例）
+    ndcX = (win32.mouseX() * 1.0 / CW) * 2.0 - 1.0
+    ndcY = 1.0 - (win32.mouseY() * 1.0 / CH) * 2.0
+    a = 31.0 * 3.14159265 / 180.0
+    tanHalf = sin(a) / cos(a)
+    // 投影用的是交换链宽高比
+    aspect = W * 1.0 / H
+    sx = ndcX * tanHalf * aspect
+    sy = ndcY * tanHalf
+    dx = fx + rx * sx + ux * sy
+    dy = fy + uy * sy
+    dz = fz + rz * sx + uz * sy
+    dl = sqrt(dx * dx + dy * dy + dz * dz)
+    if dl < 0.0001 {
+        dl = 1.0
+    }
+    dx = dx / dl
+    dy = dy / dl
+    dz = dz / dl
+    hitOk = 0  // clc:global-ok
+    if dy < -0.0005 {
+        tt = (0.0 - eyeY) / dy
+        pkHx = eyeX + dx * tt
+        pkHz = eyeZ + dz * tt
+        // 世界 -> tile：先偏移到正区间再截断，等价 floor 但不依赖负数取整行为
+        tx = int(pkHx + 20.5) - 20
+        tz = int(pkHz + 20.5) - 20
+        if tx >= -18 {
+            if tx <= 18 {
+                if tz >= -18 {
+                    if tz <= 18 {
+                        hitTileX = tx  // clc:global-ok
+                        hitTileZ = tz  // clc:global-ok
+                        hitTopY = topAt(tx tz)  // clc:global-ok
+                        hitOk = 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 一条窗户灯带：贴在方块的 +X（axis 0）或 +Z（axis 1）面上。
+// 自发光条是"这是座城市"最便宜的信号 —— 数量少也能立刻读出尺度。
+fn winBand(bx bz by axis sd) {
+    wbx = bx * 1.0
+    wbz = bz * 1.0
+    wby = by * 1.0 + 0.5
+    wbY0 = wby - 0.13
+    wbY1 = wby + 0.13
+    wbH = 0.30
+    wbO = 0.504
+    wbCol = ci(255 206 142)
+    wbE = 118
+    if sd % 3 == 0 {
+        wbCol = ci(146 228 255)
+        wbE = 132
+    }
+    if axis == 0 {
+        vert(wbx + wbO wbY0 wbz - wbH 1.0 0.0 0.0 0.0 0.0 wbCol wbE 255 1)
+        vert(wbx + wbO wbY0 wbz + wbH 1.0 0.0 0.0 1.0 0.0 wbCol wbE 255 1)
+        vert(wbx + wbO wbY1 wbz + wbH 1.0 0.0 0.0 1.0 1.0 wbCol wbE 255 1)
+        vert(wbx + wbO wbY0 wbz - wbH 1.0 0.0 0.0 0.0 0.0 wbCol wbE 255 1)
+        vert(wbx + wbO wbY1 wbz + wbH 1.0 0.0 0.0 1.0 1.0 wbCol wbE 255 1)
+        vert(wbx + wbO wbY1 wbz - wbH 1.0 0.0 0.0 0.0 1.0 wbCol wbE 255 1)
+    } else {
+        vert(wbx - wbH wbY0 wbz + wbO 0.0 0.0 1.0 0.0 0.0 wbCol wbE 255 1)
+        vert(wbx + wbH wbY0 wbz + wbO 0.0 0.0 1.0 1.0 0.0 wbCol wbE 255 1)
+        vert(wbx + wbH wbY1 wbz + wbO 0.0 0.0 1.0 1.0 1.0 wbCol wbE 255 1)
+        vert(wbx - wbH wbY0 wbz + wbO 0.0 0.0 1.0 0.0 0.0 wbCol wbE 255 1)
+        vert(wbx + wbH wbY1 wbz + wbO 0.0 0.0 1.0 1.0 1.0 wbCol wbE 255 1)
+        vert(wbx - wbH wbY1 wbz + wbO 0.0 0.0 1.0 0.0 1.0 wbCol wbE 255 1)
+    }
+}
+
+// ---------------------------------------------------------------- 三遍绘制
+
+fn buildWorld() {
+    flat(-200.0 -200.0 200.0 200.0 0.0 ci(72 86 102) 0 0)
+    // 灯柱杆：受光的暗金属，只有灯头自发光
+    wpT = 0
+    while wpT < 4 {
+        wpX = PYLX[wpT] * 1.0
+        wpZ = PYLZ[wpT] * 1.0
+        wpCy = 5.5 + wpT * 0.6
+        box5(wpX wpCy wpZ 0.17 5.5 0.17 ci(46 52 62) ci(30 34 42) 0 255 0)
+        wpT = wpT + 1
+    }
+    b = 0
+    while b < BN {
+        tp = BT[b]
+        tc = ci(126 138 150)
+        sc = ci(84 96 110)
+        if tp == 0 {
+            tc = ci(96 104 116)
+            sc = ci(62 70 82)
+        }
+        if tp == 1 {
+            tc = ci(186 128 86)
+            sc = ci(132 86 58)
+        }
+        if tp == 2 {
+            tc = ci(96 168 152)
+            sc = ci(58 110 102)
+        }
+        if tp == 3 {
+            tc = ci(150 164 180)
+            sc = ci(94 106 122)
+        }
+        cx = BX[b] * 1.0
+        cy = BY[b] * 1.0 + 0.5
+        cz = BZ[b] * 1.0
+        box5(cx cy cz 0.5 0.5 0.5 tc sc 0 255 0)
+        b = b + 1
+    }
+}
+
+// 霓虹灯布置：四条灯柱各一种颜色，做成腰环 + 竖管 + 地面十字。
+// emis=255 的顶点就是材质自发光面；SEED_GPU_EM=1 时 CUDA 把它们当面光源烘焙，
+// 光由材质本身产生，不再是人工聚类的点光源。
+fn buildNeon() {
+    nb = 0
+    while nb < 4 {
+        nx = PYLX[nb] * 1.0
+        nz = PYLZ[nb] * 1.0
+        nc = ci(0 240 255)
+        if nb == 1 {
+            nc = ci(255 40 158)
+        }
+        if nb == 2 {
+            nc = ci(255 206 74)
+        }
+        if nb == 3 {
+            nc = ci(158 96 255)
+        }
+        // 腰部霓虹方框：两条横管 + 两条纵管
+        box5(nx 2.6 nz 0.88 0.12 0.06 nc nc 255 255 1)
+        box5(nx 2.6 nz 0.06 0.12 0.88 nc nc 255 255 1)
+        // 竖向灯管：贴着柱面，给建筑立面染色
+        box5(nx 4.0 nz 0.12 1.35 0.12 nc nc 255 255 1)
+        // 地面霓虹十字：低位才能把光铺到地表
+        box5(nx 0.05 nz 1.5 0.03 0.05 nc nc 170 255 1)
+        box5(nx 0.05 nz 0.05 0.03 1.5 nc nc 170 255 1)
+        nb = nb + 1
+    }
+    // 塔基环形霓虹：四段短灯管围住主塔
+    tn = 0
+    while tn < 4 {
+        ta = tn * 1.5707963
+        tx = 0.0
+        tz = 0.0
+        if tn == 0 {
+            tx = 2.4
+        }
+        if tn == 1 {
+            tz = 2.4
+        }
+        if tn == 2 {
+            tx = -2.4
+        }
+        if tn == 3 {
+            tz = -2.4
+        }
+        box5(tx 0.9 tz 0.72 0.12 0.12 ci(74 255 210) ci(74 255 210) 255 255 1)
+        tn = tn + 1
+    }
+    return 1
+}
+
+fn buildEmissive() {
+    buildNeon()
+    eT = 0
+    while eT < 4 {
+        ePx = PYLX[eT] * 1.0
+        ePz = PYLZ[eT] * 1.0
+        eCy = 5.5 + eT * 0.6
+        // 灯头（杆在 buildWorld 里，是暗色实体）
+        eCy2 = eCy + 5.7
+        box5(ePx eCy2 ePz 0.26 0.26 0.26 ci(255 236 202) ci(255 196 132) 210 255 1)
+        eT = eT + 1
+    }
+    // 主塔顶信标
+    box5(0.0 9.2 0.0 0.42 0.42 0.42 ci(150 255 226) ci(96 226 200) 230 255 1)
+    // 窗户灯带：按方块坐标散列决定亮不亮，密度不均才像有人住
+    wb = 0
+    while wb < BN {
+        if BY[wb] > 0 {
+            ws = BX[wb] * 7 + BY[wb] * 13 + BZ[wb] * 5
+            if ws % 3 == 0 {
+                winBand(BX[wb] BZ[wb] BY[wb] 0 ws)
+            }
+            if ws % 4 == 0 {
+                winBand(BX[wb] BZ[wb] BY[wb] 1 ws)
+            }
+        }
+        wb = wb + 1
+    }
+}
+
+fn buildGhost() {
+    if hitOk == 0 {
+        return 0
+    }
+    gx0 = hitTileX * 1.0 - 0.5
+    gx1 = hitTileX * 1.0 + 0.5
+    gz0 = hitTileZ * 1.0 - 0.5
+    gz1 = hitTileZ * 1.0 + 0.5
+    flat(gx0 gz0 gx1 gz1 0.03 ci(130 250 214) 110 1)
+    cx = hitTileX * 1.0
+    cy = hitTopY * 1.0 + 0.5
+    cz = hitTileZ * 1.0
+    box5(cx cy cz 0.5 0.5 0.5 ci(150 244 222) ci(112 224 200) 80 76 1)
+    return 1
+}
+
+// 大气分级：全屏渐变染色 + 阶梯暗角（单层会有硬边，分层才像光学暗角）
+fn drawGrade() {
+    hudq(-1.0 -1.0 1.0 1.0 ci(54 92 132) 10)
+    gK = 0
+    while gK < 7 {
+        gY0 = 1.0 - gK * 0.085
+        gY1 = 1.0 - (gK + 1) * 0.085
+        gA = 24 - gK * 3
+        hudq(-1.0 gY1 1.0 gY0 ci(0 0 0) gA)
+        gK = gK + 1
+    }
+    gK = 0
+    while gK < 4 {
+        gY0 = -1.0 + gK * 0.075
+        gY1 = -1.0 + (gK + 1) * 0.075
+        gA = 30 - gK * 7
+        hudq(-1.0 gY0 1.0 gY1 ci(0 0 0) gA)
+        gK = gK + 1
+    }
+    hudq(-1.0 -1.0 -0.86 1.0 ci(0 0 0) 22)
+    hudq(-0.94 -1.0 -0.86 1.0 ci(0 0 0) 10)
+    hudq(0.86 -1.0 1.0 1.0 ci(0 0 0) 22)
+    hudq(0.86 -1.0 0.94 1.0 ci(0 0 0) 10)
+}
+
+fn drawHud() {
+    hMx = (win32.mouseX() * 1.0 / CW) * 2.0 - 1.0
+    hMy = 1.0 - (win32.mouseY() * 1.0 / CH) * 2.0
+    hAsp = W * 1.0 / H
+    // 准星：横竖两根细条
+    hCx = hMx
+    hCy = hMy
+    hHw = 0.018
+    hHh = 0.0018
+    bar(hCx hCy hHw hHh ci(150 255 226) 210)
+    hHw = 0.0018
+    hHh = 0.018 * hAsp
+    bar(hCx hCy hHw hHh ci(150 255 226) 210)
+    // 四角括号
+    hCol = ci(86 208 184)
+    hLn = 0.075
+    hTb = 0.010
+    hEd = 0.986
+    // 左上
+    hCx = -1.0 + hLn * 0.5
+    hCy = hEd
+    hHw = hLn * 0.5
+    hHh = hTb * 0.5
+    bar(hCx hCy hHw hHh hCol 150)
+    hCx = -hEd
+    hCy = hEd - hLn * 0.5
+    hHw = hTb * 0.5
+    hHh = hLn * 0.5
+    bar(hCx hCy hHw hHh hCol 150)
+    // 右上
+    hCx = 1.0 - hLn * 0.5
+    hCy = hEd
+    hHw = hLn * 0.5
+    hHh = hTb * 0.5
+    bar(hCx hCy hHw hHh hCol 150)
+    hCx = hEd
+    hCy = hEd - hLn * 0.5
+    hHw = hTb * 0.5
+    hHh = hLn * 0.5
+    bar(hCx hCy hHw hHh hCol 150)
+    // 左下
+    hCx = -1.0 + hLn * 0.5
+    hCy = -hEd
+    hHw = hLn * 0.5
+    hHh = hTb * 0.5
+    bar(hCx hCy hHw hHh hCol 150)
+    hCx = -hEd
+    hCy = -hEd + hLn * 0.5
+    hHw = hTb * 0.5
+    hHh = hLn * 0.5
+    bar(hCx hCy hHw hHh hCol 150)
+    // 右下
+    hCx = 1.0 - hLn * 0.5
+    hCy = -hEd
+    hHw = hLn * 0.5
+    hHh = hTb * 0.5
+    bar(hCx hCy hHw hHh hCol 150)
+    hCx = hEd
+    hCy = -hEd + hLn * 0.5
+    hHw = hTb * 0.5
+    hHh = hLn * 0.5
+    bar(hCx hCy hHw hHh hCol 150)
+
+    // 左下仪表面板
+    hPx0 = -0.985
+    hPx1 = -0.44
+    hPy0 = -0.985
+    hPy1 = -0.76
+    hudq(hPx0 hPy0 hPx1 hPy1 ci(10 26 32) 150)
+    hSx0 = hPx0
+    hSy0 = hPy1
+    hSx1 = hPx1
+    hSy1 = hPy1 + 0.008
+    hudq(hSx0 hSy0 hSx1 hSy1 ci(120 244 212) 190)
+    // 读数：方块数（大） / FPS（小）
+    num4(-0.952 -0.968 0.034 0.088 ci(150 255 228) 240 BN)
+    num4(-0.735 -0.968 0.020 0.046 ci(120 208 250) 220 fps)
+    // 悬停格坐标（两位）
+    hTx = hitTileX + 20
+    num2(-0.952 -0.872 0.038 0.078 ci(255 206 130) 225 hTx)
+    hTz = hitTileZ + 20
+    num2(-0.815 -0.872 0.038 0.078 ci(255 206 130) 225 hTz)
+
+    // 右侧垂直遥测条
+    hI = 0
+    while hI < 11 {
+        hBx = 0.955
+        hBy = -0.60 + hI * 0.055
+        hBh = 0.020
+        hLit = 44
+        if hI < 8 {
+            hLit = 150
+        }
+        hudq(hBx hBy hBx + 0.018 hBy + hBh ci(120 232 202) hLit)
+        hI = hI + 1
+    }
+    // 底部状态条
+    bx0 = -0.50
+    bx1 = 0.50
+    by0 = -0.995
+    by1 = -0.975
+    hudq(bx0 by0 bx1 by1 ci(60 150 136) 80)
+    hFill = BN * 1.0 / MAXB
+    if hFill > 1.0 {
+        hFill = 1.0
+    }
+    hFx0 = -0.50
+    hFx1 = -0.50 + 1.0 * hFill
+    hudq(hFx0 by0 hFx1 by1 ci(120 244 212) 170)
+}
+
+fn updateTitle() {
+    win32.setWindowTitle("ASHEN GRID  fps=" + str(fps) + "  blocks=" + str(BN) + "  res=" + str(W) + "x" + str(H))
+}
+
+// ---------------------------------------------------------------- 主循环
+
+gpu.init()
+gpu.res(W H)
+gpu.tex(0 ":2")
+gpu.tex(1 ":4")
+gpu.tex(2 ":3")
+// 雾色同时是天空的地平线色：太黑会让远景糊成一片虚空
+gpu.fog(0.10 0.135 0.185 20.0 135.0)
+gpu.grade(1.35 0.31 0.8)
+seedCity()
+
+while win32.pollEvents() {
+    now = win32.perfMillis()
+    animNow = now
+    if tickFix > 0 {
+        animNow = frameTick * tickFix
+        frameTick = frameTick + 1
+    }
+
+    if AUTO == 1 {
+        camYaw = camYaw + 0.0026
+        camPitch = 0.62 + sin(animNow / 5400.0) * 0.14
+        camDist = 33.0 + sin(animNow / 3400.0) * 5.0
+        // 自动施工：每 8 帧往上叠一块，绕主塔盘旋。
+        // frameN 每 500ms 清零一次，叠了几块取决于跑多快；A/B 出图时必须换成
+        // 只随帧数走的 animFrame，否则两次运行的楼群高度不同，图永远对不齐。
+        animFrame = animFrame + 1
+        if animFrame > 8 {
+            animFrame = 0
+        }
+        buildTick = frameN
+        if tickFix > 0 {
+            buildTick = animFrame
+        }
+        if buildTick == 8 {
+            auX = int(sin(animNow / 780.0) * 8.0)
+            auZ = int(cos(animNow / 940.0) * 8.0)
+            auH = topAt(auX auZ)
+            if auH < 10 {
+                addBlock(auX auH auZ 2)
+            }
+        }
+        // 自动演示时把施工目标当成悬停格，画面里才看得到 alpha 幽灵块
+        hitTileX = int(sin(animNow / 780.0) * 8.0)
+        hitTileZ = int(cos(animNow / 940.0) * 8.0)
+        hitTopY = topAt(hitTileX hitTileZ)
+        hitOk = 1
+    } else {
+        fwdX = sin(camYaw)
+        fwdZ = cos(camYaw)
+        rgtX = cos(camYaw)
+        rgtZ = -sin(camYaw)
+        if win32.isKeyDown(87) == 1 {
+            focusX = focusX - fwdX * 0.45
+            focusZ = focusZ - fwdZ * 0.45
+        }
+        if win32.isKeyDown(83) == 1 {
+            focusX = focusX + fwdX * 0.45
+            focusZ = focusZ + fwdZ * 0.45
+        }
+        if win32.isKeyDown(65) == 1 {
+            focusX = focusX - rgtX * 0.45
+            focusZ = focusZ - rgtZ * 0.45
+        }
+        if win32.isKeyDown(68) == 1 {
+            focusX = focusX + rgtX * 0.45
+            focusZ = focusZ + rgtZ * 0.45
+        }
+        if win32.isKeyDown(81) == 1 {
+            camDist = camDist + 0.7
+        }
+        if win32.isKeyDown(69) == 1 {
+            camDist = camDist - 0.7
+        }
+        if win32.isKeyDown(82) == 1 {
+            camYaw = 0.72
+            camPitch = 0.52
+            camDist = 28.0
+            focusX = 0.0
+            focusZ = 0.0
+        }
+        if win32.isKeyDown(49) == 1 {
+            curType = 0
+        }
+        if win32.isKeyDown(50) == 1 {
+            curType = 1
+        }
+        if win32.isKeyDown(51) == 1 {
+            curType = 2
+        }
+        if win32.isKeyDown(52) == 1 {
+            curType = 3
+        }
+        if camDist < 9.0 {
+            camDist = 9.0
+        }
+        if camDist > 95.0 {
+            camDist = 95.0
+        }
+        // 空格略过：放置/拆除用鼠标
+        l = win32.isMouseDown(0)
+        r = win32.isMouseDown(1)
+        if l == 1 {
+            if prevL == 0 {
+                if hitOk == 1 {
+                    if hitTopY < 12 {
+                        addBlock(hitTileX hitTopY hitTileZ curType)
+                    }
+                }
+            }
+        }
+        if r == 1 {
+            if prevR == 0 {
+                if hitOk == 1 {
+                    popAt(hitTileX hitTileZ)
+                }
+            }
+        }
+        prevL = l
+        prevR = r
+    }
+
+    updateCamera()
+    updatePick()
+
+    // ---- 第一遍：不透明世界
+    gpu.begin(0.026 0.034 0.048)
+    gpu.camera(eyeX eyeY eyeZ focusX focusY focusZ 50.0 0.12 320.0)
+    // 主光从右前方斜射：受光面朝着镜头，影子往左后方拉，既看得清体积又不逆光
+gpu.light(0.72 0.62 0.20 0.42 0.48 0.58)
+    gpu.bind(0)
+    VI = 0
+    NV = 0
+    buildWorld()
+    trisNow = NV / 3
+    gpu.mesh(VB, NV)
+
+    // ---- 第二遍：自发光
+    gpu.bind(1)
+    VI = 0
+    NV = 0
+    buildEmissive()
+    gpu.mesh(VB, NV)
+
+    // ---- 第三遍：alpha 层
+    gpu.bind(2)
+    gpu.blend(1)
+    VI = 0
+    NV = 0
+    buildGhost()
+    gpu.mesh(VB, NV)
+
+    // ---- 第四遍：大气分级（渐变纹理 + 低 alpha）
+    gpu.bind(2)
+    VI = 0
+    NV = 0
+    drawGrade()
+    gpu.mesh(VB, NV)
+
+    // ---- 第五遍：HUD
+    gpu.bind(1)
+    VI = 0
+    NV = 0
+    drawHud()
+    gpu.mesh(VB, NV)
+    gpu.blend(0)
+
+    gpu.end()
+
+    frameN = frameN + 1
+    if markMs == 0 {
+        markMs = now
+    }
+    if now - markMs >= 500 {
+        el = now - markMs
+        if el < 1 {
+            el = 1
+        }
+        fps = int(frameN * 1000 / el)
+        frameN = 0
+        markMs = now
+        updateTitle()
+    }
+}

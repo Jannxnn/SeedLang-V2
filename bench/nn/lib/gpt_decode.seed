@@ -1,0 +1,761 @@
+// gpt_decode.seed —— 实验 16：KV cache 增量解码、采样（温度/top-k/top-p/惩罚）与批量并行解码
+
+// ---------------- KV cache 增量解码 ----------------
+// 逐 token 前向：第 t 步只为新 token 算 q/k/v（每层每头），把 k/v 写进缓存，
+// 注意力只在缓存里的 t+1 个 key 上做 —— 因果由「只放过去」自然保证。
+// 缓存常驻显存（[GT,GDH] per 层 per 头）：scatter-add 写槽位、gather 取前缀，
+// 全程无主机往返。这里与整段前向的 logits 对拍，再用这条路径做采样生成
+// （贪心 / 温度 / top-k）。
+
+GC_KD = []
+GC_VD = []
+GC_INITED = 0
+
+fn gp_cache_init() {
+  if GC_INITED == 0 {
+    let i = 0
+    while i < GNB * GNH {
+      push(GC_KD 0.0)
+      push(GC_VD 0.0)
+      i = i + 1
+    }
+    GC_INITED = 1
+  }
+  let i = 0
+  while i < GNB * GNH {
+    let hk = toInt(GC_KD[i])
+    let hv = toInt(GC_VD[i])
+    if hk != 0 {
+      gpuTensorFree(hk)
+    }
+    if hv != 0 {
+      gpuTensorFree(hv)
+    }
+    GC_KD[i] = toFloat(gpuTensorFrom(zeros(GT * GDH)))
+    GC_VD[i] = toFloat(gpuTensorFrom(zeros(GT * GDH)))
+    i = i + 1
+  }
+}
+
+// 单步解码：返回该位置对词表的 logits [GV]（主机数组）
+fn gp_decode(tok: int t: int) {
+  ag_reset()
+  let freeme = []
+  // 直接在设备上取词向量行（tok*GD 起 GD 个），不再上传 one-hot
+  let th = gpuTensorGather(G_H[0] tok * GD GD)
+  push(freeme th)
+  let emb = ag_leaf(G_H[0])
+  let x = ag_leaf(th)
+
+  let blk = 0
+  while blk < GNB {
+    let base = 1 + blk * 12
+    let ln1 = ag_layernorm(x 1 GD)
+    let acc = -1
+    let hd = 0
+    while hd < GNH {
+      let b0 = base + hd * 4
+      let wq = ag_leaf(G_H[b0])
+      let wk = ag_leaf(G_H[b0 + 1])
+      let wv = ag_leaf(G_H[b0 + 2])
+      let wo = ag_leaf(G_H[b0 + 3])
+      let q = ag_matmul(ln1 wq 1 GD GDH)
+      let kn = ag_matmul(ln1 wk 1 GD GDH)
+      let vn = ag_matmul(ln1 wv 1 GD GDH)
+      let qr = q
+      let kr = kn
+      if GUSE_ROPE == 1 {
+        // 与整段前向同一套 RoPE：取位置 t 对应行的 cos/sin（裸 handle 需包成节点）
+        let ch = gpuTensorGather(ROPE_C (t * B) * GDH GDH)
+        let sh = gpuTensorGather(ROPE_S (t * B) * GDH GDH)
+        push(freeme ch)
+        push(freeme sh)
+        let coff = ag_leaf(ch)
+        let soff = ag_leaf(sh)
+        let rp = ag_leaf(ROPE_P)
+        let qs = ag_matmul(q rp 1 GDH GDH)
+        let ks = ag_matmul(kn rp 1 GDH GDH)
+        qr = ag_add(ag_mul(q coff GDH) ag_mul(qs soff GDH) GDH)
+        kr = ag_add(ag_mul(kn coff GDH) ag_mul(ks soff GDH) GDH)
+      }
+      let ci = blk * GNH + hd
+      gpuTensorScatterAdd(AG_H[kr] toInt(GC_KD[ci]) t * GDH GDH)
+      gpuTensorScatterAdd(AG_H[vn] toInt(GC_VD[ci]) t * GDH GDH)
+      let kpfx = gpuTensorGather(toInt(GC_KD[ci]) 0 (t + 1) * GDH)
+      let vpfx = gpuTensorGather(toInt(GC_VD[ci]) 0 (t + 1) * GDH)
+      push(freeme kpfx)
+      push(freeme vpfx)
+      let kt = ag_transpose(ag_leaf(kpfx) t + 1 GDH)
+      let sc = 1.0 / sqrt(toFloat(GDH))
+      let mm = ag_matmul(qr kt 1 GDH t + 1)
+      let ms = ag_scale(mm sc t + 1)
+      let pp = ag_softmax(ms 1 t + 1)
+      let o = ag_matmul(pp ag_leaf(vpfx) 1 t + 1 GDH)
+      let z = ag_matmul(o wo 1 GDH GD)
+      if acc < 0 {
+        acc = z
+      } else {
+        acc = ag_add(acc z 1 * GD)
+      }
+      hd = hd + 1
+    }
+    let r1 = ag_add(x acc 1 * GD)
+    let ln2 = ag_layernorm(r1 1 GD)
+    let w1 = ag_leaf(G_H[base + 8])
+    let b1 = ag_leaf(G_H[base + 9])
+    let w2 = ag_leaf(G_H[base + 10])
+    let b2 = ag_leaf(G_H[base + 11])
+    let f1 = ag_matmul(ln2 w1 1 GD GFF)
+    let f1b = ag_addcols(f1 b1 1 GFF)
+    let act = ag_relu(f1b GFF)
+    let f2 = ag_matmul(act w2 1 GFF GD)
+    let f2b = ag_addcols(f2 b2 1 GD)
+    x = ag_add(r1 f2b 1 * GD)
+    blk = blk + 1
+  }
+
+  let lnf = ag_layernorm(x 1 GD)
+  let bc = ag_leaf(G_H[GBC_I])
+  let lg = 0
+  if GUSE_TIE == 1 {
+    let eT = ag_transpose(emb GV GD)
+    lg = ag_matmul(lnf eT 1 GD GV)
+  } else {
+    let wc = ag_leaf(G_H[GWC_I])
+    lg = ag_matmul(lnf wc 1 GD GV)
+  }
+  let lgb = ag_addcols(lg bc 1 GV)
+  let out = gpuTensorTo(AG_H[lgb] GV)
+  ag_free_vals()
+  let i = 0
+  while i < len(freeme) {
+    gpuTensorFree(toInt(freeme[i]))
+    i = i + 1
+  }
+  return out
+}
+
+// 缓存解码（teacher forcing）与整段前向的 logits 最大差
+fn gp_kv_check() {
+  gp_batch(0)
+  ag_reset()
+  let lg = gp_forward()
+  let ref = gpuTensorTo(AG_H[lg] GBL * GV)
+  ag_free_vals()
+  gpuTensorFree(G_XOH)
+  gpuTensorFree(G_TYB)
+
+  gp_cache_init()
+  let maxd = 0.0
+  let t = 0
+  while t < GT {
+    let tok = toInt(GPX[t * GNSEQ])
+    let out = gp_decode(tok t)
+    let rr = (t * B) * GV
+    let j = 0
+    let stepmax = 0.0
+    while j < GV {
+      let d = out[j] - ref[rr + j]
+      if d < 0.0 {
+        d = -d
+      }
+      if d > stepmax {
+        stepmax = d
+      }
+      j = j + 1
+    }
+    if stepmax > maxd {
+      maxd = stepmax
+    }
+    t = t + 1
+  }
+  return maxd
+}
+
+// 自回归采样：temp<=0 或 topk==1 退化为贪心；topk<=0 用全词表；
+// 返回生成序列的 token id（便于数值断言）
+fn gp_gen_ids(seedTok: int temp: double topk: int topp: double pen: double) {
+  gp_cache_init()
+  let ids = []
+  let cur = seedTok
+  push(ids toFloat(cur))
+  let greedy = 0
+  if topk == 1 {
+    greedy = 1
+  }
+  if temp <= 0.000001 {
+    greedy = 1
+  }
+  let useTop = 0
+  if topk > 0 {
+    if topk < GV {
+      useTop = 1
+    }
+  }
+  let t = 0
+  while t < GT - 1 {
+    let out = gp_decode(cur t)
+    // 重复惩罚（CTRL 式）：已出现过的 token，正 logit 除以 pen、负 logit 乘以 pen
+    if pen > 1.0 {
+      let j0 = 0
+      while j0 < GV {
+        let seen = 0
+        let k0 = 0
+        while k0 < len(ids) {
+          if toInt(ids[k0]) == j0 {
+            seen = 1
+          }
+          k0 = k0 + 1
+        }
+        if seen == 1 {
+          if out[j0] > 0.0 {
+            out[j0] = out[j0] / pen
+          } else {
+            out[j0] = out[j0] * pen
+          }
+        }
+        j0 = j0 + 1
+      }
+    }
+    let best = 0
+    if greedy == 1 {
+      let bv = out[0]
+      let j = 1
+      while j < GV {
+        if out[j] > bv {
+          bv = out[j]
+          best = j
+        }
+        j = j + 1
+      }
+    } else {
+      let mx = out[0]
+      let j = 1
+      while j < GV {
+        if out[j] > mx {
+          mx = out[j]
+        }
+        j = j + 1
+      }
+      // top-k 阈值 = 第 k 大的 logit
+      let thr = -1000000000.0
+      if useTop == 1 {
+        let tmp = []
+        j = 0
+        while j < GV {
+          push(tmp out[j])
+          j = j + 1
+        }
+        let pick = 0
+        while pick < topk {
+          let bi = 0
+          let bv2 = -1000000000.0
+          j = 0
+          while j < GV {
+            if tmp[j] > bv2 {
+              bv2 = tmp[j]
+              bi = j
+            }
+            j = j + 1
+          }
+          tmp[bi] = -1000000000.0
+          thr = bv2
+          pick = pick + 1
+        }
+      }
+      // 温度缩放 + top-k 过滤
+      let w = []
+      let wsum = 0.0
+      j = 0
+      while j < GV {
+        let e = 0.0
+        if out[j] >= thr {
+          e = exp((out[j] - mx) / temp)
+        }
+        push(w e)
+        wsum = wsum + e
+        j = j + 1
+      }
+      // nucleus(top-p)：按权重从大到小累计，达到 topp 即截断
+      if topp < 1.0 {
+        let tmp2 = []
+        j = 0
+        while j < GV {
+          push(tmp2 w[j])
+          j = j + 1
+        }
+        let acc2 = 0.0
+        let cut = 0.0
+        let done = 0
+        let pick = 0
+        while pick < GV {
+          if done == 0 {
+            let bi = 0
+            let bv3 = -1.0
+            j = 0
+            while j < GV {
+              if tmp2[j] > bv3 {
+                bv3 = tmp2[j]
+                bi = j
+              }
+              j = j + 1
+            }
+            if bv3 <= 0.0 {
+              done = 1
+            } else {
+              tmp2[bi] = -1.0
+              acc2 = acc2 + bv3 / wsum
+              cut = bv3
+              if acc2 >= topp {
+                done = 1
+              }
+            }
+          }
+          pick = pick + 1
+        }
+        j = 0
+        while j < GV {
+          if w[j] * 1.0000001 < cut {
+            w[j] = 0.0
+          }
+          j = j + 1
+        }
+        wsum = 0.0
+        j = 0
+        while j < GV {
+          wsum = wsum + w[j]
+          j = j + 1
+        }
+      }
+      let r = rnd() * wsum
+      let acc = 0.0
+      let found = 0
+      j = 0
+      while j < GV {
+        if found == 0 {
+          acc = acc + w[j]
+          if r <= acc {
+            best = j
+            found = 1
+          }
+        }
+        j = j + 1
+      }
+    }
+    push(ids toFloat(best))
+    cur = best
+    t = t + 1
+  }
+  return ids
+}
+
+// 单行采样：从 src 的 GV 个 logits 里按 temp/topk/top-p/重复惩罚选一个 token
+fn gp_pick(src: [double] hist: [double] temp: double topk: int topp: double pen: double) {
+  let out = []
+  let j = 0
+  while j < GV {
+    push(out src[j])
+    j = j + 1
+  }
+  let greedy = 0
+  if topk == 1 {
+    greedy = 1
+  }
+  if temp <= 0.000001 {
+    greedy = 1
+  }
+  let useTop = 0
+  if topk > 0 {
+    if topk < GV {
+      useTop = 1
+    }
+  }
+  if pen > 1.0 {
+    let j0 = 0
+    while j0 < GV {
+      let seen = 0
+      let k0 = 0
+      while k0 < len(hist) {
+        if toInt(hist[k0]) == j0 {
+          seen = 1
+        }
+        k0 = k0 + 1
+      }
+      if seen == 1 {
+        if out[j0] > 0.0 {
+          out[j0] = out[j0] / pen
+        } else {
+          out[j0] = out[j0] * pen
+        }
+      }
+      j0 = j0 + 1
+    }
+  }
+  let best = 0
+  if greedy == 1 {
+    let bv = out[0]
+    let j = 1
+    while j < GV {
+      if out[j] > bv {
+        bv = out[j]
+        best = j
+      }
+      j = j + 1
+    }
+  } else {
+    let mx = out[0]
+    let j = 1
+    while j < GV {
+      if out[j] > mx {
+        mx = out[j]
+      }
+      j = j + 1
+    }
+    let thr = -1000000000.0
+    if useTop == 1 {
+      let tmp = []
+      j = 0
+      while j < GV {
+        push(tmp out[j])
+        j = j + 1
+      }
+      let pick = 0
+      while pick < topk {
+        let bi = 0
+        let bv2 = -1000000000.0
+        j = 0
+        while j < GV {
+          if tmp[j] > bv2 {
+            bv2 = tmp[j]
+            bi = j
+          }
+          j = j + 1
+        }
+        tmp[bi] = -1000000000.0
+        thr = bv2
+        pick = pick + 1
+      }
+    }
+    let w = []
+    let wsum = 0.0
+    j = 0
+    while j < GV {
+      let e = 0.0
+      if out[j] >= thr {
+        e = exp((out[j] - mx) / temp)
+      }
+      push(w e)
+      wsum = wsum + e
+      j = j + 1
+    }
+    if topp < 1.0 {
+      let tmp2 = []
+      j = 0
+      while j < GV {
+        push(tmp2 w[j])
+        j = j + 1
+      }
+      let acc2 = 0.0
+      let cut = 0.0
+      let done = 0
+      let pick = 0
+      while pick < GV {
+        if done == 0 {
+          let bi = 0
+          let bv3 = -1.0
+          j = 0
+          while j < GV {
+            if tmp2[j] > bv3 {
+              bv3 = tmp2[j]
+              bi = j
+            }
+            j = j + 1
+          }
+          if bv3 <= 0.0 {
+            done = 1
+          } else {
+            tmp2[bi] = -1.0
+            acc2 = acc2 + bv3 / wsum
+            cut = bv3
+            if acc2 >= topp {
+              done = 1
+            }
+          }
+        }
+        pick = pick + 1
+      }
+      j = 0
+      while j < GV {
+        if w[j] * 1.0000001 < cut {
+          w[j] = 0.0
+        }
+        j = j + 1
+      }
+      wsum = 0.0
+      j = 0
+      while j < GV {
+        wsum = wsum + w[j]
+        j = j + 1
+      }
+    }
+    let r = rnd() * wsum
+    let acc = 0.0
+    let found = 0
+    j = 0
+    while j < GV {
+      if found == 0 {
+        acc = acc + w[j]
+        if r <= acc {
+          best = j
+          found = 1
+        }
+      }
+      j = j + 1
+    }
+  }
+  return best
+}
+
+// ---------------- 批量并行解码：B 条序列同步推进 ----------------
+// 缓存按「位置主序」[t*B + s, GDH] 存放，第 t 步写入的 B 行连续；
+// 注意力在展平的 (t', s') 轴上做，用块对角因果 mask 隔离不同序列；
+// 每个解码步只需一次 logits 主机传输。
+GBMASK = 0
+GBMKOFF = []
+GB_KD = []
+GB_VD = []
+
+fn gp_batch_init() {
+  let all = []
+  let off = 0
+  let t = 0
+  while t < GT {
+    let mlen = (t + 1) * B
+    push(GBMKOFF off)
+    let s = 0
+    while s < B {
+      let r = 0
+      while r < mlen {
+        let v = -1000000000.0
+        if r % B == s {
+          v = 0.0
+        }
+        push(all v)
+        r = r + 1
+      }
+      s = s + 1
+    }
+    off = off + B * mlen
+    t = t + 1
+  }
+  if GBMASK != 0 {
+    gpuTensorFree(GBMASK)
+  }
+  GBMASK = gpuTensorFrom(all)
+}
+
+fn gp_batch_caches() {
+  let ci = 0
+  while ci < GNB * GNH {
+    if len(GB_KD) > ci {
+      gpuTensorFree(toInt(GB_KD[ci]))
+      gpuTensorFree(toInt(GB_VD[ci]))
+      GB_KD[ci] = gpuTensorFrom(zeros(GT * B * GDH))
+      GB_VD[ci] = gpuTensorFrom(zeros(GT * B * GDH))
+    } else {
+      push(GB_KD gpuTensorFrom(zeros(GT * B * GDH)))
+      push(GB_VD gpuTensorFrom(zeros(GT * B * GDH)))
+    }
+    ci = ci + 1
+  }
+}
+
+// 第 t 步：toks[B] 为本步 B 条序列的输入 token，返回 [B,GV] logits
+fn gp_decode_b(toks: [double] t: int) {
+  ag_reset()
+  let freeme = []
+  let tokh = []
+  let i = 0
+  while i < B * GV {
+    push(tokh 0.0)
+    i = i + 1
+  }
+  i = 0
+  while i < B {
+    tokh[i * GV + toInt(toks[i])] = 1.0
+    i = i + 1
+  }
+  let xh = gpuTensorFrom(tokh)
+  push(freeme xh)
+  let xin = ag_leaf(xh)
+  let emb = ag_leaf(G_H[0])
+  let x = ag_matmul(xin emb B GV GD)
+
+  let mlen = (t + 1) * B
+  let mkh = gpuTensorGather(GBMASK GBMKOFF[t] B * mlen)
+  push(freeme mkh)
+  let mk = ag_leaf(mkh)
+
+  let blk = 0
+  while blk < GNB {
+    let base = 1 + blk * 12
+    let ln1 = ag_layernorm(x B GD)
+    let acc = -1
+    let hd = 0
+    while hd < GNH {
+      let b0 = base + hd * 4
+      let wq = ag_leaf(G_H[b0])
+      let wk = ag_leaf(G_H[b0 + 1])
+      let wv = ag_leaf(G_H[b0 + 2])
+      let wo = ag_leaf(G_H[b0 + 3])
+      let q = ag_matmul(ln1 wq B GD GDH)
+      let kn = ag_matmul(ln1 wk B GD GDH)
+      let vn = ag_matmul(ln1 wv B GD GDH)
+      let qr = q
+      let kr = kn
+      if GUSE_ROPE == 1 {
+        let ch = gpuTensorGather(ROPE_C (t * B) * GDH GDH)
+        let sh = gpuTensorGather(ROPE_S (t * B) * GDH GDH)
+        push(freeme ch)
+        push(freeme sh)
+        let rc = ag_leaf(ch)
+        let rs = ag_leaf(sh)
+        let rp = ag_leaf(ROPE_P)
+        let qs = ag_matmul(q rp B GDH GDH)
+        let ks = ag_matmul(kn rp B GDH GDH)
+        qr = ag_add(ag_mulcols(q rc B GDH) ag_mulcols(qs rs B GDH) B * GDH)
+        kr = ag_add(ag_mulcols(kn rc B GDH) ag_mulcols(ks rs B GDH) B * GDH)
+      }
+      let ci = blk * GNH + hd
+      gpuTensorScatterAdd(AG_H[kr] toInt(GB_KD[ci]) t * B * GDH B * GDH)
+      gpuTensorScatterAdd(AG_H[vn] toInt(GB_VD[ci]) t * B * GDH B * GDH)
+      let kpfx = gpuTensorGather(toInt(GB_KD[ci]) 0 mlen * GDH)
+      let vpfx = gpuTensorGather(toInt(GB_VD[ci]) 0 mlen * GDH)
+      push(freeme kpfx)
+      push(freeme vpfx)
+      let kt = ag_transpose(ag_leaf(kpfx) mlen GDH)
+      let s = ag_matmul(qr kt B GDH mlen)
+      let ss = ag_scale(s 1.0 / sqrt(toFloat(GDH)) B * mlen)
+      let sm = ag_add(ss mk B * mlen)
+      let pp = ag_softmax(sm B mlen)
+      let o = ag_matmul(pp ag_leaf(vpfx) B mlen GDH)
+      let z = ag_matmul(o wo B GDH GD)
+      if acc < 0 {
+        acc = z
+      } else {
+        acc = ag_add(acc z B * GD)
+      }
+      hd = hd + 1
+    }
+    let r1 = ag_add(x acc B * GD)
+    let ln2 = ag_layernorm(r1 B GD)
+    let w1 = ag_leaf(G_H[base + 8])
+    let b1 = ag_leaf(G_H[base + 9])
+    let w2 = ag_leaf(G_H[base + 10])
+    let b2 = ag_leaf(G_H[base + 11])
+    let f1 = ag_matmul(ln2 w1 B GD GFF)
+    let f1b = ag_addcols(f1 b1 B GFF)
+    let act = ag_relu(f1b B * GFF)
+    let f2 = ag_matmul(act w2 B GFF GD)
+    let f2b = ag_addcols(f2 b2 B GD)
+    x = ag_add(r1 f2b B * GD)
+    blk = blk + 1
+  }
+  let lnf = ag_layernorm(x B GD)
+  let bc = ag_leaf(G_H[GBC_I])
+  let lg = 0
+  if GUSE_TIE == 1 {
+    let eT = ag_transpose(emb GV GD)
+    lg = ag_matmul(lnf eT B GD GV)
+  } else {
+    let wc = ag_leaf(G_H[GWC_I])
+    lg = ag_matmul(lnf wc B GD GV)
+  }
+  let lgb = ag_addcols(lg bc B GV)
+  let flat = gpuTensorTo(AG_H[lgb] B * GV)
+  ag_free_vals()
+  let f = 0
+  while f < len(freeme) {
+    gpuTensorFree(toInt(freeme[f]))
+    f = f + 1
+  }
+  return flat
+}
+
+// 同步生成 B 条序列，返回扁平 token id 表（长度 B*GT，行优先 s*GT+t）
+fn gp_gen_parallel(seeds: [double] temp: double topk: int topp: double pen: double steps: int) {
+  gp_batch_caches()
+  let flatH = []
+  let i = 0
+  while i < B * GT {
+    push(flatH 0.0)
+    i = i + 1
+  }
+  let cur = []
+  let s = 0
+  while s < B {
+    flatH[s * GT] = seeds[s]
+    push(cur seeds[s])
+    s = s + 1
+  }
+  let t = 0
+  while t < steps {
+    let flat = gp_decode_b(cur t)
+    s = 0
+    while s < B {
+      let row = []
+      let j = 0
+      while j < GV {
+        push(row flat[s * GV + j])
+        j = j + 1
+      }
+      let hrow = []
+      j = 0
+      while j <= t {
+        push(hrow flatH[s * GT + j])
+        j = j + 1
+      }
+      let best = gp_pick(row hrow temp topk topp pen)
+      flatH[s * GT + t + 1] = toFloat(best)
+      cur[s] = toFloat(best)
+      s = s + 1
+    }
+    t = t + 1
+  }
+  return flatH
+}
+
+// 批量生成：同一策略下连续抽 count 条，展示分布多样性
+fn gp_gen_batch(seedTok: int temp: double topk: int topp: double pen: double count: int) {
+  let i = 0
+  while i < count {
+    print("  sample " + toString(i + 1) + ": " + gp_ids_text(gp_gen_ids(seedTok temp topk topp pen)))
+    i = i + 1
+  }
+}
+
+// 解码吞吐：重复 reps 次贪心生成（每次 GT-1 步），返回每 token 毫秒
+fn gp_bench_decode(reps: int) {
+  let t0 = time()
+  let r = 0
+  while r < reps {
+    gp_gen_ids(0 0.0 1 1.0 1.0)
+    r = r + 1
+  }
+  let ms = time() - t0
+  return ms / toFloat(reps * (GT - 1))
+}
+
+fn gp_ids_text(ids: [double]) {
+  let s = ""
+  let i = 0
+  while i < len(ids) {
+    if i > 0 {
+      s = s + " "
+    }
+    s = s + VCH[toInt(ids[i])]
+    i = i + 1
+  }
+  return s
+}
+

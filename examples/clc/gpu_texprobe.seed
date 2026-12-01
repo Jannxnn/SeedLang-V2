@@ -1,0 +1,79 @@
+// ---------------------------------------------------------------------------
+// D3D12 纹理探针：把 CUDA 算出来的图当纹理采样回来
+//
+// 画面就是一个 NDC 直通的全屏四边形（flags=2，顶点着色器不乘 viewProj），
+// 交换链也设成和纹理同尺寸，所以「屏幕像素」和「纹素」是 1:1 对应的 ——
+// 这是能逐像素对账的前提。
+//
+// 两种模式：
+//   正常             走完整管线（ACES / gamma / bloom / 暗角 / 颗粒）
+//   SEED_GPU_TEXPROBE=1
+//                    纹理原样搬到 backbuffer，供 tools/texprobe-diff.py 对账
+//
+// 出图：
+//   node dist/cli.js examples/clc/gpu_texprobe.seed --compile-c \
+//     --subsystem windows -o scratch/gpu_texprobe.c
+//   SEED_RENDER_W=512 SEED_RENDER_H=512 \
+//   SEED_GPU_DUMP_BMP=scratch/texprobe_rt.bmp SEED_GPU_TEXPROBE=1 \
+//     scratch/gpu_texprobe.exe
+// ---------------------------------------------------------------------------
+
+W = 512
+H = 512
+
+// CUDA 那一侧的产物（tools/ppm2bmp.py 转出来的 BMP）
+TEXPATH = "scratch/cuda_tex.bmp"
+
+// 顶点缓冲：i32 定点，每顶点 12 个 int32
+// [0..2] 位置*256  [3..5] 法线*256  [6..7] UV*1024
+// [8] 颜色  [9] 材质位  [10] alpha  [11] 标志（2 = NDC 直通）
+VB = []
+VI = 0
+NV = 0
+
+// 顶点颜色的低字节是 R（C 侧 o->r = c & 0xFF），和高字节 alpha 的
+// 0xAARRGGBB 不是一套。0xFFRRGGBB 会超 int32 把数组升级成 I64，用等位负数。
+fn ci(r, g, b) {
+    return -16777216 + b * 65536 + g * 256 + r
+}
+
+fn vert(px, py, uu, vv) {
+    VB[VI] = int(px * 256.0)
+    VB[VI + 1] = int(py * 256.0)
+    VB[VI + 2] = 0
+    VB[VI + 3] = 0
+    VB[VI + 4] = 0
+    VB[VI + 5] = 256
+    VB[VI + 6] = int(uu * 1024.0)
+    VB[VI + 7] = int(vv * 1024.0)
+    VB[VI + 8] = ci(255, 255, 255)
+    VB[VI + 9] = 0
+    VB[VI + 10] = 255
+    VB[VI + 11] = 2
+    VI = VI + 12  // clc:global-ok
+    NV = NV + 1  // clc:global-ok
+}
+
+// uv.y = 0 是纹理顶行，屏幕上方是 NDC y = +1，所以上边配 uv 0。
+fn buildQuad() {
+    vert(-1.0, -1.0, 0.0, 1.0)
+    vert(1.0, -1.0, 1.0, 1.0)
+    vert(1.0, 1.0, 1.0, 0.0)
+    vert(-1.0, -1.0, 0.0, 1.0)
+    vert(1.0, 1.0, 1.0, 0.0)
+    vert(-1.0, 1.0, 0.0, 0.0)
+}
+
+gpu.init()
+gpu.res(W, H)
+gpu.tex(0, TEXPATH)
+
+while win32.pollEvents() {
+    gpu.begin(0.02, 0.02, 0.02)
+    gpu.bind(0)
+    VI = 0
+    NV = 0
+    buildQuad()
+    gpu.mesh(VB, NV)
+    gpu.end()
+}

@@ -1,0 +1,595 @@
+// lnn_attn.seed —— 因果注意力 Transformer block，以及 Hybrid（注意力主干 + 液态递归头）
+// 依赖 lnn_core.seed 中定义的 report()。
+// ---------------- 同任务对比：Transformer block（因果注意力） ----------------
+// 把 B 条序列 × L 步拼成 BL 行，注意力用块对角因果 mask（只能看同序列的过去）。
+// 结构：xWe(+PE) -> LN -> 2 头因果注意力 -> +x -> LN -> FFN -> +x -> CE
+
+TF_EPOCHS = 10
+BL = B * L
+TD = 16          // 模型维度
+TDH = 8          // 每头维度
+TFF = 32         // FFN 隐层
+TC = C           // 类别数
+TNP = 16         // 参数组数
+
+TF_H = []
+TF_SZ = []
+TF_SCALE = []
+TF_PID = []
+TF_M = []
+TF_V = []
+TF_PE = 0
+TF_MASK = 0
+TXB = 0
+TYB = 0
+
+fn tf_add(scale: double cnt: int) {
+  let hh = gpuTensorFrom(init_w(cnt scale))
+  let mm = gpuTensorFrom(zeros(cnt))
+  let vv = gpuTensorFrom(zeros(cnt))
+  push(TF_H hh)
+  push(TF_SZ cnt)
+  push(TF_SCALE scale)
+  push(TF_M mm)
+  push(TF_V vv)
+}
+
+fn tf_init() {
+  tf_add(0.3 IN * TD)     // 0 We
+  tf_add(0.0 TD)          // 1 We_b
+  let hd = 0
+  while hd < 2 {
+    tf_add(0.25 TD * TDH)
+    tf_add(0.25 TD * TDH)
+    tf_add(0.25 TD * TDH)
+    tf_add(0.25 TD * TDH)
+    hd = hd + 1
+  }
+  tf_add(0.25 TD * TFF)   // 10 W1
+  tf_add(0.0 TFF)         // 11 b1
+  tf_add(0.25 TFF * TD)   // 12 W2
+  tf_add(0.0 TD)          // 13 b2
+  tf_add(0.3 TD * TC)     // 14 Wc
+  tf_add(0.0 TC)          // 15 bc
+  let i = 0
+  while i < TNP {
+    push(TF_PID 0)
+    i = i + 1
+  }
+}
+
+fn tf_reset() {
+  let i = 0
+  while i < TNP {
+    gpuTensorFree(TF_H[i])
+    TF_H[i] = gpuTensorFrom(init_w(TF_SZ[i] TF_SCALE[i]))
+    gpuTensorFree(TF_M[i])
+    TF_M[i] = gpuTensorFrom(zeros(TF_SZ[i]))
+    gpuTensorFree(TF_V[i])
+    TF_V[i] = gpuTensorFrom(zeros(TF_SZ[i]))
+    i = i + 1
+  }
+}
+
+fn tf_make_consts() {  let pe = []
+  let i = 0
+  while i < BL {
+    let pos = toInt(i / B)
+    let j = 0
+    while j < TD {
+      let half = toInt(j / 2)
+      let freq = exp(-9.210340371976184 * 2.0 * toFloat(half) / toFloat(TD))
+      let ang = toFloat(pos) * freq
+      if j % 2 == 0 {
+        push(pe sin(ang))
+      } else {
+        push(pe cos(ang))
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  TF_PE = gpuTensorFrom(pe)
+
+  let mk = []
+  i = 0
+  while i < BL * BL {
+    let ri = toInt(i / BL)
+    let ci = i % BL
+    let ok = 0
+    if ri % B == ci % B {
+      if toInt(ci / B) <= toInt(ri / B) {
+        ok = 1
+      }
+    }
+    let val = -1000000000.0
+    if ok == 1 {
+      val = 0.0
+    }
+    push(mk val)
+    i = i + 1
+  }
+  TF_MASK = gpuTensorFrom(mk)
+}
+
+// 组装第 b 批：行序为 t*B+s（同序列的 L 步连续成块，便于块对角 mask）
+fn tf_batch(b: int) {
+  let xh = []
+  let yh = []
+  let t = 0
+  while t < L {
+    let s = 0
+    while s < B {
+      let idx = t * NSEQ + b * B + s
+      let j = 0
+      while j < IN {
+        push(xh DX[idx * IN + j])
+        j = j + 1
+      }
+      push(yh DY[idx])
+      s = s + 1
+    }
+    t = t + 1
+  }
+  TXB = gpuTensorFrom(xh)
+  TYB = gpuTensorFrom(yh)
+}
+
+fn tf_trunk(tx: int) {
+  let xin = ag_leaf(tx)
+  let we = ag_leaf(TF_H[0])
+  TF_PID[0] = we
+  let web = ag_leaf(TF_H[1])
+  TF_PID[1] = web
+  let x0 = ag_matmul(xin we BL IN TD)
+  let xb = ag_addcols(x0 web BL TD)
+  let pe = ag_leaf(TF_PE)
+  let x = ag_add(xb pe BL * TD)
+  let ln1 = ag_layernorm(x BL TD)
+
+  let hd = 0
+  let acc = -1
+  while hd < 2 {
+    let base = 2 + hd * 4
+    let wq = ag_leaf(TF_H[base])
+    let wk = ag_leaf(TF_H[base + 1])
+    let wv = ag_leaf(TF_H[base + 2])
+    let wo = ag_leaf(TF_H[base + 3])
+    TF_PID[base] = wq
+    TF_PID[base + 1] = wk
+    TF_PID[base + 2] = wv
+    TF_PID[base + 3] = wo
+    let q = ag_matmul(ln1 wq BL TD TDH)
+    let k = ag_matmul(ln1 wk BL TD TDH)
+    let v = ag_matmul(ln1 wv BL TD TDH)
+    let kt = ag_transpose(k BL TDH)
+    let s = ag_matmul(q kt BL TDH BL)
+    let sc = 1.0 / sqrt(toFloat(TDH))
+    let ss = ag_scale(s sc BL * BL)
+    let mk = ag_leaf(TF_MASK)
+    let sm = ag_add(ss mk BL * BL)
+    let pp = ag_softmax(sm BL BL)
+    let o = ag_matmul(pp v BL BL TDH)
+    let z = ag_matmul(o wo BL TDH TD)
+    if acc < 0 {
+      acc = z
+    } else {
+      acc = ag_add(acc z BL * TD)
+    }
+    hd = hd + 1
+  }
+
+  let r1 = ag_add(x acc BL * TD)
+  let ln2 = ag_layernorm(r1 BL TD)
+  let w1 = ag_leaf(TF_H[10])
+  let b1 = ag_leaf(TF_H[11])
+  let w2 = ag_leaf(TF_H[12])
+  let b2 = ag_leaf(TF_H[13])
+  TF_PID[10] = w1
+  TF_PID[11] = b1
+  TF_PID[12] = w2
+  TF_PID[13] = b2
+  let f1 = ag_matmul(ln2 w1 BL TD TFF)
+  let f1b = ag_addcols(f1 b1 BL TFF)
+  let act = ag_relu(f1b BL * TFF)
+  let f2 = ag_matmul(act w2 BL TFF TD)
+  let f2b = ag_addcols(f2 b2 BL TD)
+  return ag_add(r1 f2b BL * TD)
+}
+
+fn build_tf(hLoss: int) {
+  CE_W = 1.0
+  let out = tf_trunk(TXB)
+  let wc = ag_leaf(TF_H[14])
+  let bc = ag_leaf(TF_H[15])
+  TF_PID[14] = wc
+  TF_PID[15] = bc
+  let lg = ag_matmul(out wc BL TD TC)
+  let lgb = ag_addcols(lg bc BL TC)
+  ag_ce(lgb TYB hLoss BL TC 0)
+}
+
+fn tf_loss_only(hLoss: int) {
+  ag_reset()
+  build_tf(hLoss)
+  let l = gpuTensorTo(hLoss BL)
+  let s = 0.0
+  let i = 0
+  while i < len(l) {
+    s = s + l[i]
+    i = i + 1
+  }
+  if ACC_ON == 1 {
+    LAST_ACC = ce_accuracy()
+  }
+  ag_free_vals()
+  return s / toFloat(BL)
+}
+
+fn fd_tf(hLoss: int idx: int k: int) {
+  let old = TF_H[idx]
+  let host = gpuTensorTo(toInt(old) TF_SZ[idx])
+  let base = host[k]
+  host[k] = base + FD_EPS
+  let hp = gpuTensorFrom(host)
+  TF_H[idx] = hp
+  let lp = tf_loss_only(hLoss)
+  TF_H[idx] = old
+  gpuTensorFree(hp)
+  host[k] = base - FD_EPS
+  hp = gpuTensorFrom(host)
+  TF_H[idx] = hp
+  let lm = tf_loss_only(hLoss)
+  TF_H[idx] = old
+  gpuTensorFree(hp)
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn tf_grad_check(hLoss: int) {
+  ag_reset()
+  build_tf(hLoss)
+  ag_backward_all()
+  let d0 = gpuTensorTo(AG_GRAD[ag_rid(TF_PID 0)] IN * TD)
+  let d2 = gpuTensorTo(AG_GRAD[ag_rid(TF_PID 2)] TD * TDH)
+  let d10 = gpuTensorTo(AG_GRAD[ag_rid(TF_PID 10)] TD * TFF)
+  let d14 = gpuTensorTo(AG_GRAD[ag_rid(TF_PID 14)] TD * TC)
+  ag_free_grads()
+  ag_free_vals()
+
+  let fails = 0
+  let fd = 0.0
+  fd = fd_tf(hLoss 0 3)
+  fails = fails + report("TF.We[3]" fd d0[3])
+  fd = fd_tf(hLoss 2 7)
+  fails = fails + report("TF.Wq[7]" fd d2[7])
+  fd = fd_tf(hLoss 10 11)
+  fails = fails + report("TF.W1[11]" fd d10[11])
+  fd = fd_tf(hLoss 14 9)
+  fails = fails + report("TF.Wc[9]" fd d14[9])
+  return fails
+}
+
+fn tf_step(b: int hLoss: int bc1: double bc2: double) {
+  tf_batch(b)
+  ag_reset()
+  build_tf(hLoss)
+  ag_backward_all()
+  let i = 0
+  while i < TNP {
+    let pid = ag_rid(TF_PID i)
+    let gg = AG_GRAD[pid]
+    if gg != 0.0 {
+      gpuTensorAdamW(TF_H[i] gg TF_M[i] TF_V[i] TF_SZ[i] LR B1 B2 EPS WD bc1 bc2)
+    }
+    i = i + 1
+  }
+  ag_free_grads()
+  ag_free_vals()
+  gpuTensorFree(TXB)
+  gpuTensorFree(TYB)
+}
+
+fn tf_train() {
+  let hLoss = gpuTensorFrom(zeros(BL))
+  let b1p = 1.0
+  let b2p = 1.0
+  let last = 0.0
+  let ep = 0
+  lr_reset()
+  while ep < TF_EPOCHS {
+    lr_epoch(ep TF_EPOCHS)
+    let b = 0
+    let lsum = 0.0
+    while b < NTRAIN {
+      b1p = b1p * B1
+      b2p = b2p * B2
+      tf_step(b hLoss 1.0 - b1p 1.0 - b2p)
+      let lv = gpuTensorTo(hLoss BL)
+      let s = 0.0
+      let i = 0
+      while i < BL {
+        s = s + lv[i]
+        i = i + 1
+      }
+      lsum = lsum + s / toFloat(BL)
+      b = b + 1
+    }
+    last = lsum / toFloat(NTRAIN)
+    if ep == 0 or ep == TF_EPOCHS - 1 {
+      print("tf epoch " + toString(ep + 1) + "  loss " + toString(round(last * 1000000.0) / 1000000.0))
+    }
+    gpu_err_check("tf")
+    ep = ep + 1
+  }
+  let vloss = 0.0
+  let vacc = 0.0
+  let vb = NTRAIN
+  val_step_reset()
+  ACC_ON = 1
+  while vb < BATCHES {
+    tf_batch(vb)
+    vloss = vloss + tf_loss_only(hLoss)
+    vacc = vacc + LAST_ACC
+    val_step_add()
+    gpuTensorFree(TXB)
+    gpuTensorFree(TYB)
+    vb = vb + 1
+  }
+  ACC_ON = 0
+  print("tf val loss " + toString(round((vloss / toFloat(NVAL)) * 1000000.0) / 1000000.0) +
+        "  acc " + toString(round((vacc / toFloat(NVAL)) * 10000.0) / 10000.0) + step_acc_line())
+  gpuTensorFree(hLoss)
+  return last
+}
+
+fn tf_free() {
+  let i = 0
+  while i < TNP {
+    gpuTensorFree(TF_H[i])
+    gpuTensorFree(TF_M[i])
+    gpuTensorFree(TF_V[i])
+    i = i + 1
+  }
+  gpuTensorFree(TF_PE)
+  gpuTensorFree(TF_MASK)
+}
+
+// ---------------- Hybrid：注意力主干 + 液态递归头 ----------------
+// 主干照旧逐位置做因果注意力（无自己 CE），把 [BL, TD] 按时间步切成 [B, TD]，
+// 再送进 CfC 细胞做递归，最后每步分类。梯度经 scatter-add 传回主干。
+
+HY_EPOCHS = 10
+HYP = 8
+
+HYH = []
+HYSZ = []
+HYPID = []
+HYM = []
+HYV = []
+
+fn hy_add(scale: double cnt: int) {
+  let hh = gpuTensorFrom(init_w(cnt scale))
+  let mm = gpuTensorFrom(zeros(cnt))
+  let vv = gpuTensorFrom(zeros(cnt))
+  push(HYH hh)
+  push(HYSZ cnt)
+  push(HYM mm)
+  push(HYV vv)
+}
+
+fn hy_init() {
+  hy_add(0.3 TD * H)   // 0 Fx
+  hy_add(0.3 H * H)    // 1 Fh
+  hy_add(0.0 H)        // 2 bf
+  hy_add(0.3 TD * H)   // 3 Gx
+  hy_add(0.3 H * H)    // 4 Gh
+  hy_add(0.0 H)        // 5 bg
+  hy_add(0.3 H * C)    // 6 Wc
+  hy_add(0.0 C)        // 7 bc
+  let i = 0
+  while i < HYP {
+    push(HYPID 0)
+    i = i + 1
+  }
+}
+
+fn build_hybrid(hLoss: int) {
+  CE_W = 1.0 / toFloat(L)
+  let trunk = tf_trunk(TXB)
+  let fx = ag_leaf(HYH[0])
+  HYPID[0] = fx
+  let fh = ag_leaf(HYH[1])
+  HYPID[1] = fh
+  let bf = ag_leaf(HYH[2])
+  HYPID[2] = bf
+  let gx = ag_leaf(HYH[3])
+  HYPID[3] = gx
+  let gh = ag_leaf(HYH[4])
+  HYPID[4] = gh
+  let bg = ag_leaf(HYH[5])
+  HYPID[5] = bg
+  let wc = ag_leaf(HYH[6])
+  HYPID[6] = wc
+  let bc = ag_leaf(HYH[7])
+  HYPID[7] = bc
+  let ones = ag_leaf(H_ONES)
+  let prev = ag_leaf(H_H0)
+  let negOne = -1.0
+  let t = 0
+  while t < L {
+    let xg = ag_gather(trunk t * B * TD B * TD BL * TD)
+    let f1 = ag_matmul(xg fx B TD H)
+    let f2 = ag_matmul(prev fh B H H)
+    let fs = ag_add(f1 f2 B * H)
+    let fb = ag_addcols(fs bf B H)
+    let aa = ag_sigmoid(fb B * H)
+    let g1 = ag_matmul(xg gx B TD H)
+    let g2 = ag_matmul(prev gh B H H)
+    let gs = ag_add(g1 g2 B * H)
+    let gb = ag_addcols(gs bg B H)
+    let cand = ag_tanh(gb B * H)
+    let na = ag_scale(aa negOne B * H)
+    let oma = ag_add(na ones B * H)
+    let left = ag_mul(oma cand B * H)
+    let right = ag_mul(aa prev B * H)
+    let h = ag_add(left right B * H)
+    let lg = ag_matmul(h wc B H C)
+    let lgb = ag_addcols(lg bc B C)
+    ag_ce(lgb TYB hLoss B C t * B)
+    prev = h
+    t = t + 1
+  }
+}
+
+fn hy_loss_only(hLoss: int) {
+  ag_reset()
+  build_hybrid(hLoss)
+  let l = gpuTensorTo(hLoss BL)
+  let s = 0.0
+  let i = 0
+  while i < len(l) {
+    s = s + l[i]
+    i = i + 1
+  }
+  if ACC_ON == 1 {
+    LAST_ACC = ce_accuracy()
+  }
+  ag_free_vals()
+  return s / toFloat(BL)
+}
+
+fn fd_hy(hLoss: int idx: int k: int) {
+  let old = HYH[idx]
+  let host = gpuTensorTo(toInt(old) HYSZ[idx])
+  let base = host[k]
+  host[k] = base + FD_EPS
+  let hp = gpuTensorFrom(host)
+  HYH[idx] = hp
+  let lp = hy_loss_only(hLoss)
+  HYH[idx] = old
+  gpuTensorFree(hp)
+  host[k] = base - FD_EPS
+  hp = gpuTensorFrom(host)
+  HYH[idx] = hp
+  let lm = hy_loss_only(hLoss)
+  HYH[idx] = old
+  gpuTensorFree(hp)
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn hy_grad_check(hLoss: int) {
+  ag_reset()
+  build_hybrid(hLoss)
+  ag_backward_all()
+  let d0 = gpuTensorTo(AG_GRAD[ag_rid(HYPID 0)] TD * H)
+  let d4 = gpuTensorTo(AG_GRAD[ag_rid(HYPID 4)] H * H)
+  let d6 = gpuTensorTo(AG_GRAD[ag_rid(HYPID 6)] H * C)
+  let d10 = gpuTensorTo(AG_GRAD[ag_rid(TF_PID 2)] TD * TDH)
+  ag_free_grads()
+  ag_free_vals()
+
+  let fails = 0
+  let fd = 0.0
+  fd = fd_hy(hLoss 0 3)
+  fails = fails + report("HY.Fx[3]" fd d0[3])
+  fd = fd_hy(hLoss 4 23)
+  fails = fails + report("HY.Gh[23]" fd d4[23])
+  fd = fd_hy(hLoss 6 9)
+  fails = fails + report("HY.Wc[9]" fd d6[9])
+  fd = fd_tf(hLoss 2 7)
+  fails = fails + report("HY.trunkWq[7]" fd d10[7])
+  return fails
+}
+
+fn hy_step(b: int hLoss: int bc1: double bc2: double) {
+  tf_batch(b)
+  ag_reset()
+  build_hybrid(hLoss)
+  ag_backward_all()
+  let i = 0
+  while i < TNP {
+    let pid = ag_rid(TF_PID i)
+    let gg = AG_GRAD[pid]
+    if gg != 0.0 {
+      gpuTensorAdamW(TF_H[i] gg TF_M[i] TF_V[i] TF_SZ[i] LR B1 B2 EPS WD bc1 bc2)
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < HYP {
+    let pid = ag_rid(HYPID i)
+    let gg = AG_GRAD[pid]
+    if gg != 0.0 {
+      gpuTensorAdamW(HYH[i] gg HYM[i] HYV[i] HYSZ[i] LR B1 B2 EPS WD bc1 bc2)
+    }
+    i = i + 1
+  }
+  ag_free_grads()
+  ag_free_vals()
+  gpuTensorFree(TXB)
+  gpuTensorFree(TYB)
+}
+
+fn hy_train() {
+  let hLoss = gpuTensorFrom(zeros(BL))
+  let b1p = 1.0
+  let b2p = 1.0
+  let last = 0.0
+  let ep = 0
+  lr_reset()
+  while ep < HY_EPOCHS {
+    lr_epoch(ep HY_EPOCHS)
+    let b = 0
+    let lsum = 0.0
+    while b < NTRAIN {
+      b1p = b1p * B1
+      b2p = b2p * B2
+      hy_step(b hLoss 1.0 - b1p 1.0 - b2p)
+      let lv = gpuTensorTo(hLoss BL)
+      let s = 0.0
+      let i = 0
+      while i < BL {
+        s = s + lv[i]
+        i = i + 1
+      }
+      lsum = lsum + s / toFloat(BL)
+      b = b + 1
+    }
+    last = lsum / toFloat(NTRAIN)
+    if ep == 0 or ep == HY_EPOCHS - 1 {
+      print("hy epoch " + toString(ep + 1) + "  loss " + toString(round(last * 1000000.0) / 1000000.0))
+    }
+    gpu_err_check("hy")
+    ep = ep + 1
+  }
+  let vloss = 0.0
+  let vacc = 0.0
+  let vb = NTRAIN
+  val_step_reset()
+  ACC_ON = 1
+  while vb < BATCHES {
+    tf_batch(vb)
+    vloss = vloss + hy_loss_only(hLoss)
+    vacc = vacc + LAST_ACC
+    val_step_add()
+    gpuTensorFree(TXB)
+    gpuTensorFree(TYB)
+    vb = vb + 1
+  }
+  ACC_ON = 0
+  print("hy val loss " + toString(round((vloss / toFloat(NVAL)) * 1000000.0) / 1000000.0) +
+        "  acc " + toString(round((vacc / toFloat(NVAL)) * 10000.0) / 10000.0) + step_acc_line())
+  gpuTensorFree(hLoss)
+  return last
+}
+
+fn hy_free() {
+  let i = 0
+  while i < HYP {
+    gpuTensorFree(HYH[i])
+    gpuTensorFree(HYM[i])
+    gpuTensorFree(HYV[i])
+    i = i + 1
+  }
+}
+

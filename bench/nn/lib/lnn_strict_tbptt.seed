@@ -1,0 +1,750 @@
+// lnn_strict_tbptt.seed —— 严格 LTC（逐通道可学习 τ + 反转电位）与窗口 K=8 的截断 BPTT
+// 依赖 lnn_core.seed 中定义的 report() 与数据/常量。
+// ---------------- 严格 LTC：逐通道可学习 τ + 反转电位 ----------------
+// dh/dt = -(1/τ)⊙h + f⊙(A - h),  f = sigmoid(xWf + hUf + bf)
+// τ_j = exp(tauRaw_j) > 0（逐通道），A_j 为可学习反转电位；Euler 步进。
+
+TL_EPOCHS = 20
+TLP = 7
+
+TLH = []
+TLSZ = []
+TLPID = []
+TLM = []
+TLV = []
+
+fn tl_add(scale: double cnt: int) {
+  let hh = gpuTensorFrom(init_w(cnt scale))
+  let mm = gpuTensorFrom(zeros(cnt))
+  let vv = gpuTensorFrom(zeros(cnt))
+  push(TLH hh)
+  push(TLSZ cnt)
+  push(TLM mm)
+  push(TLV vv)
+}
+
+fn tl_init() {
+  tl_add(0.3 IN * H)   // 0 Wf
+  tl_add(0.3 H * H)    // 1 Uf
+  tl_add(0.0 H)        // 2 bf
+  tl_add(0.1 H)        // 3 tauRaw（τ=exp(tauRaw)）
+  tl_add(0.5 H)        // 4 A（必须非零，否则 h 恒为 0、除 A 外梯度全消失）
+  tl_add(0.3 H * C)    // 5 Wc
+  tl_add(0.0 C)        // 6 bc
+  let i = 0
+  while i < TLP {
+    push(TLPID 0)
+    i = i + 1
+  }
+}
+
+fn build_tltc(hLoss: int) {
+  CE_W = 1.0
+  let wf = ag_leaf(TLH[0])
+  TLPID[0] = wf
+  let uf = ag_leaf(TLH[1])
+  TLPID[1] = uf
+  let bf = ag_leaf(TLH[2])
+  TLPID[2] = bf
+  let tau = ag_leaf(TLH[3])
+  TLPID[3] = tau
+  let av = ag_leaf(TLH[4])
+  TLPID[4] = av
+  let wc = ag_leaf(TLH[5])
+  TLPID[5] = wc
+  let bc = ag_leaf(TLH[6])
+  TLPID[6] = bc
+
+  let negOne = -1.0
+  // 1/τ = exp(-tauRaw)，逐通道、整个序列共享
+  let ntr = ag_scale(tau negOne H)
+  let invTau = ag_exp(ntr H)
+
+  let prev = ag_leaf(H_H0)
+  let t = 0
+  while t < L {
+    let x = ag_leaf(ag_rid(HXT t))
+    let p1 = ag_matmul(x wf B IN H)
+    let p2 = ag_matmul(prev uf B H H)
+    let ps = ag_add(p1 p2 B * H)
+    let pb = ag_addcols(ps bf B H)
+    let ff = ag_sigmoid(pb B * H)
+    let nprev = ag_scale(prev negOne B * H)
+    let ah = ag_addcols(nprev av B H)
+    let drive = ag_mul(ff ah B * H)
+    let leak = ag_mulcols(prev invTau B H)
+    let nd = ag_sub(drive leak B * H)
+    let dts = ag_scale(nd DT_LTC B * H)
+    let h = ag_add(prev dts B * H)
+    let lg = ag_matmul(h wc B H C)
+    let lgb = ag_addcols(lg bc B C)
+    ag_ce(lgb ag_rid(HYT t) hLoss B C t * B)
+    prev = h
+    t = t + 1
+  }
+}
+
+fn tl_loss_only(hLoss: int) {
+  ag_reset()
+  build_tltc(hLoss)
+  let l = gpuTensorTo(hLoss L * B)
+  let s = 0.0
+  let i = 0
+  while i < len(l) {
+    s = s + l[i]
+    i = i + 1
+  }
+  if ACC_ON == 1 {
+    LAST_ACC = ce_accuracy()
+  }
+  ag_free_vals()
+  return s / toFloat(B)
+}
+
+fn fd_tl(hLoss: int idx: int k: int) {
+  let old = TLH[idx]
+  let host = gpuTensorTo(toInt(old) TLSZ[idx])
+  let base = host[k]
+  host[k] = base + FD_EPS
+  let hp = gpuTensorFrom(host)
+  TLH[idx] = hp
+  let lp = tl_loss_only(hLoss)
+  TLH[idx] = old
+  gpuTensorFree(hp)
+  host[k] = base - FD_EPS
+  hp = gpuTensorFrom(host)
+  TLH[idx] = hp
+  let lm = tl_loss_only(hLoss)
+  TLH[idx] = old
+  gpuTensorFree(hp)
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn tl_grad_check(hLoss: int) {
+  ag_reset()
+  build_tltc(hLoss)
+  ag_backward_all()
+  let d0 = gpuTensorTo(AG_GRAD[ag_rid(TLPID 0)] IN * H)
+  let d1 = gpuTensorTo(AG_GRAD[ag_rid(TLPID 1)] H * H)
+  let d3 = gpuTensorTo(AG_GRAD[ag_rid(TLPID 3)] H)
+  let d4 = gpuTensorTo(AG_GRAD[ag_rid(TLPID 4)] H)
+  let d5 = gpuTensorTo(AG_GRAD[ag_rid(TLPID 5)] H * C)
+  ag_free_grads()
+  ag_free_vals()
+
+  let fails = 0
+  let fd = 0.0
+  fd = fd_tl(hLoss 0 3)
+  fails = fails + report("TL.Wf[3]" fd d0[3])
+  fd = fd_tl(hLoss 1 9)
+  fails = fails + report("TL.Uf[9]" fd d1[9])
+  fd = fd_tl(hLoss 3 1)
+  fails = fails + report("TL.tau[1]" fd d3[1])
+  fd = fd_tl(hLoss 4 2)
+  fails = fails + report("TL.A[2]" fd d4[2])
+  fd = fd_tl(hLoss 5 9)
+  fails = fails + report("TL.Wc[9]" fd d5[9])
+  return fails
+}
+
+fn tl_step(hXall: int hYall: int b: int hLoss: int bc1: double bc2: double) {
+  gather_batch(hXall hYall b)
+  ag_reset()
+  build_tltc(hLoss)
+  ag_backward_all()
+  let i = 0
+  while i < TLP {
+    let pid = ag_rid(TLPID i)
+    let gg = AG_GRAD[pid]
+    if gg != 0.0 {
+      gpuTensorAdamW(TLH[i] gg TLM[i] TLV[i] TLSZ[i] LR B1 B2 EPS WD bc1 bc2)
+    }
+    i = i + 1
+  }
+  ag_free_grads()
+  ag_free_vals()
+  free_batch()
+}
+
+fn tl_train(hXall: int hYall: int) {
+  let hLoss = gpuTensorFrom(zeros(L * B))
+  let b1p = 1.0
+  let b2p = 1.0
+  let last = 0.0
+  let ep = 0
+  lr_reset()
+  while ep < TL_EPOCHS {
+    lr_epoch(ep TL_EPOCHS)
+    let b = 0
+    let lsum = 0.0
+    while b < NTRAIN {
+      b1p = b1p * B1
+      b2p = b2p * B2
+      tl_step(hXall hYall b hLoss 1.0 - b1p 1.0 - b2p)
+      let lv = gpuTensorTo(hLoss L * B)
+      let s = 0.0
+      let i = 0
+      while i < L * B {
+        s = s + lv[i]
+        i = i + 1
+      }
+      lsum = lsum + s / toFloat(L * B)
+      b = b + 1
+    }
+    last = lsum / toFloat(NTRAIN)
+    if ep == 0 or ep == TL_EPOCHS - 1 {
+      print("tltc epoch " + toString(ep + 1) + "  loss " + toString(round(last * 1000000.0) / 1000000.0))
+    }
+    gpu_err_check("tltc")
+    ep = ep + 1
+  }
+  let vloss = 0.0
+  let vacc = 0.0
+  let vb = NTRAIN
+  val_step_reset()
+  ACC_ON = 1
+  while vb < BATCHES {
+    gather_batch(hXall hYall vb)
+    vloss = vloss + tl_loss_only(hLoss)
+    vacc = vacc + LAST_ACC
+    val_step_add()
+    free_batch()
+    vb = vb + 1
+  }
+  ACC_ON = 0
+  print("tltc val loss " + toString(round((vloss / toFloat(NVAL)) * 1000000.0) / 1000000.0) +
+        "  acc " + toString(round((vacc / toFloat(NVAL)) * 10000.0) / 10000.0) + step_acc_line())
+  gpuTensorFree(hLoss)
+  return last
+}
+
+fn tl_free() {
+  let i = 0
+  while i < TLP {
+    gpuTensorFree(TLH[i])
+    gpuTensorFree(TLM[i])
+    gpuTensorFree(TLV[i])
+    i = i + 1
+  }
+}
+
+// ---------------- 截断 BPTT：L=64 长序列，窗口 K=8 ----------------
+// 每个窗口从「游离」的 carry 状态开始（切断跨窗口梯度），窗口内正常反传；
+// 窗口结束后把最后一步 h 复制成新的 carry。任务：t=0 给 cue，之后全是噪声，
+// 每一步都要输出类别 —— 需要把信息保持 64 步。
+
+TB_SEQ = 64
+TB_K = 8
+TB_N = 64          // 序列条数（4 批 × 16）
+TB_BAT = 4
+TB_EPOCHS = 6
+TB_NWMAX = 32      // 每 epoch 固定窗口数（等更新预算；默认覆盖 S=64 的全部窗口）
+TB_GBIAS = 0.0     // 误差门 bf 的初始化偏置：正值让 a=sigmoid(bf) 偏向保持状态
+TB_SLOW = 0        // 0=基线（默认）1=加性慢通道 2=衰减下界；1/2 均为已证伪的旧方案
+TBCS = 0           // 慢状态 carry 句柄（跨窗口）
+TBSLAST = 0        // 当前窗口最后一步的慢状态节点
+TBH = []
+TBSZ = []
+TBPID = []
+TBM = []
+TBV = []
+TBXS = []
+TBY = 0
+TBLAST = 0
+DLX = []
+DLY = []
+
+fn tb_add(scale: double cnt: int) {
+  let hh = gpuTensorFrom(init_w(cnt scale))
+  let mm = gpuTensorFrom(zeros(cnt))
+  let vv = gpuTensorFrom(zeros(cnt))
+  push(TBH hh)
+  push(TBSZ cnt)
+  push(TBM mm)
+  push(TBV vv)
+}
+
+// 带偏置参数（用于误差门 bf）：围绕 val 初始化
+fn tb_add_bias(val: double cnt: int) {
+  let hh = gpuTensorFrom(init_bias(cnt val 0.05))
+  let mm = gpuTensorFrom(zeros(cnt))
+  let vv = gpuTensorFrom(zeros(cnt))
+  push(TBH hh)
+  push(TBSZ cnt)
+  push(TBM mm)
+  push(TBV vv)
+}
+
+fn tb_init() {
+  tb_add(0.3 IN * H)
+  tb_add(0.3 H * H)
+  tb_add_bias(TB_GBIAS H)
+  tb_add(0.3 IN * H)
+  tb_add(0.3 H * H)
+  tb_add(0.0 H)
+  tb_add(0.3 H * C)
+  tb_add(0.0 C)
+  // 慢通道：逐通道可学习衰减 rho=sigmoid(rhoRaw) 与独立读出 Ws
+  if TB_SLOW == 1 {
+    tb_add_bias(2.0 H)
+    tb_add(0.3 H * C)
+  }
+  // 双时间尺度单一状态：只加逐通道衰减下界 rhoRaw，读出保持原样
+  if TB_SLOW == 2 {
+    tb_add_bias(2.0 H)
+  }
+  let np = CNP
+  if TB_SLOW == 1 {
+    np = np + 2
+  }
+  if TB_SLOW == 2 {
+    np = np + 1
+  }
+  let i = 0
+  while i < np {
+    push(TBPID 0)
+    i = i + 1
+  }
+}
+
+// 用已有 8 步数据拼出 TB_SEQ 步序列：t=0 取 cue，其余循环取噪声行，标签恒为 cue 类别。
+// 必须按 time-major 存（外层 t、内层 s），与 tb_load 的 idx=t*TB_N+row 一致；
+// 此前按 sequence-major 存会让标签退化成「只由 t 决定」，训练/评估都不是原任务。
+fn tb_build_data() {
+  DLX = []
+  DLY = []
+  let t = 0
+  while t < TB_SEQ {
+    let s = 0
+    while s < TB_N {
+      let src = s
+      if t > 0 {
+        src = ((t - 1) % 7 + 1) * NSEQ + s
+      }
+      let j = 0
+      while j < IN {
+        push(DLX DX[src * IN + j])
+        j = j + 1
+      }
+      push(DLY DY[s])
+      s = s + 1
+    }
+    t = t + 1
+  }
+}
+
+fn tb_load(b: int w: int) {
+  let k = 0
+  let yh = []
+  TBXS = []
+  while k < TB_K {
+    let t = w * TB_K + k
+    let xh = []
+    let s = 0
+    while s < B {
+      let idx = t * TB_N + b * B + s
+      let j = 0
+      while j < IN {
+        push(xh DLX[idx * IN + j])
+        j = j + 1
+      }
+      push(yh DLY[idx])
+      s = s + 1
+    }
+    push(TBXS gpuTensorFrom(xh))
+    k = k + 1
+  }
+  TBY = gpuTensorFrom(yh)
+}
+
+fn build_tb(hLoss: int carry: int) {
+  CE_W = 1.0 / toFloat(TB_K)
+  let fx = ag_leaf(TBH[0])
+  TBPID[0] = fx
+  let fh = ag_leaf(TBH[1])
+  TBPID[1] = fh
+  let bf = ag_leaf(TBH[2])
+  TBPID[2] = bf
+  let gx = ag_leaf(TBH[3])
+  TBPID[3] = gx
+  let gh = ag_leaf(TBH[4])
+  TBPID[4] = gh
+  let bg = ag_leaf(TBH[5])
+  TBPID[5] = bg
+  let wc = ag_leaf(TBH[6])
+  TBPID[6] = wc
+  let bc = ag_leaf(TBH[7])
+  TBPID[7] = bc
+  let rhoRaw = 0
+  let ws = 0
+  let rho = 0
+  let prevS = 0
+  if TB_SLOW != 0 {
+    rhoRaw = ag_leaf(TBH[8])
+    TBPID[8] = rhoRaw
+    rho = ag_sigmoid(rhoRaw H)
+  }
+  if TB_SLOW == 1 {
+    ws = ag_leaf(TBH[9])
+    TBPID[9] = ws
+    prevS = ag_leaf(TBCS)
+  }
+  let ones = ag_leaf(H_ONES)
+  let prev = ag_leaf(carry)
+  let negOne = -1.0
+  let k = 0
+  while k < TB_K {
+    let x = ag_leaf(TBXS[k])
+    let f1 = ag_matmul(x fx B IN H)
+    let f2 = ag_matmul(prev fh B H H)
+    let fs = ag_add(f1 f2 B * H)
+    let fb = ag_addcols(fs bf B H)
+    let aa = ag_sigmoid(fb B * H)
+    let g1 = ag_matmul(x gx B IN H)
+    let g2 = ag_matmul(prev gh B H H)
+    let gs = ag_add(g1 g2 B * H)
+    let gb = ag_addcols(gs bg B H)
+    let cand = ag_tanh(gb B * H)
+    let na = ag_scale(aa negOne B * H)
+    let oma = ag_add(na ones B * H)
+    let h = 0
+    if TB_SLOW == 2 {
+      // 双时间尺度单一状态：衰减 d = a + rho(1-a)，rho 逐通道可学习（保持下界）
+      let rp = ag_mulcols(oma rho B H)
+      let d = ag_add(aa rp B * H)
+      let nd = ag_scale(d negOne B * H)
+      let omd = ag_add(nd ones B * H)
+      let left = ag_mul(omd cand B * H)
+      let right = ag_mul(d prev B * H)
+      h = ag_add(left right B * H)
+    } else {
+      let left = ag_mul(oma cand B * H)
+      let right = ag_mul(aa prev B * H)
+      h = ag_add(left right B * H)
+    }
+    let lgb = ag_addcols(ag_matmul(h wc B H C) bc B C)
+    if TB_SLOW == 1 {
+      // s_t = rho ⊙ s_{t-1} + (1-rho) ⊙ h_t，rho 逐通道可学习
+      let sp1 = ag_mulcols(prevS rho B H)
+      let sp2 = ag_sub(h sp1 B * H)
+      let ss = ag_add(sp1 sp2 B * H)
+      let ls = ag_matmul(ss ws B H C)
+      let lo = ag_add(lgb ls B * C)
+      ag_ce(lo TBY hLoss B C k * B)
+      prevS = ss
+    } else {
+      ag_ce(lgb TBY hLoss B C k * B)
+    }
+    prev = h
+    k = k + 1
+  }
+  TBLAST = prev
+  if TB_SLOW == 1 {
+    TBSLAST = prevS
+  }
+}
+
+fn tb_step(hLoss: int carry: int bc1: double bc2: double) {
+  ag_reset()
+  build_tb(hLoss carry)
+  ag_backward_all()
+  let hNew = gpuTensorScale(AG_H[TBLAST] 1.0 B * H)
+  let sNew = 0
+  if TB_SLOW == 1 {
+    sNew = gpuTensorScale(AG_H[TBSLAST] 1.0 B * H)
+  }
+  // 先同步，确保复制完成后再让 ag_free_vals 释放旧值（避免异步释放竞争）
+  let sink = gpuTensorTo(hNew 1)
+  if TB_SLOW == 1 {
+    let sink2 = gpuTensorTo(sNew 1)
+  }
+  let i = 0
+  while i < len(TBH) {
+    let pid = ag_rid(TBPID i)
+    let gg = AG_GRAD[pid]
+    if gg != 0.0 {
+      gpuTensorAdamW(TBH[i] gg TBM[i] TBV[i] TBSZ[i] LR B1 B2 EPS WD bc1 bc2)
+    }
+    i = i + 1
+  }
+  ag_free_grads()
+  ag_free_vals()
+  gpuTensorFree(carry)
+  if TB_SLOW == 1 {
+    gpuTensorFree(TBCS)
+    TBCS = sNew
+  }
+  let k = 0
+  while k < len(TBXS) {
+    gpuTensorFree(TBXS[k])
+    k = k + 1
+  }
+  gpuTensorFree(TBY)
+  return hNew
+}
+
+fn tb_train() {
+  let hLoss = gpuTensorFrom(zeros(TB_K * B))
+  let b1p = 1.0
+  let b2p = 1.0
+  let last = 0.0
+  let ep = 0
+  lr_reset()
+  while ep < TB_EPOCHS {
+    lr_epoch(ep TB_EPOCHS)
+    let b = 0
+    let lsum = 0.0
+    let nb = 0
+    while b < TB_BAT {
+      let carry = gpuTensorFrom(zeros(B * H))
+      if TB_SLOW == 1 {
+        TBCS = gpuTensorFrom(zeros(B * H))
+      }
+      let nw = TB_SEQ / TB_K
+      let w = 0
+      // 固定每 epoch 的窗口数（按 epoch 轮转），使不同 S 的更新次数一致；
+      // S/K==TB_NWMAX 时与原 TBPTT 顺序完全相同。
+      while w < TB_NWMAX {
+        let wi = (ep * TB_NWMAX + w) % nw
+        tb_load(b wi)
+        b1p = b1p * B1
+        b2p = b2p * B2
+        carry = tb_step(hLoss carry 1.0 - b1p 1.0 - b2p)
+        let lv = gpuTensorTo(hLoss TB_K * B)
+        let s = 0.0
+        let i = 0
+        while i < TB_K * B {
+          s = s + lv[i]
+          i = i + 1
+        }
+        lsum = lsum + s / toFloat(TB_K * B)
+        nb = nb + 1
+        w = w + 1
+      }
+      gpuTensorFree(carry)
+      if TB_SLOW == 1 {
+        gpuTensorFree(TBCS)
+        TBCS = 0
+      }
+      b = b + 1
+    }
+    last = lsum / toFloat(nb)
+    if ep == 0 or ep == TB_EPOCHS - 1 {
+      print("tbptt epoch " + toString(ep + 1) + "  loss " + toString(round(last * 1000000.0) / 1000000.0))
+    }
+    gpu_err_check("tbptt")
+    ep = ep + 1
+  }
+  gpuTensorFree(hLoss)
+  return last
+}
+
+fn tb_free() {
+  let i = 0
+  while i < len(TBH) {
+    gpuTensorFree(TBH[i])
+    gpuTensorFree(TBM[i])
+    gpuTensorFree(TBV[i])
+    i = i + 1
+  }
+  TBH = []
+  TBSZ = []
+  TBPID = []
+  TBM = []
+  TBV = []
+}
+
+// ---------------- 长距离遗忘扫描 ----------------
+// 同一 cue 保持任务，序列长度 S 扫描；训练用窗口 K=8，评估用整段前向（不截断），
+// 打印 t=0 / S/4 / S/2 / 3S/4 / S-1 的逐时间步准确率。
+// 评估必须用「每步释放中间激活」的手写前向：走 ag tape 会把 S 步激活全留在显存，
+// S≥64 时超过 GPU 张量池（SL_GT_MAX=1024），后续步静默分配到 0 句柄，
+// 表现为准确率在 t≈48 突然掉到随机 —— 那是资源上限，不是模型遗忘。
+
+fn tb_eval_steps(seq: int) {
+  TB_K = seq
+  ACC_STEPS = seq
+  val_step_reset()
+  let yv = []
+  let b = 0
+  let rhoB = 0
+  if TB_SLOW != 0 {
+    rhoB = gpuTensorScale(TBH[8] 1.0 H)
+    gpuTensorSigmoid(rhoB H)
+  }
+  while b < TB_BAT {
+    tb_load(b 0)
+    yv = gpuTensorTo(TBY B)
+    let prev = gpuTensorFrom(zeros(B * H))
+    let prevS = 0
+    if TB_SLOW == 1 {
+      prevS = gpuTensorFrom(zeros(B * H))
+    }
+    let t = 0
+    while t < seq {
+      let x = TBXS[t]
+      let f1 = gpuTensorMatmul(x TBH[0] B IN H)
+      let f2 = gpuTensorMatmul(prev TBH[1] B H H)
+      let fs = gpuTensorAdd(f1 f2 B * H)
+      gpuTensorFree(f1)
+      gpuTensorFree(f2)
+      let fb = gpuTensorAddCols(fs TBH[2] B H)
+      gpuTensorFree(fs)
+      let aa = gpuTensorScale(fb 1.0 B * H)
+      gpuTensorFree(fb)
+      gpuTensorSigmoid(aa B * H)
+      let g1 = gpuTensorMatmul(x TBH[3] B IN H)
+      let g2 = gpuTensorMatmul(prev TBH[4] B H H)
+      let gs = gpuTensorAdd(g1 g2 B * H)
+      gpuTensorFree(g1)
+      gpuTensorFree(g2)
+      let gb2 = gpuTensorAddCols(gs TBH[5] B H)
+      gpuTensorFree(gs)
+      let cand = gpuTensorScale(gb2 1.0 B * H)
+      gpuTensorFree(gb2)
+      gpuTensorTanh(cand B * H)
+      let na = gpuTensorScale(aa -1.0 B * H)
+      let oma = gpuTensorAdd(na H_ONES B * H)
+      gpuTensorFree(na)
+      let left = 0
+      let right = 0
+      let h = 0
+      if TB_SLOW == 2 {
+        let rp = gpuTensorMulCols(oma rhoB B H)
+        let d = gpuTensorAdd(aa rp B * H)
+        gpuTensorFree(rp)
+        let nd = gpuTensorScale(d -1.0 B * H)
+        let omd = gpuTensorAdd(nd H_ONES B * H)
+        gpuTensorFree(nd)
+        left = gpuTensorMul(omd cand B * H)
+        gpuTensorFree(omd)
+        right = gpuTensorMul(d prev B * H)
+        h = gpuTensorAdd(left right B * H)
+        gpuTensorFree(d)
+        gpuTensorFree(oma)
+      } else {
+        left = gpuTensorMul(oma cand B * H)
+        right = gpuTensorMul(aa prev B * H)
+        h = gpuTensorAdd(left right B * H)
+        gpuTensorFree(oma)
+      }
+      gpuTensorFree(cand)
+      gpuTensorFree(aa)
+      gpuTensorFree(prev)
+      gpuTensorFree(left)
+      gpuTensorFree(right)
+      let lg = gpuTensorMatmul(h TBH[6] B H C)
+      let lgb = gpuTensorAddCols(lg TBH[7] B C)
+      gpuTensorFree(lg)
+      let lo = lgb
+      if TB_SLOW == 1 {
+        let q1 = gpuTensorMulCols(prevS rhoB B H)
+        let q2 = gpuTensorSub(h q1 B * H)
+        let ss = gpuTensorAdd(q1 q2 B * H)
+        gpuTensorFree(q1)
+        gpuTensorFree(q2)
+        gpuTensorFree(prevS)
+        let ls = gpuTensorMatmul(ss TBH[9] B H C)
+        let lx = gpuTensorAdd(lgb ls B * C)
+        gpuTensorFree(lgb)
+        gpuTensorFree(ls)
+        prevS = ss
+        lo = lx
+      }
+      let lv = gpuTensorTo(lo B * C)
+      gpuTensorFree(lo)
+      let i = 0
+      while i < B {
+        let best = 0
+        let bv = lv[i * C]
+        let j = 1
+        while j < C {
+          if lv[i * C + j] > bv {
+            bv = lv[i * C + j]
+            best = j
+          }
+          j = j + 1
+        }
+        if toInt(yv[i]) == best {
+          VAL_STEP_C[t] = VAL_STEP_C[t] + 1
+        }
+        VAL_STEP_T[t] = VAL_STEP_T[t] + 1
+        i = i + 1
+      }
+      prev = h
+      t = t + 1
+    }
+    gpuTensorFree(prev)
+    if TB_SLOW == 1 {
+      gpuTensorFree(prevS)
+    }
+    let k = 0
+    while k < len(TBXS) {
+      gpuTensorFree(TBXS[k])
+      k = k + 1
+    }
+    gpuTensorFree(TBY)
+    b = b + 1
+  }
+  if TB_SLOW == 1 {
+    gpuTensorFree(rhoB)
+  }
+}
+
+fn tb_forget_one(seq: int win: int gb: double) {
+  TB_GBIAS = gb
+  tb_init()
+  TB_SEQ = seq
+  TB_K = win
+  tb_build_data()
+  let t0 = time()
+  let last = tb_train()
+  let ms = time() - t0
+  tb_eval_steps(seq)
+  gpu_err_check("forget")
+  print("forget S=" + toString(seq) + " K=" + toString(win) + " gb=" + toString(gb) +
+        " slow=" + toString(TB_SLOW) +
+        "  loss " + toString(round(last * 1000000.0) / 1000000.0) +
+        "  time " + toString(round(ms * 100.0) / 100.0) + " ms" +
+        step_acc_line_frac(seq))
+  ACC_STEPS = L
+  tb_free()
+}
+
+fn tb_forget_sweep() {
+  tb_free()
+  TB_SLOW = 0
+  if SLOW_ON == 1 {
+    TB_SLOW = 1
+  }
+  if FLOOR_ON == 1 {
+    TB_SLOW = 2
+  }
+  if BASE_ON == 1 {
+    TB_SLOW = 0
+  }
+  // 压低评估方差：序列数 64→256（每步统计样本 4 倍），并补足预算，
+  // 每 epoch 固定 32 个窗口，S≤256 时每个 epoch 覆盖整段序列、各 S 更新次数相同。
+  // 这些全局量在扫描内调整，不影响此前已完成的主 TBPTT（S=64 / 4 批）。
+  TB_N = 256
+  TB_BAT = 16
+  // 等更新预算且完整覆盖：每 epoch 64 个窗口，S≤512 的任意 K 都至少走完整段序列
+  TB_NWMAX = 64
+  // K=8 扫描到 512 步；K=16 在长序列段对照，观察窗口长度对保持的影响
+  if SHORT_ON == 1 {
+    tb_forget_one(64 8 0.0)
+    tb_forget_one(128 8 0.0)
+  } else if S512_ON == 1 {
+    tb_forget_one(512 8 0.0)
+    tb_forget_one(512 16 0.0)
+  } else {
+    tb_forget_one(64 8 0.0)
+    tb_forget_one(128 8 0.0)
+    tb_forget_one(256 8 0.0)
+    tb_forget_one(512 8 0.0)
+    tb_forget_one(128 16 0.0)
+    tb_forget_one(256 16 0.0)
+    tb_forget_one(512 16 0.0)
+  }
+}
+

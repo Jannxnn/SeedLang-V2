@@ -221,7 +221,7 @@ fn updatePlayerBullets() {
             if dx * dx + dy * dy < (IR + 4) * (IR + 4) {
                 invAlive[ei] = 0
                 pbAlive[bi] = 0
-                score = score + 10 * (ROWS - invRow[ei] + 1)
+                score = score + 10 * (ROWS - invRow[ei] + 1)  // clc:global-ok
                 break
             }
             ei = ei + 1
@@ -425,11 +425,11 @@ fn resetAll() {
     playerX = 320
     playerY = 420
     lives = 3
-    score = 0
+    score = 0  // clc:global-ok
     invincible = 0
     pCooldown = 0
-    frameCount = 0
-    wave = 1
+    frameCount = 0  // clc:global-ok
+    wave = 1  // clc:global-ok
     gameOver = 0
     initWave()
 }

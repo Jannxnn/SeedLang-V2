@@ -1,0 +1,21 @@
+// gbat_grad_check.seed —— 头维度批处理路径的有限差分梯度对拍（临时校验用）
+//
+// 运行：node dist/cli.js bench/nn/gbat_grad_check.seed --compile-c --gpu
+
+import "./lib/lnn_core"
+import "./lib/gpt_lm"
+
+GBAT = 1
+GEPOCHS = 1
+
+gp_init()
+gp_make_consts()
+gp_build_data()
+gp_batch(0)
+let hLoss = gpuTensorFrom(zeros(GBL))
+let fails = gp_grad_check(hLoss)
+print("GBAT grad check failures = " + toString(fails))
+if fails > 0 {
+  exit(1)
+}
+print("GBAT GRAD CHECK PASS")

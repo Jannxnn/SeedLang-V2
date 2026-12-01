@@ -1,0 +1,46 @@
+// agent_browser_multistep.seed —— 多步 agent 循环 + 表单填写
+//
+// 运行：node tools/seed-browser-bridge.js examples/browser/agent_browser_multistep.seed
+//
+// 与单步版的区别：while 循环里「snapshot -> AI 决策 -> 执行动作」反复跑，
+// 直到模型给出 stop 或到达步数上限。本例目标是本地表单页，演示 fill / press / stop。
+// 目标（也是要填入的关键词）：
+GOAL = "SeedLang"
+
+MAX_STEPS = 8
+
+// 打开本地表单页（相对路径由宿主桥解析成 file:// URL）
+page = cap("browser.navigate", "examples/browser/pages/agent_form.html")
+print("opened: " + page.title)
+
+steps = 0
+done = 0
+
+while steps < MAX_STEPS {
+    snap = cap("browser.snapshot", 6000)
+
+    // AI 决策：把整个 DOM 摘要交给模型，拿到动作 JSON
+    text = cap("llm.chat", GOAL, jsonStringify(snap))
+    decision = jsonParse(text)
+    print("step " + steps + ": " + decision.action + " - " + decision.reason)
+
+    if decision.action == "stop" {
+        done = 1
+        break
+    }
+    if decision.action == "fill" {
+        cap("browser.fill", decision.selector, decision.value)
+    } else if decision.action == "press" {
+        cap("browser.press", decision.key)
+    } else if decision.action == "click" {
+        cap("browser.click", decision.selector)
+    }
+
+    steps = steps + 1
+}
+
+final = cap("browser.snapshot", 6000)
+print("done=" + done + " steps=" + steps)
+print("result: " + final.text)
+cap("browser.screenshot", "build/agent_multistep.png")
+cap("browser.close")

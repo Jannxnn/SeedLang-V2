@@ -1,0 +1,71 @@
+// M4a：用 Seed 的 extern "C" + struct 读取 D3D12 适配器信息（控制台子系统）。
+//
+// 生成 C：
+//   node dist/cli.js examples/clc/d3d12_info_seed.seed --compile-c
+// 与 shim 一起编译（MinGW，-I tools/clc 让 c_import 找到头文件）：
+//   gcc -O2 -I tools/clc <生成的>.c tools/clc/sl_d3d12_shim.c \
+//       -o d3d12_info.exe -ld3d12 -ldxgi -ldxguid
+//
+// 输出：适配器数量，随后每个适配器一行字段；最后一行是设备创建 HRESULT（0 = 成功）。
+c_import "sl_d3d12_shim.h"
+c_link "d3d12" "dxgi" "dxguid"
+
+struct D3D12AdapterInfo {
+  vendorId: u32
+  deviceId: u32
+  luidLow: u32
+  luidHigh: i32
+  isSoftware: i32
+  description: [u16; 128]
+}
+
+extern "C" {
+  fn sl_d3d12_adapter_count(): i32
+  fn sl_d3d12_adapter_info(index: i32 out: *void): i32
+  fn sl_d3d12_create_device(out: **void): i32
+}
+
+fn dump_adapters(): i32 {
+  let n: i32 = sl_d3d12_adapter_count()
+  if n < 0 {
+    print(n)
+    return 1
+  }
+  print(n)
+
+  let i: i32 = 0
+  while i < n {
+    let info: D3D12AdapterInfo = D3D12AdapterInfo { vendorId: 0 }
+    let status: i32 = sl_d3d12_adapter_info(i (&info as *void))
+    if status != 0 {
+      print(status)
+      return 2
+    }
+    print(info.vendorId)
+    print(info.deviceId)
+    print(info.luidLow)
+    print(info.luidHigh)
+    print(info.isSoftware)
+    print(info.description[0])
+    i = i + 1
+  }
+  return 0
+}
+
+fn device_probe(): i32 {
+  let dev: *void = null
+  let hr: i32 = sl_d3d12_create_device(&dev)
+  print(hr)
+  return 0
+}
+
+fn run(): i32 {
+  let rc: i32 = dump_adapters()
+  if rc != 0 {
+    return rc
+  }
+  return device_probe()
+}
+
+let result = run()
+print(result)

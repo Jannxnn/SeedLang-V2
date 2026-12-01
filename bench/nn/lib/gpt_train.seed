@@ -1,0 +1,907 @@
+// gpt_train.seed —— 实验 15：GPT 因果语言模型（嵌入 / RoPE / 因果注意力 / 梯度对拍 / AdamW+余弦 LR / 验证）
+
+// ---------------- GPT 风格因果语言模型（字符级） ----------------
+// 与前面的任务不同：没有逐位置输入特征，模型自己从 token 学表示。
+//   token : one-hot[T,V] @ E[V,D]        （反向即 scatter-add，等价查表）
+//   位置  : RoPE（对 q/k 按行位置旋转，无额外参数）
+//   block : LN -> 2 头因果注意力 -> 残差 -> LN -> FFN -> 残差   × GNB
+//   输出  : LN -> Eᵀ（与词嵌入绑定）-> 每位置 next-token CE（整块取平均，CE_W=1.0）
+// 语料是 9 个英文单词、8 个句式的小语料，含分支（the -> cat/dog/mat/log），ppl 应略高于 1。
+
+GT = 16           // 上下文长度
+GV = 9            // 词表大小
+GD = 128          // 模型维度
+GDH = 64          // 每头维度
+GFF = 256         // FFN 隐层
+GNH = 2           // 头数
+GNB = 4           // block 数
+GNP = 0           // 参数组数（gp_init 里按层数/绑定方式计算）
+GBC_I = 0         // 输出 bias 的参数组下标
+GWC_I = -1        // 未绑定时输出投影 Wc 的下标（-1 表示绑定）
+GUSE_ROPE = 1     // 是否启用 RoPE
+GUSE_TIE = 1      // 输出投影是否与词嵌入绑定
+GAFF = 0          // LayerNorm 是否带可学习 gain/bias（1 = 启用，每 block 多 4 个参数组）
+GPS = 0           // 每 block 的参数组数（gp_init 里按 GAFF 计算）
+GBL = B * GT      // 行数
+GNSEQ = 256       // 语料序列数
+GBATCHES = 16     // = GNSEQ / B
+GNTRAIN = 14      // 训练批数（224 条序列），后 2 批留作验证
+GVAL = 2
+GEPOCHS = 30
+GACC = 2          // 梯度累积：每 2 个 micro-batch 更新一次（等效 batch = B*GACC）
+GEMA = 0          // 1 = 维护 EMA 权重，并用 EMA 权重做最终评估
+GEMA_BETA = 0.9   // EMA 衰减；步数很少（百步级）时 0.999 会残留初始权重
+G_EMA = []        // 与 G_H 对齐的滑动平均（GEMA=1 时有效）
+GWARM = 21        // 线性 warmup 步数（总优化步数的 10%）
+GLR = 0.02
+GCLIP = 1.0       // 全局梯度范数裁剪阈值
+GBAT = 0          // 1 = 头维度批处理（CUDA tape；把每头 12 次小算子合成整批调用）
+GBAT_ROPE_C = 0   // GBAT 专用的按 head 重复的 cos/sin
+GBAT_ROPE_S = 0
+
+// "cat dog fox owl bee " 的字符 id（空格 = 3）
+// 词级语料（含分支，8 个句式 / 56 词）：
+//   the cat sat on the mat .  /  the dog ran on the log .
+//   the cat ran on the mat .  /  the dog sat on the log .
+//   the cat sat on the log .  /  the dog sat on the mat .
+//   the cat ran on the log .  /  the dog ran on the mat .
+UNIT = [0 1 3 5 0 6 8 0 2 4 5 0 7 8 0 1 4 5 0 6 8 0 2 3 5 0 7 8 0 1 3 5 0 7 8 0 2 3 5 0 6 8 0 1 4 5 0 7 8 0 2 4 5 0 6 8]
+VCH = ["the" "cat" "dog" "sat" "ran" "on" "mat" "log" "."]
+
+GPX = []
+GPY = []
+
+G_H = []
+G_SZ = []
+G_SCALE = []
+G_PID = []
+G_M = []
+G_V = []
+G_ACC = []        // 设备端梯度累加器（与 G_H 对齐，避免每步 9.4M 元素主机往返）
+GNORM = 0.0
+GVAL_LOSS = 0.0
+GSTEP = 0
+GACC_FLAT = []
+G_OFF = []
+GTOT = 0
+ROPE_P = 0
+ROPE_C = 0
+ROPE_S = 0
+G_MASK = 0
+G_XOH = 0
+G_TYB = 0
+
+fn gp_add(scale: double cnt: int) {
+  let hh = gpuTensorFrom(init_w(cnt scale))
+  let mm = gpuTensorFrom(zeros(cnt))
+  let vv = gpuTensorFrom(zeros(cnt))
+  push(G_H hh)
+  push(G_SZ cnt)
+  push(G_SCALE scale)
+  push(G_M mm)
+  push(G_V vv)
+}
+
+// 全 1 初始化：LayerNorm 的 gain（bias 用 gp_add(0.0 n) 即可）
+fn gp_add_unit(cnt: int) {
+  let w = []
+  let i = 0
+  while i < cnt {
+    push(w 1.0)
+    i = i + 1
+  }
+  let hh = gpuTensorFrom(w)
+  let mm = gpuTensorFrom(zeros(cnt))
+  let vv = gpuTensorFrom(zeros(cnt))
+  push(G_H hh)
+  push(G_SZ cnt)
+  push(G_SCALE 0.0)
+  push(G_M mm)
+  push(G_V vv)
+}
+
+fn gp_init() {
+  // 释放上一组参数（消融会在同一进程里重建模型）
+  let q = 0
+  while q < len(G_H) {
+    gpuTensorFree(ag_rid(G_H q))
+    gpuTensorFree(ag_rid(G_M q))
+    gpuTensorFree(ag_rid(G_V q))
+    q = q + 1
+  }
+  q = 0
+  while q < len(G_ACC) {
+    gpuTensorFree(toInt(G_ACC[q]))
+    q = q + 1
+  }
+  q = 0
+  while q < len(G_EMA) {
+    gpuTensorFree(toInt(G_EMA[q]))
+    q = q + 1
+  }
+  G_H = []
+  G_EMA = []
+  G_SZ = []
+  G_SCALE = []
+  G_PID = []
+  G_M = []
+  G_V = []
+  G_ACC = []
+  G_OFF = []
+  GACC_FLAT = []
+  GTOT = 0
+  gp_add(0.3 GV * GD)      // 0 词嵌入 E（位置信息由 RoPE 提供）
+  GPS = GNH * 4 + 4
+  if GBAT == 1 {
+    // 批处理路径：每 block 的 Wq/Wk/Wv/Wo 各是一整块 [GNH][GD][GDH]
+    GPS = 4 + 4
+  }
+  if GAFF == 1 {
+    GPS = GPS + 4
+  }
+  let blk = 0
+  while blk < GNB {
+    if GBAT == 1 {
+      gp_add(0.25 GD * GDH * GNH)  // Wq（所有头连续）
+      gp_add(0.25 GD * GDH * GNH)  // Wk
+      gp_add(0.25 GD * GDH * GNH)  // Wv
+      gp_add(0.25 GD * GDH * GNH)  // Wo
+    } else {
+      let hd = 0
+      while hd < GNH {
+        gp_add(0.25 GD * GDH)  // Wq
+        gp_add(0.25 GD * GDH)  // Wk
+        gp_add(0.25 GD * GDH)  // Wv
+        gp_add(0.25 GD * GDH)  // Wo
+        hd = hd + 1
+      }
+    }
+    gp_add(0.25 GD * GFF)    // W1
+    gp_add(0.0 GFF)          // b1
+    gp_add(0.25 GFF * GD)    // W2
+    gp_add(0.0 GD)           // b2
+    if GAFF == 1 {
+      gp_add_unit(GD)        // ln1 gain
+      gp_add(0.0 GD)         // ln1 bias
+      gp_add_unit(GD)        // ln2 gain
+      gp_add(0.0 GD)         // ln2 bias
+    }
+    blk = blk + 1
+  }
+  if GUSE_TIE == 0 {
+    gp_add(0.3 GD * GV)      // 未绑定时单独的输出投影 Wc
+  }
+  gp_add(0.0 GV)             // 输出 bias bc
+  GNP = len(G_H)
+  GBC_I = GNP - 1
+  if GUSE_TIE == 0 {
+    GWC_I = GNP - 2
+  } else {
+    GWC_I = -1
+  }
+  // EMA 影子权重：初始值与权重相同（scale 1.0 即设备端拷贝）
+  if GEMA == 1 {
+    let je = 0
+    while je < GNP {
+      push(G_EMA gpuTensorScale(G_H[je] 1.0 G_SZ[je]))
+      je = je + 1
+    }
+  }
+  // 梯度累加器的组偏移与总容量
+  let i = 0
+  GTOT = 0
+  while i < GNP {
+    push(G_OFF GTOT)
+    GTOT = GTOT + G_SZ[i]
+    i = i + 1
+  }
+  i = 0
+  while i < GTOT {
+    push(GACC_FLAT 0.0)
+    i = i + 1
+  }
+  i = 0
+  while i < GNP {
+    push(G_PID 0)
+    i = i + 1
+  }
+  // 设备端梯度累加器：每组参数一块，初始清零
+  i = 0
+  while i < GNP {
+    push(G_ACC toFloat(gpuTensorZeros(G_SZ[i])))
+    i = i + 1
+  }
+}
+
+// RoPE 常量与块对角因果 mask 都是常量，建一次复用
+fn gp_make_consts() {
+  // P: 每个 (2i, 2i+1) 互换；C/S: 按行（位置）的旋转系数
+  let pmat = []
+  let i = 0
+  while i < GDH * GDH {
+    push(pmat 0.0)
+    i = i + 1
+  }
+  i = 0
+  while i < GDH {
+    let other = i - 1
+    if i % 2 == 0 {
+      other = i + 1
+    }
+    pmat[i * GDH + other] = 1.0
+    i = i + 1
+  }
+  ROPE_P = gpuTensorFrom(pmat)
+
+  let cc = []
+  let cs = []
+  let r = 0
+  while r < GBL {
+    let pos = toInt(r / B)
+    let j = 0
+    while j < GDH {
+      let half = toInt(j / 2)
+      let freq = exp(-9.210340371976184 * 2.0 * toFloat(half) / toFloat(GDH))
+      let ang = toFloat(pos) * freq
+      push(cc cos(ang))
+      if j % 2 == 0 {
+        push(cs -sin(ang))
+      } else {
+        push(cs sin(ang))
+      }
+      j = j + 1
+    }
+    r = r + 1
+  }
+  ROPE_C = gpuTensorFrom(cc)
+  ROPE_S = gpuTensorFrom(cs)
+  // 头维度批处理：q/k 是 [GNH][GBL][GDH]，把行内系数按 head 重复一份即可
+  // 让整批共用同一次 rope 内核（i % (GBL*GDH) 落到同一个位置）。
+  if GBAT == 1 {
+    let cc2 = []
+    let cs2 = []
+    let hh = 0
+    while hh < GNH {
+      let q = 0
+      while q < GBL * GDH {
+        push(cc2 cc[q])
+        push(cs2 cs[q])
+        q = q + 1
+      }
+      hh = hh + 1
+    }
+    GBAT_ROPE_C = gpuTensorFrom(cc2)
+    GBAT_ROPE_S = gpuTensorFrom(cs2)
+  }
+
+  let mk = []
+  let i = 0
+  while i < GBL * GBL {
+    let ri = toInt(i / GBL)
+    let ci = i % GBL
+    let ok = 0
+    if ri % B == ci % B {
+      if toInt(ci / B) <= toInt(ri / B) {
+        ok = 1
+      }
+    }
+    let val = -1000000000.0
+    if ok == 1 {
+      val = 0.0
+    }
+    push(mk val)
+    i = i + 1
+  }
+  G_MASK = gpuTensorFrom(mk)
+}
+
+// 每条序列在字符流里随机取一个起点，取 GT+1 个字符：前 GT 个是输入，后移一位是标签
+fn gp_build_data() {
+  let ul = len(UNIT)
+  let n = GT * GNSEQ
+  let i = 0
+  while i < n {
+    push(GPX 0.0)
+    push(GPY 0.0)
+    i = i + 1
+  }
+  let s = 0
+  while s < GNSEQ {
+    let st = toInt(rnd() * toFloat(ul))
+    if st >= ul {
+      st = ul - 1
+    }
+    let t = 0
+    while t < GT {
+      let a = (st + t) % ul
+      let b = (st + t + 1) % ul
+      GPX[t * GNSEQ + s] = toFloat(UNIT[a])
+      GPY[t * GNSEQ + s] = toFloat(UNIT[b])
+      t = t + 1
+    }
+    s = s + 1
+  }
+}
+
+// 组装第 b 批：行序 r = t*B+s，token one-hot [GBL,GV] + 标签 [GBL]
+fn gp_batch(b: int) {
+  let xoh = []
+  let yh = []
+  let r = 0
+  while r < GBL {
+    let t = toInt(r / B)
+    let s = r % B
+    let idx = t * GNSEQ + b * B + s
+    let tok = toInt(GPX[idx])
+    let j = 0
+    while j < GV {
+      let v = 0.0
+      if j == tok {
+        v = 1.0
+      }
+      push(xoh v)
+      j = j + 1
+    }
+    push(yh GPY[idx])
+    r = r + 1
+  }
+  G_XOH = gpuTensorFrom(xoh)
+  G_TYB = gpuTensorFrom(yh)
+}
+
+// 头维度批处理版 block：把每头的 12 次小算子合成整批调用。
+// 张量布局 head-major：[GNH][GBL][*]。
+fn gp_block_bat(x: int blk: int) {
+  let pbase = 1 + blk * GPS
+  let ln1 = ag_layernorm(x GBL GD)
+  if GAFF == 1 {
+    let gb = pbase + 4 + 4
+    ln1 = ag_mulcols(ln1 ag_leaf(G_H[gb]) GBL GD)
+    ln1 = ag_addcols(ln1 ag_leaf(G_H[gb + 1]) GBL GD)
+  }
+  let wq = ag_leaf(G_H[pbase])
+  let wk = ag_leaf(G_H[pbase + 1])
+  let wv = ag_leaf(G_H[pbase + 2])
+  let wo = ag_leaf(G_H[pbase + 3])
+  G_PID[pbase] = wq
+  G_PID[pbase + 1] = wk
+  G_PID[pbase + 2] = wv
+  G_PID[pbase + 3] = wo
+  let hw = GNH * GBL * GDH
+  let hq = GNH * GBL * GBL
+  // q/k/v：A=ln1 在所有头间共用（share=1）
+  let q = ag_mmB(ln1 wq GBL GD GDH GNH 0 1)
+  let k = ag_mmB(ln1 wk GBL GD GDH GNH 0 1)
+  let v = ag_mmB(ln1 wv GBL GD GDH GNH 0 1)
+  let qr = q
+  let kr = k
+  if GUSE_ROPE == 1 {
+    // cos/sin 已按 head 重复，一次内核覆盖整批
+    let rc = ag_leaf(GBAT_ROPE_C)
+    let rs = ag_leaf(GBAT_ROPE_S)
+    qr = ag_rope(q rc rs hw GDH)
+    kr = ag_rope(k rc rs hw GDH)
+  }
+  let kt = ag_transposeB(kr GBL GDH GNH)
+  let s = ag_mmB(qr kt GBL GDH GBL GNH 0 0)
+  let sc = 1.0 / sqrt(toFloat(GDH))
+  let ss = ag_scale(s sc hq)
+  let sm = ag_addmask(ss G_MASK hq GBL * GBL)
+  let pp = ag_softmax(sm GNH * GBL GBL)
+  let o = ag_mmB(pp v GBL GBL GDH GNH 0 0)
+  let z = ag_mmB(o wo GBL GDH GD GNH 0 0)
+  let acc = ag_headsum(z GBL * GD GNH)
+  let r1 = ag_add(x acc GBL * GD)
+  let ln2 = ag_layernorm(r1 GBL GD)
+  let fbase = pbase + 4
+  if GAFF == 1 {
+    let gb2 = fbase + 6
+    ln2 = ag_mulcols(ln2 ag_leaf(G_H[gb2]) GBL GD)
+    ln2 = ag_addcols(ln2 ag_leaf(G_H[gb2 + 1]) GBL GD)
+  }
+  let w1 = ag_leaf(G_H[fbase])
+  let b1 = ag_leaf(G_H[fbase + 1])
+  let w2 = ag_leaf(G_H[fbase + 2])
+  let b2 = ag_leaf(G_H[fbase + 3])
+  G_PID[fbase] = w1
+  G_PID[fbase + 1] = b1
+  G_PID[fbase + 2] = w2
+  G_PID[fbase + 3] = b2
+  let f1 = ag_matmul(ln2 w1 GBL GD GFF)
+  let f1b = ag_addcols(f1 b1 GBL GFF)
+  let act = ag_relu(f1b GBL * GFF)
+  let f2 = ag_matmul(act w2 GBL GFF GD)
+  let f2b = ag_addcols(f2 b2 GBL GD)
+  return ag_add(r1 f2b GBL * GD)
+}
+
+fn gp_block(x: int blk: int) {
+  if GBAT == 1 {
+    return gp_block_bat(x blk)
+  }
+  // 每 block 参数组数 = GNH*4（q/k/v/o）+ 4（W1/b1/W2/b2），随头数变化
+  let pbase = 1 + blk * GPS
+  let ln1 = ag_layernorm(x GBL GD)
+  if GAFF == 1 {
+    let gb = pbase + GNH * 4 + 4
+    ln1 = ag_mulcols(ln1 ag_leaf(G_H[gb]) GBL GD)
+    ln1 = ag_addcols(ln1 ag_leaf(G_H[gb + 1]) GBL GD)
+  }
+  let acc = -1
+  let hd = 0
+  while hd < GNH {
+    let b0 = pbase + hd * 4
+    let wq = ag_leaf(G_H[b0])
+    let wk = ag_leaf(G_H[b0 + 1])
+    let wv = ag_leaf(G_H[b0 + 2])
+    let wo = ag_leaf(G_H[b0 + 3])
+    G_PID[b0] = wq
+    G_PID[b0 + 1] = wk
+    G_PID[b0 + 2] = wv
+    G_PID[b0 + 3] = wo
+    let q = ag_matmul(ln1 wq GBL GD GDH)
+    let k = ag_matmul(ln1 wk GBL GD GDH)
+    let v = ag_matmul(ln1 wv GBL GD GDH)
+    let qr = q
+    let kr = k
+    if GUSE_ROPE == 1 {
+      // 融合 RoPE：一次 kernel 完成 q*cos + swap(q)*sin（与旧图逐位一致）
+      let rc = ag_leaf(ROPE_C)
+      let rs = ag_leaf(ROPE_S)
+      qr = ag_rope(q rc rs GBL * GDH GDH)
+      kr = ag_rope(k rc rs GBL * GDH GDH)
+    }
+    let kt = ag_transpose(kr GBL GDH)
+    let s = ag_matmul(qr kt GBL GDH GBL)
+    let sc = 1.0 / sqrt(toFloat(GDH))
+    let ss = ag_scale(s sc GBL * GBL)
+    let mk = ag_leaf(G_MASK)
+    let sm = ag_add(ss mk GBL * GBL)
+    let pp = ag_softmax(sm GBL GBL)
+    let o = ag_matmul(pp v GBL GBL GDH)
+    let z = ag_matmul(o wo GBL GDH GD)
+    if acc < 0 {
+      acc = z
+    } else {
+      acc = ag_add(acc z GBL * GD)
+    }
+    hd = hd + 1
+  }
+  let r1 = ag_add(x acc GBL * GD)
+  let ln2 = ag_layernorm(r1 GBL GD)
+  let fbase = pbase + GNH * 4
+  if GAFF == 1 {
+    let gb2 = fbase + 6
+    ln2 = ag_mulcols(ln2 ag_leaf(G_H[gb2]) GBL GD)
+    ln2 = ag_addcols(ln2 ag_leaf(G_H[gb2 + 1]) GBL GD)
+  }
+  let w1 = ag_leaf(G_H[fbase])
+  let b1 = ag_leaf(G_H[fbase + 1])
+  let w2 = ag_leaf(G_H[fbase + 2])
+  let b2 = ag_leaf(G_H[fbase + 3])
+  G_PID[fbase] = w1
+  G_PID[fbase + 1] = b1
+  G_PID[fbase + 2] = w2
+  G_PID[fbase + 3] = b2
+  let f1 = ag_matmul(ln2 w1 GBL GD GFF)
+  let f1b = ag_addcols(f1 b1 GBL GFF)
+  let act = ag_relu(f1b GBL * GFF)
+  let f2 = ag_matmul(act w2 GBL GFF GD)
+  let f2b = ag_addcols(f2 b2 GBL GD)
+  return ag_add(r1 f2b GBL * GD)
+}
+
+fn gp_forward() {
+  let xin = ag_leaf(G_XOH)
+  let emb = ag_leaf(G_H[0])
+  G_PID[0] = emb
+  let x = ag_matmul(xin emb GBL GV GD)
+  let blk = 0
+  while blk < GNB {
+    x = gp_block(x blk)
+    blk = blk + 1
+  }
+  let lnf = ag_layernorm(x GBL GD)
+  let bc = ag_leaf(G_H[GBC_I])
+  G_PID[GBC_I] = bc
+  let lg = 0
+  if GUSE_TIE == 1 {
+    let eT = ag_transpose(emb GV GD)
+    lg = ag_matmul(lnf eT GBL GD GV)
+  } else {
+    let wc = ag_leaf(G_H[GWC_I])
+    G_PID[GWC_I] = wc
+    lg = ag_matmul(lnf wc GBL GD GV)
+  }
+  let lgb = ag_addcols(lg bc GBL GV)
+  return lgb
+}
+
+fn build_gpt(hLoss: int) {
+  CE_W = 1.0
+  let lgb = gp_forward()
+  ag_ce(lgb G_TYB hLoss GBL GV 0)
+}
+
+fn gp_loss_only(hLoss: int) {
+  ag_reset()
+  build_gpt(hLoss)
+  let l = gpuTensorTo(hLoss GBL)
+  let s = 0.0
+  let i = 0
+  while i < len(l) {
+    s = s + l[i]
+    i = i + 1
+  }  ag_free_vals()
+  return s / toFloat(GBL)
+}
+
+fn gp_fd(hLoss: int idx: int k: int) {
+  let old = G_H[idx]
+  let host = gpuTensorTo(toInt(old) G_SZ[idx])
+  let base = host[k]
+  host[k] = base + FD_EPS
+  let hp = gpuTensorFrom(host)
+  G_H[idx] = hp
+  let lp = gp_loss_only(hLoss)
+  G_H[idx] = old
+  gpuTensorFree(hp)
+  host[k] = base - FD_EPS
+  hp = gpuTensorFrom(host)
+  G_H[idx] = hp
+  let lm = gp_loss_only(hLoss)
+  G_H[idx] = old
+  gpuTensorFree(hp)
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn gp_grad_check(hLoss: int) {
+  ag_reset()
+  build_gpt(hLoss)
+  ag_backward_all()
+  let dE = gpuTensorTo(AG_GRAD[ag_rid(G_PID 0)] GV * GD)
+  let dQ = gpuTensorTo(AG_GRAD[ag_rid(G_PID 1)] GD * GDH)
+  let w1i = 9
+  if GBAT == 1 {
+    // 批处理布局：W1 紧跟 4 个堆叠投影（pbase=1 -> 1+4）
+    w1i = 1 + 4
+  }
+  let d1 = gpuTensorTo(AG_GRAD[ag_rid(G_PID w1i)] GD * GFF)
+  ag_free_grads()
+  ag_free_vals()
+
+  let fails = 0
+  let fd = 0.0
+  fd = gp_fd(hLoss 0 3)
+  fails = fails + report("GPT.E[3]" fd dE[3])
+  fd = gp_fd(hLoss 1 7)
+  fails = fails + report("GPT.Wq[7](rope)" fd dQ[7])
+  fd = gp_fd(hLoss w1i 11)
+  fails = fails + report("GPT.W1[11]" fd d1[11])
+  // 绑定权重：同一个 E 同时吃查表与输出投影两条梯度，FD 与解析必须一致
+  fd = gp_fd(hLoss 0 29)
+  fails = fails + report("GPT.E[29](tied)" fd dE[29])
+  return fails
+}
+
+// 参数梯度的全局 L2 范数
+fn gp_grad_norm() {
+  let sq = 0.0
+  let i = 0
+  while i < GNP {
+    let gg = AG_GRAD[ag_rid(G_PID i)]
+    if gg != 0.0 {
+      let n = G_SZ[i]
+      let gv = gpuTensorTo(gg n)
+      let j = 0
+      while j < n {
+        sq = sq + gv[j] * gv[j]
+        j = j + 1
+      }
+    }
+    i = i + 1
+  }
+  return sqrt(sq)
+}
+
+// 全局梯度范数裁剪：超阈值时把每组梯度按同一系数缩放（AdamW 前）
+fn gp_clip_grads(clip: double) {
+  let gn = gp_grad_norm()
+  if gn <= clip {
+    return gn
+  }
+  let fac = clip / gn
+  let i = 0
+  while i < GNP {
+    let pid = ag_rid(G_PID i)
+    let gg = AG_GRAD[pid]
+    if gg != 0.0 {
+      let n = G_SZ[i]
+      let gv = gpuTensorTo(gg n)
+      let j = 0
+      while j < n {
+        gv[j] = gv[j] * fac
+        j = j + 1
+      }
+      let nh = gpuTensorFrom(gv)
+      gpuTensorFree(gg)
+      AG_GRAD[pid] = nh
+    }
+    i = i + 1
+  }
+  return gn
+}
+
+// 强制低阈值验证裁剪路径：缩放后的范数必须回到阈值附近
+fn gp_clip_check(hLoss: int) {
+  ag_reset()
+  build_gpt(hLoss)
+  ag_backward_all()
+  let before = gp_clip_grads(0.01)
+  let after = gp_grad_norm()
+  ag_free_grads()
+  ag_free_vals()
+  print("  clip norm: before=" + toString(round(before * 1000.0) / 1000.0) + "  after=" + toString(round(after * 100000.0) / 100000.0))
+  if before <= 0.01 {
+    return 0
+  }
+  if after > 0.011 {
+    return 1
+  }
+  return 0
+}
+
+// 单个 micro-batch：前向 + 反向，参数梯度在显存里原地累加（不读回主机）
+fn gp_micro(b: int hLoss: int) {
+  gp_batch(b)
+  ag_reset()
+  build_gpt(hLoss)
+  ag_backward_all()
+  let i = 0
+  while i < GNP {
+    let gg = AG_GRAD[ag_rid(G_PID i)]
+    if gg != 0.0 {
+      let n = G_SZ[i]
+      let old = toInt(G_ACC[i])
+      let na = gpuTensorAdd(old gg n)
+      gpuTensorFree(old)
+      G_ACC[i] = toFloat(na)
+    }
+    i = i + 1
+  }
+  let lv = gpuTensorTo(hLoss GBL)
+  let s2 = 0.0
+  let k = 0
+  while k < GBL {
+    s2 = s2 + lv[k]
+    k = k + 1
+  }
+  ag_free_grads()
+  ag_free_vals()
+  gpuTensorFree(G_XOH)
+  gpuTensorFree(G_TYB)
+  return s2 / toFloat(GBL)
+}
+
+// 一次优化器更新：设备端全局范数裁剪 -> AdamW -> 复位累加器
+fn gp_opt_step(lr: double bc1: double bc2: double) {
+  // norm² 的分组标量先汇聚到长度为 GNP 的设备向量，只读回一次。
+  // 注意不能直接用 rowSum(1,n)：那个内核每个输出一个线程，M=1 时退化成
+  // 单线程串行扫完 n 个元素（n 可达 2M）。改成两级分块归约：
+  //   sumRows(sq, n/ch, ch) -> ch 个部分和（ch 个线程并行）
+  //   sumRows(part, ch, 1)  -> 1 个标量（ch 次串行，ch <= 1024）
+  let hn = gpuTensorZeros(GNP)
+  let i = 0
+  while i < GNP {
+    let n = G_SZ[i]
+    let a = toInt(G_ACC[i])
+    let sq = gpuTensorMul(a a n)
+    let ch = 1
+    if n % 1024 == 0 {
+      ch = 1024
+    } else if n % 256 == 0 {
+      ch = 256
+    }
+    let part = gpuTensorSumRows(sq n / ch ch)
+    let tot = gpuTensorSumRows(part ch 1)
+    gpuTensorScatterAdd(tot hn i 1)
+    gpuTensorFree(sq)
+    gpuTensorFree(part)
+    gpuTensorFree(tot)
+    i = i + 1
+  }
+  let ns = gpuTensorTo(hn GNP)
+  gpuTensorFree(hn)
+  let sqsum = 0.0
+  i = 0
+  while i < GNP {
+    sqsum = sqsum + ns[i]
+    i = i + 1
+  }
+  // 累加器存的是 GACC 个 micro-batch 的原始和
+  let gn = sqrt(sqsum) / toFloat(GACC)
+  GNORM = gn
+  let fac = 1.0
+  if gn > GCLIP {
+    fac = GCLIP / gn
+  }
+  let gscale = fac / toFloat(GACC)
+  let handles = []
+  i = 0
+  while i < GNP {
+    let n = G_SZ[i]
+    let gh = gpuTensorScale(toInt(G_ACC[i]) gscale n)
+    push(handles toFloat(gh))
+    gpuTensorAdamW(G_H[i] gh G_M[i] G_V[i] n lr B1 B2 EPS WD bc1 bc2)
+    i = i + 1
+  }
+  // 同步一次，确保 AdamW 已消费临时梯度后再释放
+  gpuTensorTo(G_H[0] 1)
+  // EMA：ema = ema*beta + w*(1-beta)，全部在设备上完成
+  if GEMA == 1 {
+    let be = GEMA_BETA
+    i = 0
+    while i < GNP {
+      let nn = G_SZ[i]
+      let ea = gpuTensorScale(toInt(G_EMA[i]) be nn)
+      let wb = gpuTensorScale(G_H[i] 1.0 - be nn)
+      let ne = gpuTensorAdd(ea wb nn)
+      gpuTensorFree(toInt(G_EMA[i]))
+      gpuTensorFree(ea)
+      gpuTensorFree(wb)
+      G_EMA[i] = toFloat(ne)
+      i = i + 1
+    }
+  }
+  i = 0
+  while i < GNP {
+    gpuTensorFree(toInt(handles[i]))
+    gpuTensorFree(toInt(G_ACC[i]))
+    G_ACC[i] = toFloat(gpuTensorZeros(G_SZ[i]))
+    i = i + 1
+  }
+}
+
+// 验证集（后 GVAL 批）上的平均 CE
+fn gp_eval() {
+  let hLoss = gpuTensorFrom(zeros(GBL))
+  let b = GNTRAIN
+  let s = 0.0
+  while b < GBATCHES {
+    gp_batch(b)
+    ag_reset()
+    build_gpt(hLoss)
+    let lv = gpuTensorTo(hLoss GBL)
+    let i = 0
+    while i < GBL {
+      s = s + lv[i]
+      i = i + 1
+    }
+    ag_free_vals()
+    gpuTensorFree(G_XOH)
+    gpuTensorFree(G_TYB)
+    b = b + 1
+  }
+  gpuTensorFree(hLoss)
+  return s / toFloat(GVAL * GBL)
+}
+
+// AdamW 偏差修正系数 base^(step+1) 与第 step 步的学习率（续训时按全局步数复算）
+fn gp_bc(step: int base: double) {
+  let v = 1.0
+  let i = 0
+  while i < step {
+    v = v * base
+    i = i + 1
+  }
+  return v
+}
+
+fn gp_lr(step: int) {
+  let total = (GEPOCHS * GNTRAIN) / GACC
+  let warm = toFloat(step + 1) / toFloat(GWARM)
+  if warm > 1.0 {
+    warm = 1.0
+  }
+  let frac = toFloat(step) / toFloat(total)
+  return GLR * warm * (0.1 + 0.9 * 0.5 * (1.0 + cos(3.141592653589793 * frac)))
+}
+
+// 跑 n 个 epoch，返回最后一个 epoch 的平均训练损失
+fn gp_run_epochs(n: int hLoss: int verbose: int) {
+  let last = 0.0
+  let e = 0
+  while e < n {
+    let lsum = 0.0
+    let s = 0
+    while s < GNTRAIN / GACC {
+      let m = 0
+      while m < GACC {
+        lsum = lsum + gp_micro(s * GACC + m hLoss)
+        m = m + 1
+      }
+      gp_opt_step(gp_lr(GSTEP) 1.0 - gp_bc(GSTEP + 1 B1) 1.0 - gp_bc(GSTEP + 1 B2))
+      GSTEP = GSTEP + 1
+      s = s + 1
+    }
+    last = lsum / toFloat(GNTRAIN)
+    if verbose == 1 {
+      if e == 0 or e == n - 1 {
+        GVAL_LOSS = gp_eval()
+        print("gpt epoch " + toString(e + 1) + "  train " + toString(round(last * 1000000.0) / 1000000.0) + "  val " + toString(round(GVAL_LOSS * 1000000.0) / 1000000.0) + "  ppl " + toString(round(exp(GVAL_LOSS) * 1000.0) / 1000.0) + "  |g| " + toString(round(GNORM * 1000.0) / 1000.0))
+      }
+    }
+    gpu_err_check("gpt")
+    e = e + 1
+  }
+  return last
+}
+
+fn gp_train() {
+  let hLoss = gpuTensorFrom(zeros(GBL))
+  let last = gp_run_epochs(GEPOCHS hLoss 1)
+  gpuTensorFree(hLoss)
+  // 用 EMA 权重做最终评估（一次性换权，报告 ema val）
+  if GEMA == 1 {
+    let i = 0
+    while i < GNP {
+      let n = G_SZ[i]
+      let host = gpuTensorTo(toInt(G_EMA[i]) n)
+      let hh = gpuTensorFrom(host)
+      gpuTensorFree(G_H[i])
+      G_H[i] = hh
+      i = i + 1
+    }
+    GVAL_LOSS = gp_eval()
+    print("gpt ema val " + toString(round(GVAL_LOSS * 1000000.0) / 1000000.0) +
+          "  ppl " + toString(round(exp(GVAL_LOSS) * 1000.0) / 1000.0))
+  }
+  return last
+}
+
+// 训练完在第一批上做一次前向，按整条 8 字符序列打印输入 / 预测 / 目标
+fn gp_probe() {
+  gp_batch(0)
+  ag_reset()
+  let lg = gp_forward()
+  let lv = gpuTensorTo(AG_H[lg] GBL * GV)
+  let s = 0
+  while s < 2 {
+    let inp = ""
+    let out = ""
+    let tgt = ""
+    let t = 0
+    while t < GT {
+      let r = t * B + s
+      let idx = t * GNSEQ + s
+      let cur = toInt(GPX[idx])
+      let nxt = toInt(GPY[idx])
+      let best = 0
+      let bv = lv[r * GV]
+      let j = 1
+      while j < GV {
+        if lv[r * GV + j] > bv {
+          bv = lv[r * GV + j]
+          best = j
+        }
+        j = j + 1
+      }
+      if t > 0 {
+        inp = inp + " "
+        out = out + " "
+        tgt = tgt + " "
+      }
+      inp = inp + VCH[cur]
+      out = out + VCH[best]
+      tgt = tgt + VCH[nxt]
+      t = t + 1
+    }
+    print("  seq" + toString(s) + " in  =[" + inp + "]")
+    print("        pred=[" + out + "]  target=[" + tgt + "]")
+    s = s + 1
+  }
+  ag_free_vals()
+  gpuTensorFree(G_XOH)
+  gpuTensorFree(G_TYB)
+}
+

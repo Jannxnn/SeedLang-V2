@@ -1,0 +1,15 @@
+// lnn_models.seed —— 实验 1-14 聚合模块
+//
+// CLC 的 import 为编译期内联，模块语句按 import 顺序展开，
+// 被引用的全局量 / 函数必须先定义，因此下面顺序与原文件一致：
+//   lnn_rnn.seed   —— 液态递归单元（BPTT + 有限差分对拍 + 训练）
+//   lnn_cfc.seed   —— 标准 CfC 门控单元（含 NCP 稀疏 / 结构化接线）
+//   lnn_ode.seed   —— LTC（Euler 步进）与 RK4（含主机参考解对拍）
+//   lnn_attn.seed  —— 因果注意力 Transformer 与 Hybrid
+//   lnn_strict_tbptt.seed  —— 严格 LTC 与截断 BPTT（L=64）
+
+import "./lnn_rnn"
+import "./lnn_cfc"
+import "./lnn_ode"
+import "./lnn_attn"
+import "./lnn_strict_tbptt"

@@ -1,0 +1,299 @@
+// gpu_cnn_train.seed —— 设备端 CNN 训练闭环：conv2d(im2col+GEMM) + ReLU + maxpool + FC
+//
+// 运行：
+//   node dist/cli.js bench/nn/gpu_cnn_train.seed --compile-c --gpu
+//
+// 任务：8x8 单通道图像，2 类（竖线 / 横线），线的位置随机。
+// 网络：conv 3x3 (1→4, pad=1) → ReLU → maxpool 2x2 → FC 64→2 → softmax-CE
+// 全部 forward/backward/AdamW 都在显存里；整个训练集常驻，每 batch 用 gather 取。
+
+IMG = 8
+K = 4
+R = 3
+S = 3
+PAD = 1
+STRIDE = 1
+OH = 8
+OW = 8
+POOL = 2
+PH = 4
+PW = 4
+CRS = 9
+FCN = 64
+OUT = 2
+M = 16
+N_TRAIN = 64
+N_TEST = 32
+EPOCHS = 40
+LR = 0.005
+B1 = 0.9
+B2 = 0.999
+EPS = 0.00000001
+WD = 0.01
+LABEL_SMOOTH = 0.0
+
+rngState = 20261126
+
+fn rnd() {
+  rngState = (rngState * 16807) % 2147483647
+  return rngState / 2147483647.0
+}
+
+fn zeros(n) {
+  let a = []
+  let i = 0
+  while i < n {
+    push(a 0.0)
+    i = i + 1
+  }
+  return a
+}
+
+fn init_w(n scale) {
+  let a = []
+  let i = 0
+  while i < n {
+    push(a scale * (rnd() * 2.0 - 1.0))
+    i = i + 1
+  }
+  return a
+}
+
+// ---------------- 数据 ----------------
+
+IMAGES = []
+LABELS = []
+
+fn gen_images(n) {
+  let i = 0
+  while i < n {
+    let cls = i % 2
+    let pos = (i / 2) % IMG
+    let r = 0
+    while r < IMG {
+      let c = 0
+      while c < IMG {
+        let v = 0.0
+        if cls == 0 {
+          if c == pos {
+            v = 1.0
+          }
+        } else {
+          if r == pos {
+            v = 1.0
+          }
+        }
+        push(IMAGES v)
+        c = c + 1
+      }
+      r = r + 1
+    }
+    push(LABELS toFloat(cls))
+    i = i + 1
+  }
+}
+
+fn slice_row(flat: [double] start cols) {
+  let row = []
+  let i = 0
+  while i < cols {
+    push(row flat[start + i])
+    i = i + 1
+  }
+  return row
+}
+
+fn argmax(row: [double] n) {
+  let bi = 0
+  let bv = row[0]
+  let i = 1
+  while i < n {
+    if row[i] > bv {
+      bv = row[i]
+      bi = i
+    }
+    i = i + 1
+  }
+  return bi
+}
+
+// ---------------- 单步训练 ----------------
+
+fn train_step(hX hY hWc hbc hWf hbf hmc hvc hmbc hvbc hmf hvf hmbf hvbf hLOSS off) {
+  let MP = M * OH * OW
+
+  // conv: im2col + GEMM
+  let hCol = gpuTensorIm2Col(hX M 1 IMG IMG R S PAD STRIDE)
+  let hZ = gpuTensorMatmul(hCol hWc MP CRS K)
+  gpuTensorAddBias(hZ hbc MP K)
+  gpuTensorRelu(hZ MP * K)
+
+  // pool：conv 输出是 (M, HW, K)，池化要求 (M, K, H, W)
+  let hZ4 = gpuTensorPermute(hZ M OH * OW K 0)
+  let hPool = gpuTensorFrom(zeros(M * K * PH * PW))
+  let hIdx = gpuTensorFrom(zeros(M * K * PH * PW))
+  gpuTensorMaxpool(hZ4 hPool hIdx M K OH OW POOL)
+
+  // FC + loss
+  let hFC = gpuTensorMatmul(hPool hWf M FCN OUT)
+  gpuTensorAddBias(hFC hbf M OUT)
+  gpuTensorCEOff(hFC hY hLOSS M OUT LABEL_SMOOTH off)
+
+  // backward
+  let dWf = gpuTensorMatmulTN(hPool hFC M FCN OUT)
+  let dbf = gpuTensorSumRows(hFC M OUT)
+  let dPool = gpuTensorMatmulNT(hFC hWf M OUT FCN)
+
+  // 池化反向的输出与池化输入同形：(M,K,OH,OW)
+  let dZ4 = gpuTensorFrom(zeros(M * K * OH * OW))
+  gpuTensorMaxpoolBwd(dPool hIdx dZ4 M K OH OW POOL)
+  let dZ = gpuTensorPermute(dZ4 M OH * OW K 1)
+  gpuTensorReluBwd(dZ hZ MP * K)
+
+  let dWc = gpuTensorMatmulTN(hCol dZ MP CRS K)
+  let dbc = gpuTensorSumRows(dZ MP K)
+
+  // AdamW
+  gpuTensorAdamW(hWc dWc hmc hvc CRS * K LR B1 B2 EPS WD 1.0 1.0)
+  gpuTensorAdamW(hbc dbc hmbc hvbc K LR B1 B2 EPS 0.0 1.0 1.0)
+  gpuTensorAdamW(hWf dWf hmf hvf FCN * OUT LR B1 B2 EPS WD 1.0 1.0)
+  gpuTensorAdamW(hbf dbf hmbf hvbf OUT LR B1 B2 EPS 0.0 1.0 1.0)
+
+  gpuTensorFree(hCol)
+  gpuTensorFree(hZ)
+  gpuTensorFree(hZ4)
+  gpuTensorFree(hPool)
+  gpuTensorFree(hIdx)
+  gpuTensorFree(hFC)
+  gpuTensorFree(dWf)
+  gpuTensorFree(dbf)
+  gpuTensorFree(dPool)
+  gpuTensorFree(dZ4)
+  gpuTensorFree(dZ)
+  gpuTensorFree(dWc)
+  gpuTensorFree(dbc)
+}
+
+// ---------------- 设备端整批前向 ----------------
+
+fn device_logits(hX hWc hbc hWf hbf n) {
+  let MP = n * OH * OW
+  let hCol = gpuTensorIm2Col(hX n 1 IMG IMG R S PAD STRIDE)
+  let hZ = gpuTensorMatmul(hCol hWc MP CRS K)
+  gpuTensorAddBias(hZ hbc MP K)
+  gpuTensorRelu(hZ MP * K)
+  let hZ4 = gpuTensorPermute(hZ n OH * OW K 0)
+  let hPool = gpuTensorFrom(zeros(n * K * PH * PW))
+  let hIdx = gpuTensorFrom(zeros(n * K * PH * PW))
+  gpuTensorMaxpool(hZ4 hPool hIdx n K OH OW POOL)
+  let hFC = gpuTensorMatmul(hPool hWf n FCN OUT)
+  gpuTensorAddBias(hFC hbf n OUT)
+  let out = gpuTensorTo(hFC n * OUT)
+  gpuTensorFree(hCol)
+  gpuTensorFree(hZ)
+  gpuTensorFree(hZ4)
+  gpuTensorFree(hPool)
+  gpuTensorFree(hIdx)
+  gpuTensorFree(hFC)
+  return out
+}
+
+fn accuracy(logits: [double] labels: [double] n) {
+  let ok = 0
+  let i = 0
+  while i < n {
+    if argmax(slice_row(logits i * OUT OUT) OUT) == toInt(labels[i]) {
+      ok = ok + 1
+    }
+    i = i + 1
+  }
+  return toFloat(ok) / toFloat(n)
+}
+
+// ---------------- 训练循环 ----------------
+
+fn run_training(hTX hTY hWc hbc hWf hbf hmc hvc hmbc hvbc hmf hvf hmbf hvbf) {
+  let hLOSS = gpuTensorFrom(zeros(M * (N_TRAIN / M)))
+  let b1p = 1.0
+  let b2p = 1.0
+  let t0 = time()
+  let ep = 0
+  while ep < EPOCHS {
+    let st = 0
+    while st < N_TRAIN / M {
+      let hX = gpuTensorGather(hTX st * M * IMG * IMG M * IMG * IMG)
+      let hY = gpuTensorGather(hTY st * M M)
+      b1p = b1p * B1
+      b2p = b2p * B2
+      train_step(hX hY hWc hbc hWf hbf hmc hvc hmbc hvbc hmf hvf hmbf hvbf hLOSS st * M)
+      gpuTensorFree(hX)
+      gpuTensorFree(hY)
+      st = st + 1
+    }
+    if ep % 5 == 4 or ep == 0 {
+      let losses = gpuTensorTo(hLOSS M * (N_TRAIN / M))
+      let sum = 0.0
+      let i = 0
+      while i < len(losses) {
+        sum = sum + losses[i]
+        i = i + 1
+      }
+      let mean = sum / toFloat(M * (N_TRAIN / M))
+      print("epoch " + toString(ep + 1) + "  loss " + toString(round(mean * 1000000.0) / 1000000.0))
+    }
+    ep = ep + 1
+  }
+  let ms = time() - t0
+  gpuTensorFree(hLOSS)
+  return ms
+}
+
+// ---------------- 主流程 ----------------
+
+print("==============================================================")
+print(" GPU CNN 训练闭环  8x8 → conv3x3(" + toString(K) + ") → pool2 → FC → 2")
+print(" gpuTensorReady = " + toString(gpuTensorReady()) + "   gpuBackend = " + toString(gpuBackend()))
+print("==============================================================")
+
+if gpuTensorReady() == 0 {
+  print("OpenCL 不可用，退出")
+  exit(1)
+}
+
+gen_images(N_TRAIN + N_TEST)
+TRAIN_X = slice_row(IMAGES 0 N_TRAIN * IMG * IMG)
+TRAIN_Y = slice_row(LABELS 0 N_TRAIN)
+TEST_X = slice_row(IMAGES N_TRAIN * IMG * IMG N_TEST * IMG * IMG)
+TEST_Y = slice_row(LABELS N_TRAIN N_TEST)
+
+let sc = sqrt(6.0 / toFloat(CRS + K))
+let sf = sqrt(6.0 / toFloat(FCN + OUT))
+
+let hWc = gpuTensorFrom(init_w(CRS * K sc))
+let hbc = gpuTensorFrom(zeros(K))
+let hWf = gpuTensorFrom(init_w(FCN * OUT sf))
+let hbf = gpuTensorFrom(zeros(OUT))
+
+let hmc = gpuTensorFrom(zeros(CRS * K))
+let hvc = gpuTensorFrom(zeros(CRS * K))
+let hmbc = gpuTensorFrom(zeros(K))
+let hvbc = gpuTensorFrom(zeros(K))
+let hmf = gpuTensorFrom(zeros(FCN * OUT))
+let hvf = gpuTensorFrom(zeros(FCN * OUT))
+let hmbf = gpuTensorFrom(zeros(OUT))
+let hvbf = gpuTensorFrom(zeros(OUT))
+
+let hTRAIN_X = gpuTensorFrom(TRAIN_X)
+let hTRAIN_Y = gpuTensorFrom(TRAIN_Y)
+let hTEST_X = gpuTensorFrom(TEST_X)
+
+let trainMs = run_training(hTRAIN_X hTRAIN_Y hWc hbc hWf hbf hmc hvc hmbc hvbc hmf hvf hmbf hvbf)
+
+let trainLogits = device_logits(hTRAIN_X hWc hbc hWf hbf N_TRAIN)
+let testLogits = device_logits(hTEST_X hWc hbc hWf hbf N_TEST)
+
+print("--------------------------------------------------------------")
+print("训练耗时   : " + toString(trainMs) + " ms  (" + toString(round(toFloat(EPOCHS * (N_TRAIN / M)) / (trainMs / 1000.0) * 10.0) / 10.0) + " step/s)")
+print("训练准确率 : " + toString(round(accuracy(trainLogits TRAIN_Y N_TRAIN) * 10000.0) / 100.0) + "%")
+print("测试准确率 : " + toString(round(accuracy(testLogits TEST_Y N_TEST) * 10000.0) / 100.0) + "%")
+print("err        : " + toString(gpuTensorError()))

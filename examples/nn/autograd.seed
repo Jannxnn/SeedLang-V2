@@ -1,0 +1,986 @@
+// autograd.seed —— SeedLang 内实现的反向自动微分 + AdamW 训练器
+//
+// 覆盖四项能力：
+//   1. 反向自动微分（tape）：matmul / addBias / ReLU / Dropout / Softmax-CE
+//   2. AdamW + warmup/cosine 学习率 + 全局梯度裁剪 + label smoothing
+//   3. 数据管线：每 epoch 重新合成（在线增强）+ Fisher-Yates 打乱
+//   4. 数值校验：与有限差分梯度对拍（ag_grad_check）
+//
+// 运行（仓库根目录）：
+//   node dist/cli.js examples/nn/autograd.seed                 # 解释器
+//   node dist/cli.js examples/nn/autograd.seed --compile-c     # CLC 原生
+//
+// 实现说明：所有节点值/梯度放在**扁平缓冲**里（node*MAXE + i），
+// 避免数组套数组在 CLC 下的元素类型推断问题。
+
+// ================= 网络与训练配置 =================
+IN = 63
+HID = 24
+OUT = 10
+CW = 7
+CH = 9
+
+TR_N = 320
+TE_N = 160
+EPOCHS = 20
+BATCH = 16
+BASE_LR = 0.005
+WEIGHT_DECAY = 0.01
+CLIP_NORM = 5.0
+LABEL_SMOOTH = 0.05
+DROPOUT = 0.1
+WARMUP = 40
+
+// tape 容量：单次 batch 的最大张量元素数与节点数
+// MAXE 必须 ≥ 最大参数张量（W1 = HID*IN = 1512），否则节点切片会互相覆盖
+MAXE = 2048
+MAXN = 256
+MAXLBL = 32
+
+// ================= 随机数 =================
+rngState = 20261126
+
+fn seed_rng(s) {
+  rngState = s % 2147483647
+  if rngState <= 0 {
+    rngState = rngState + 2147483646
+  }
+}
+
+fn rnd() {
+  rngState = (rngState * 16807) % 2147483647
+  return rngState / 2147483647.0
+}
+
+fn rnd_int(n) {
+  return toInt(floor(rnd() * n))
+}
+
+fn randn() {
+  let u1 = rnd()
+  while u1 < 0.0000000001 {
+    u1 = rnd()
+  }
+  let u2 = rnd()
+  return sqrt(-2.0 * log(u1)) * cos(2.0 * 3.141592653589793 * u2)
+}
+
+// ================= 点阵字模 =================
+FONT = [
+  ["01110" "10001" "10001" "10001" "10001" "10001" "01110"]
+  ["00100" "01100" "00100" "00100" "00100" "00100" "01110"]
+  ["01110" "10001" "00001" "00010" "00100" "01000" "11111"]
+  ["11111" "00010" "00100" "00010" "00001" "10001" "01110"]
+  ["00010" "00110" "01010" "10010" "11111" "00010" "00010"]
+  ["11111" "10000" "11110" "00001" "00001" "10001" "01110"]
+  ["00110" "01000" "10000" "11110" "10001" "10001" "01110"]
+  ["11111" "00001" "00010" "00100" "01000" "01000" "01000"]
+  ["01110" "10001" "10001" "01110" "10001" "10001" "01110"]
+  ["01110" "10001" "10001" "01111" "00001" "00010" "01100"]
+]
+
+fn flux(v) {
+  if v > 0.5 {
+    return 0.0
+  }
+  return 1.0
+}
+
+fn gen_sample(digit noise) {
+  let px = []
+  let i = 0
+  while i < IN {
+    push(px 0.0)
+    i = i + 1
+  }
+  let gx = rnd_int(3)
+  let gy = rnd_int(3)
+  let row = 0
+  while row < 7 {
+    let line = FONT[digit][row]
+    let col = 0
+    while col < 5 {
+      if substring(line col col + 1) == "1" {
+        px[(row + gy) * CW + col + gx] = 1.0
+      }
+      col = col + 1
+    }
+    row = row + 1
+  }
+  i = 0
+  while i < IN {
+    if rnd() < noise {
+      px[i] = flux(px[i])
+    }
+    i = i + 1
+  }
+  return px
+}
+
+// 覆盖式填充（数组长度已就绪），用于每 epoch 在线增强
+fn fill_dataset(xs ys n noise seedVal) {
+  seed_rng(seedVal)
+  let i = 0
+  while i < n {
+    let d = i % 10
+    let s = gen_sample(d noise)
+    let j = 0
+    while j < IN {
+      xs[i * IN + j] = s[j]
+      j = j + 1
+    }
+    ys[i] = d
+    i = i + 1
+  }
+}
+
+fn zeros(n) {
+  let a = [0.0]
+  let i = 1
+  while i < n {
+    push(a 0.0)
+    i = i + 1
+  }
+  return a
+}
+
+// ================= tape =================
+AG_V = [0.0]
+AG_G = [0.0]
+AG_AUX = [0.0]
+AG_KIND = [0]
+AG_A = [0]
+AG_B = [0]
+AG_M1 = [0]
+AG_M2 = [0]
+AG_M3 = [0]
+AG_F1 = [0.0]
+AG_LBL = [0.0]
+
+AG_LEN = 0
+AG_ROOT = 0
+AG_LOGITS = 0
+
+fn ag_init() {
+  let i = 1
+  while i < MAXN * MAXE {
+    push(AG_V 0.0)
+    push(AG_G 0.0)
+    push(AG_AUX 0.0)
+    i = i + 1
+  }
+  i = 1
+  while i < MAXN {
+    push(AG_KIND 0)
+    push(AG_A 0)
+    push(AG_B 0)
+    push(AG_M1 0)
+    push(AG_M2 0)
+    push(AG_M3 0)
+    push(AG_F1 0.0)
+    i = i + 1
+  }
+  i = 1
+  while i < MAXN * MAXLBL {
+    push(AG_LBL 0.0)
+    i = i + 1
+  }
+}
+
+// 新节点：kind / 元素数 / 父节点 / 三个整型元数据 / 一个浮点元数据
+fn ag_new(kind n p1 p2 m1 m2 m3 f1) {
+  let id = AG_LEN
+  AG_LEN = AG_LEN + 1
+  let off = id * MAXE
+  let i = 0
+  while i < n {
+    AG_V[off + i] = 0.0
+    AG_G[off + i] = 0.0
+    i = i + 1
+  }
+  AG_KIND[id] = kind
+  AG_A[id] = p1
+  AG_B[id] = p2
+  AG_M1[id] = m1
+  AG_M2[id] = m2
+  AG_M3[id] = m3
+  AG_F1[id] = f1
+  return id
+}
+
+fn ag_leaf(src n) {
+  let id = ag_new(0 n -1 -1 0 0 0 0.0)
+  let off = id * MAXE
+  let i = 0
+  while i < n {
+    AG_V[off + i] = src[i]
+    i = i + 1
+  }
+  return id
+}
+
+fn ag_matmul(a b M N P) {
+  let c = ag_new(1 M * P a b M N P 0.0)
+  let oa = a * MAXE
+  let ob = b * MAXE
+  let oc = c * MAXE
+  let i = 0
+  while i < M {
+    let j = 0
+    while j < P {
+      let s = 0.0
+      let k = 0
+      while k < N {
+        s = s + AG_V[oa + i * N + k] * AG_V[ob + k * P + j]
+        k = k + 1
+      }
+      AG_V[oc + i * P + j] = s
+      j = j + 1
+    }
+    i = i + 1
+  }
+  return c
+}
+
+fn ag_add_bias(a bias M P) {
+  let c = ag_new(2 M * P a bias M P 0 0.0)
+  let oa = a * MAXE
+  let ob = bias * MAXE
+  let oc = c * MAXE
+  let i = 0
+  while i < M {
+    let j = 0
+    while j < P {
+      AG_V[oc + i * P + j] = AG_V[oa + i * P + j] + AG_V[ob + j]
+      j = j + 1
+    }
+    i = i + 1
+  }
+  return c
+}
+
+fn ag_relu(a n) {
+  let c = ag_new(3 n a -1 n 0 0 0.0)
+  let oa = a * MAXE
+  let oc = c * MAXE
+  let i = 0
+  while i < n {
+    let v = AG_V[oa + i]
+    if v > 0.0 {
+      AG_V[oc + i] = v
+    } else {
+      AG_V[oc + i] = 0.0
+    }
+    i = i + 1
+  }
+  return c
+}
+
+// inverted dropout：train 为 1 时生效；mask 存 AG_AUX
+fn ag_dropout(a n rate) {
+  if rate <= 0.0 {
+    return a
+  }
+  let c = ag_new(4 n a -1 n 0 0 rate)
+  let oa = a * MAXE
+  let oc = c * MAXE
+  let scale = 1.0 / (1.0 - rate)
+  let i = 0
+  while i < n {
+    if rnd() < rate {
+      AG_AUX[oc + i] = 0.0
+      AG_V[oc + i] = 0.0
+    } else {
+      AG_AUX[oc + i] = scale
+      AG_V[oc + i] = AG_V[oa + i] * scale
+    }
+    i = i + 1
+  }
+  return c
+}
+
+// softmax 交叉熵（batch 平均，含 label smoothing）
+fn ag_softmax_ce(logits M C labels eps) {
+  let id = ag_new(5 1 logits -1 M C 0 eps)
+  let off = id * MAXE
+  let ol = logits * MAXE
+  let lblBase = id * MAXLBL
+  let lossSum = 0.0
+  let i = 0
+  while i < M {
+    let y = labels[i]
+    AG_LBL[lblBase + i] = y
+    let mx = AG_V[ol + i * C]
+    let j = 1
+    while j < C {
+      if AG_V[ol + i * C + j] > mx {
+        mx = AG_V[ol + i * C + j]
+      }
+      j = j + 1
+    }
+    let z = 0.0
+    j = 0
+    while j < C {
+      z = z + exp(AG_V[ol + i * C + j] - mx)
+      j = j + 1
+    }
+    let py = exp(AG_V[ol + i * C + y] - mx) / z
+    if eps > 0.0 {
+      py = (1.0 - eps) * py + eps / toFloat(C)
+    }
+    if py < 0.000000000001 {
+      py = 0.000000000001
+    }
+    lossSum = lossSum - log(py)
+    i = i + 1
+  }
+  AG_V[off] = lossSum / toFloat(M)
+  return id
+}
+
+// ================= 反向 =================
+fn ag_backward() {
+  let rootOff = AG_ROOT * MAXE
+  AG_G[rootOff] = 1.0
+  let id = AG_LEN - 1
+  while id >= 0 {
+    let kind = AG_KIND[id]
+    let off = id * MAXE
+    if kind == 1 {
+      // matmul
+      let a = AG_A[id]
+      let b = AG_B[id]
+      let M = AG_M1[id]
+      let N = AG_M2[id]
+      let P = AG_M3[id]
+      let oa = a * MAXE
+      let ob = b * MAXE
+      let i = 0
+      while i < M {
+        let j = 0
+        while j < P {
+          let dc = AG_G[off + i * P + j]
+          if dc != 0.0 {
+            let k = 0
+            while k < N {
+              AG_G[oa + i * N + k] = AG_G[oa + i * N + k] + dc * AG_V[ob + k * P + j]
+              AG_G[ob + k * P + j] = AG_G[ob + k * P + j] + AG_V[oa + i * N + k] * dc
+              k = k + 1
+            }
+          }
+          j = j + 1
+        }
+        i = i + 1
+      }
+    } else if kind == 2 {
+      // add bias
+      let a = AG_A[id]
+      let bias = AG_B[id]
+      let M = AG_M1[id]
+      let P = AG_M2[id]
+      let oa = a * MAXE
+      let ob = bias * MAXE
+      let i = 0
+      while i < M {
+        let j = 0
+        while j < P {
+          let dc = AG_G[off + i * P + j]
+          AG_G[oa + i * P + j] = AG_G[oa + i * P + j] + dc
+          AG_G[ob + j] = AG_G[ob + j] + dc
+          j = j + 1
+        }
+        i = i + 1
+      }
+    } else if kind == 3 {
+      // relu
+      let a = AG_A[id]
+      let n = AG_M1[id]
+      let oa = a * MAXE
+      let i = 0
+      while i < n {
+        if AG_V[off + i] > 0.0 {
+          AG_G[oa + i] = AG_G[oa + i] + AG_G[off + i]
+        }
+        i = i + 1
+      }
+    } else if kind == 4 {
+      // dropout
+      let a = AG_A[id]
+      let n = AG_M1[id]
+      let oa = a * MAXE
+      let i = 0
+      while i < n {
+        AG_G[oa + i] = AG_G[oa + i] + AG_G[off + i] * AG_AUX[off + i]
+        i = i + 1
+      }
+    } else if kind == 5 {
+      // softmax cross entropy
+      let logits = AG_A[id]
+      let M = AG_M1[id]
+      let C = AG_M2[id]
+      let eps = AG_F1[id]
+      let ol = logits * MAXE
+      let lblBase = id * MAXLBL
+      let scale = 1.0 / toFloat(M)
+      let i = 0
+      while i < M {
+        let y = toInt(AG_LBL[lblBase + i])
+        let mx = AG_V[ol + i * C]
+        let j = 1
+        while j < C {
+          if AG_V[ol + i * C + j] > mx {
+            mx = AG_V[ol + i * C + j]
+          }
+          j = j + 1
+        }
+        let z = 0.0
+        j = 0
+        while j < C {
+          z = z + exp(AG_V[ol + i * C + j] - mx)
+          j = j + 1
+        }
+        let py = exp(AG_V[ol + i * C + y] - mx) / z
+        let ps = (1.0 - eps) * py + eps / toFloat(C)
+        if ps < 0.000000000001 {
+          ps = 0.000000000001
+        }
+        j = 0
+        while j < C {
+          let p = exp(AG_V[ol + i * C + j] - mx) / z
+          let dj = p
+          if j == y {
+            dj = dj - 1.0
+          }
+          AG_G[ol + i * C + j] = AG_G[ol + i * C + j] + (1.0 - eps) * py * dj / ps * scale
+          j = j + 1
+        }
+        i = i + 1
+      }
+    }
+    id = id - 1
+  }
+}
+
+// ================= 参数与优化器 =================
+W1 = [0.0]
+b1 = [0.0]
+W2 = [0.0]
+b2 = [0.0]
+
+// AdamW 一阶/二阶矩
+MW1 = [0.0]
+VW1 = [0.0]
+Mb1 = [0.0]
+Vb1 = [0.0]
+MW2 = [0.0]
+VW2 = [0.0]
+Mb2 = [0.0]
+Vb2 = [0.0]
+ADAM_T = 0
+
+LID_W1 = -1
+LID_b1 = -1
+LID_W2 = -1
+LID_b2 = -1
+
+fn init_params(seedVal) {
+  seed_rng(seedVal)
+  let s1 = sqrt(2.0 / IN)
+  let s2 = sqrt(2.0 / HID)
+  // 索引 0 覆盖占位元素，其余 push 补齐（避免长度 +1 的空洞）
+  W1[0] = randn() * s1
+  let j = 1
+  while j < HID * IN {
+    push(W1 randn() * s1)
+    j = j + 1
+  }
+  b1[0] = 0.0
+  j = 1
+  while j < HID {
+    push(b1 0.0)
+    j = j + 1
+  }
+  W2[0] = randn() * s2
+  j = 1
+  while j < OUT * HID {
+    push(W2 randn() * s2)
+    j = j + 1
+  }
+  b2[0] = 0.0
+  j = 1
+  while j < OUT {
+    push(b2 0.0)
+    j = j + 1
+  }
+  MW1 = zeros(HID * IN)
+  VW1 = zeros(HID * IN)
+  Mb1 = zeros(HID)
+  Vb1 = zeros(HID)
+  MW2 = zeros(OUT * HID)
+  VW2 = zeros(OUT * HID)
+  Mb2 = zeros(OUT)
+  Vb2 = zeros(OUT)
+}
+
+fn param_count() {
+  return len(W1) + len(b1) + len(W2) + len(b2)
+}
+
+// batch 前向：返回 loss 节点
+fn ag_forward(x y M train) {
+  AG_LEN = 0
+  let lx = ag_leaf(x M * IN)
+  LID_W1 = ag_leaf(W1 HID * IN)
+  let z1 = ag_matmul(lx LID_W1 M IN HID)
+  LID_b1 = ag_leaf(b1 HID)
+  let a1 = ag_add_bias(z1 LID_b1 M HID)
+  let h = ag_relu(a1 M * HID)
+  let hd = h
+  if train == 1 {
+    hd = ag_dropout(h M * HID DROPOUT)
+  }
+  LID_W2 = ag_leaf(W2 OUT * HID)
+  let z2 = ag_matmul(hd LID_W2 M HID OUT)
+  LID_b2 = ag_leaf(b2 OUT)
+  let a2 = ag_add_bias(z2 LID_b2 M OUT)
+  AG_LOGITS = a2
+  AG_ROOT = ag_softmax_ce(a2 M OUT y LABEL_SMOOTH)
+  return AG_ROOT
+}
+
+fn grad_norm() {
+  let total = 0.0
+  let ids = [LID_W1 LID_b1 LID_W2 LID_b2]
+  let i = 0
+  while i < 4 {
+    let off = ids[i] * MAXE
+    let n = 0
+    if i == 0 {
+      n = HID * IN
+    } else if i == 1 {
+      n = HID
+    } else if i == 2 {
+      n = OUT * HID
+    } else {
+      n = OUT
+    }
+    let j = 0
+    while j < n {
+      total = total + AG_G[off + j] * AG_G[off + j]
+      j = j + 1
+    }
+    i = i + 1
+  }
+  return sqrt(total)
+}
+
+fn clip_grads(clip) {
+  let norm = grad_norm()
+  if norm <= clip {
+    return 0.0
+  }
+  let s = clip / (norm + 0.000000001)
+  let ids = [LID_W1 LID_b1 LID_W2 LID_b2]
+  let i = 0
+  while i < 4 {
+    let off = ids[i] * MAXE
+    let n = 0
+    if i == 0 {
+      n = HID * IN
+    } else if i == 1 {
+      n = HID
+    } else if i == 2 {
+      n = OUT * HID
+    } else {
+      n = OUT
+    }
+    let j = 0
+    while j < n {
+      AG_G[off + j] = AG_G[off + j] * s
+      j = j + 1
+    }
+    i = i + 1
+  }
+  return norm
+}
+
+fn adamw_one(W m v node n lr b1t b2t wd) {
+  let off = node * MAXE
+  let i = 0
+  while i < n {
+    let g = AG_G[off + i]
+    m[i] = 0.9 * m[i] + 0.1 * g
+    v[i] = 0.999 * v[i] + 0.001 * g * g
+    let mhat = m[i] / (1.0 - b1t)
+    let vhat = v[i] / (1.0 - b2t)
+    W[i] = W[i] - lr * (mhat / (sqrt(vhat) + 0.00000001) + wd * W[i])
+    i = i + 1
+  }
+}
+
+fn adamw_step(lr) {
+  ADAM_T = ADAM_T + 1
+  let b1t = pow(0.9 toFloat(ADAM_T))
+  let b2t = pow(0.999 toFloat(ADAM_T))
+  adamw_one(W1 MW1 VW1 LID_W1 HID * IN lr b1t b2t WEIGHT_DECAY)
+  adamw_one(b1 Mb1 Vb1 LID_b1 HID lr b1t b2t 0.0)
+  adamw_one(W2 MW2 VW2 LID_W2 OUT * HID lr b1t b2t WEIGHT_DECAY)
+  adamw_one(b2 Mb2 Vb2 LID_b2 OUT lr b1t b2t 0.0)
+}
+
+// warmup + cosine
+fn lr_at(step total) {
+  if step < WARMUP {
+    return BASE_LR * toFloat(step + 1) / toFloat(WARMUP)
+  }
+  let t = toFloat(step - WARMUP) / toFloat(total - WARMUP)
+  if t > 1.0 {
+    t = 1.0
+  }
+  return 0.5 * BASE_LR * (1.0 + cos(3.141592653589793 * t))
+}
+
+// ================= 评估（不经 tape，快路径） =================
+ACT = [0.0]
+PROBS = [0.0]
+
+fn init_eval_buffers() {
+  let i = 1
+  while i < HID {
+    push(ACT 0.0)
+    i = i + 1
+  }
+  i = 1
+  while i < OUT {
+    push(PROBS 0.0)
+    i = i + 1
+  }
+}
+
+fn forward_plain(x) {
+  let j = 0
+  while j < HID {
+    let acc = b1[j]
+    let i = 0
+    while i < IN {
+      acc = acc + W1[i * HID + j] * x[i]
+      i = i + 1
+    }
+    if acc > 0.0 {
+      ACT[j] = acc
+    } else {
+      ACT[j] = 0.0
+    }
+    j = j + 1
+  }
+  let k = 0
+  while k < OUT {
+    let acc = b2[k]
+    let j2 = 0
+    while j2 < HID {
+      acc = acc + W2[j2 * OUT + k] * ACT[j2]
+      j2 = j2 + 1
+    }
+    PROBS[k] = acc
+    k = k + 1
+  }
+  let mx = PROBS[0]
+  k = 1
+  while k < OUT {
+    if PROBS[k] > mx {
+      mx = PROBS[k]
+    }
+    k = k + 1
+  }
+  let z = 0.0
+  k = 0
+  while k < OUT {
+    PROBS[k] = exp(PROBS[k] - mx)
+    z = z + PROBS[k]
+    k = k + 1
+  }
+  k = 0
+  while k < OUT {
+    PROBS[k] = PROBS[k] / z
+    k = k + 1
+  }
+}
+
+fn predict_plain(x) {
+  forward_plain(x)
+  let best = 0
+  let k = 1
+  while k < OUT {
+    if PROBS[k] > PROBS[best] {
+      best = k
+    }
+    k = k + 1
+  }
+  return best
+}
+
+fn accuracy(xs ys n) {
+  let correct = 0
+  let i = 0
+  while i < n {
+    let x = slice(xs i * IN i * IN + IN)
+    if predict_plain(x) == ys[i] {
+      correct = correct + 1
+    }
+    i = i + 1
+  }
+  return correct / toFloat(n)
+}
+
+// ================= 梯度对拍 =================
+// 小网络 2x4 -> 3 -> 3；输入/标签固定，参数用局部数组，不碰全局权重
+GX = [1.0 0.5 -0.5 0.0 0.25 0.75 -0.25 0.5]
+GY = [0.0 2.0]
+TINY_LID_W1 = -1
+TINY_LID_b1 = -1
+TINY_LID_W2 = -1
+TINY_LID_b2 = -1
+// 对拍用小网络参数放全局：CLC 下"数组形参"会丢元素类型，
+// ag_leaf 若拿到 int 视图会把权重截成 0，数值梯度恒为 0。
+TW1 = [0.0]
+TB1 = [0.0]
+TW2 = [0.0]
+TB2 = [0.0]
+
+fn tiny_grad_loss() {
+  AG_LEN = 0
+  let lx = ag_leaf(GX 8)
+  let nw1 = ag_leaf(TW1 12)
+  TINY_LID_W1 = nw1
+  let z1 = ag_matmul(lx nw1 2 4 3)
+  let nb1 = ag_leaf(TB1 3)
+  TINY_LID_b1 = nb1
+  let a1 = ag_add_bias(z1 nb1 2 3)
+  let h = ag_relu(a1 6)
+  let nw2 = ag_leaf(TW2 9)
+  TINY_LID_W2 = nw2
+  let z2 = ag_matmul(h nw2 2 3 3)
+  let nb2 = ag_leaf(TB2 3)
+  TINY_LID_b2 = nb2
+  let a2 = ag_add_bias(z2 nb2 2 3)
+  AG_ROOT = ag_softmax_ce(a2 2 3 GY 0.0)
+}
+
+// 对第 which 个参数数组的前 cnt 个分量做中心差分对拍
+// which: 0=W1 1=b1 2=W2 3=b2
+fn gc_diff(which analytic node cnt) {
+  let worst = 0.0
+  let i = 0
+  while i < cnt {
+    let base = 0.0
+    if which == 0 {
+      base = TW1[i]
+    } else if which == 1 {
+      base = TB1[i]
+    } else if which == 2 {
+      base = TW2[i]
+    } else {
+      base = TB2[i]
+    }
+    let eps = 0.0001
+    if which == 0 {
+      TW1[i] = base + eps
+    } else if which == 1 {
+      TB1[i] = base + eps
+    } else if which == 2 {
+      TW2[i] = base + eps
+    } else {
+      TB2[i] = base + eps
+    }
+    tiny_grad_loss()
+    let lp = AG_V[AG_ROOT * MAXE]
+    if which == 0 {
+      TW1[i] = base - eps
+    } else if which == 1 {
+      TB1[i] = base - eps
+    } else if which == 2 {
+      TW2[i] = base - eps
+    } else {
+      TB2[i] = base - eps
+    }
+    tiny_grad_loss()
+    let lm = AG_V[AG_ROOT * MAXE]
+    if which == 0 {
+      TW1[i] = base
+    } else if which == 1 {
+      TB1[i] = base
+    } else if which == 2 {
+      TW2[i] = base
+    } else {
+      TB2[i] = base
+    }
+    let numeric = (lp - lm) / (2.0 * eps)
+    let d = analytic[i] - numeric
+    if d < 0.0 {
+      d = -d
+    }
+    let denom = numeric
+    if denom < 0.0 {
+      denom = -denom
+    }
+    if denom < 1.0 {
+      denom = 1.0
+    }
+    if d / denom > worst {
+      worst = d / denom
+    }
+    i = i + 1
+  }
+  return worst
+}
+
+fn ag_grad_check() {
+  // 27 个参数：W1 12 + b1 3 + W2 9 + b2 3
+  seed_rng(7)
+  let pool = []
+  let i = 0
+  while i < 27 {
+    push(pool rnd() * 2.0 - 1.0)
+    i = i + 1
+  }
+  TW1 = slice(pool 0 12)
+  TB1 = slice(pool 12 15)
+  TW2 = slice(pool 15 24)
+  TB2 = slice(pool 24 27)
+
+  tiny_grad_loss()
+  ag_backward()
+
+  // 先保存未扰动图的解析梯度（用 push 复制，避免 slice 在 CLC 下的元素类型推断差异）
+  let aw1 = []
+  let ab1 = []
+  let aw2 = []
+  let ab2 = []
+  let gi = 0
+  while gi < 6 {
+    push(aw1 AG_G[TINY_LID_W1 * MAXE + gi])
+    gi = gi + 1
+  }
+  gi = 0
+  while gi < 3 {
+    push(ab1 AG_G[TINY_LID_b1 * MAXE + gi])
+    push(ab2 AG_G[TINY_LID_b2 * MAXE + gi])
+    gi = gi + 1
+  }
+  gi = 0
+  while gi < 4 {
+    push(aw2 AG_G[TINY_LID_W2 * MAXE + gi])
+    gi = gi + 1
+  }
+
+  let worst = gc_diff(0 aw1 TINY_LID_W1 6)
+  let t2 = gc_diff(1 ab1 TINY_LID_b1 3)
+  if t2 > worst {
+    worst = t2
+  }
+  let t3 = gc_diff(2 aw2 TINY_LID_W2 4)
+  if t3 > worst {
+    worst = t3
+  }
+  let t4 = gc_diff(3 ab2 TINY_LID_b2 3)
+  if t4 > worst {
+    worst = t4
+  }
+  print("梯度对拍：W1/b1/W2/b2 最大相对误差 = " + toString(worst))
+  return worst
+}
+
+// ================= 训练主流程 =================
+fn main() {
+  print("==============================================================")
+  print(" autograd · SeedLang 反向自动微分 + AdamW")
+  print(" 结构 63-24-10  ReLU + Dropout + Softmax-CE")
+  print(" 优化 AdamW  lr=warmup+cosine  clip=1.0  wd=0.01  smooth=0.05")
+  print("==============================================================")
+
+  ag_init()
+  init_params(20261103)
+  init_eval_buffers()
+  print("可训练参数 " + toString(param_count()) + " 个   节点容量 " + toString(MAXN) + "   单节点元素上限 " + toString(MAXE))
+
+  ag_grad_check()
+
+  let trX = zeros(TR_N * IN)
+  let trY = zeros(TR_N)
+  let teX = zeros(TE_N * IN)
+  let teY = zeros(TE_N)
+  fill_dataset(teX teY TE_N 0.01 20261102)
+  print("")
+
+  let t0 = time()
+  let idx = []
+  let i = 0
+  while i < TR_N {
+    push(idx i)
+    i = i + 1
+  }
+
+  let epoch = 1
+  while epoch <= EPOCHS {
+    let epStart = time()
+    // 在线增强：每个 epoch 重新合成训练集
+    fill_dataset(trX trY TR_N 0.01 20261101 + epoch)
+    // Fisher-Yates
+    let q = TR_N - 1
+    while q > 0 {
+      let r = rnd_int(q + 1)
+      let tmp = idx[q]
+      idx[q] = idx[r]
+      idx[r] = tmp
+      q = q - 1
+    }
+
+    let totalLoss = 0.0
+    let batches = 0
+    let b0 = 0
+    while b0 < TR_N {
+      let bn = BATCH
+      if b0 + bn > TR_N {
+        bn = TR_N - b0
+      }
+      let bx = []
+      let by = []
+      let s = 0
+      while s < bn {
+        let p = idx[b0 + s]
+        let j = 0
+        while j < IN {
+          push(bx trX[p * IN + j])
+          j = j + 1
+        }
+        push(by trY[p])
+        s = s + 1
+      }
+
+      let lossNode = ag_forward(bx by bn 1)
+      totalLoss = totalLoss + AG_V[lossNode * MAXE]
+      ag_backward()
+      clip_grads(CLIP_NORM)
+      let lr = lr_at(ADAM_T EPOCHS * toInt(TR_N / BATCH))
+      adamw_step(lr)
+      b0 = b0 + bn
+      batches = batches + 1
+    }
+
+    let trAcc = accuracy(trX trY TR_N)
+    let teAcc = accuracy(teX teY TE_N)
+    print("epoch " + toString(epoch) + "/" + toString(EPOCHS) +
+          "  loss " + toString(round(totalLoss / toFloat(batches) * 10000) / 10000) +
+          "  acc(train) " + toString(round(trAcc * 1000) / 10) + "%" +
+          "  acc(test) " + toString(round(teAcc * 1000) / 10) + "%" +
+          "  " + toString(round(time() - epStart)) + " ms")
+    epoch = epoch + 1
+  }
+
+  print("")
+  print("训练完成，总耗时 " + toString(round(time() - t0)) + " ms")
+  print("最终测试集准确率 " + toString(round(accuracy(teX teY TE_N) * 10000) / 100) + "%")
+  print("AdamW 步数 " + toString(ADAM_T) + "   最终学习率 " + toString(round(lr_at(ADAM_T EPOCHS * toInt(TR_N / BATCH)) * 100000) / 100000))
+}
+
+main()

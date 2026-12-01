@@ -1,0 +1,830 @@
+// lnn_core.seed —— 全局常量、PRNG、数据构造与 GPU tape（ag_*）
+
+B = 16          // 并行序列数（batch）
+L = 16          // 每步 token 数 / 序列长度
+IN = 6          // 输入维度
+H = 32          // 隐状态维度
+C = 8           // 类别数
+DT = 0.5        // 离散时间步长
+
+MAXN = 8192     // tape 预分配容量；超出由 ag_new 显式报错（真正的硬限制是 GPU 句柄池 SL_GT_MAX=1024）
+NSEQ = 640      // 总序列数
+EPOCHS = 20
+BATCHES = 40    // = NSEQ / B
+NVAL = 8        // 最后 NVAL 批留作验证集（held-out）
+NTRAIN = BATCHES - NVAL
+LR0 = 0.01      // 基础学习率（各实验按 epoch 余弦衰减，见 lr_epoch）
+LR = 0.01       // 当前学习率（由 lr_epoch 更新）
+B1 = 0.9
+B2 = 0.999
+EPS = 0.00000001
+WD = 0.0001     // 矩阵参数的 AdamW 权重衰减
+FD_EPS = 0.01
+
+rngState = 20261201
+
+// 多种子复现：允许通过命令行参数覆盖 PRNG 种子（默认不变）。
+// CLC 原生产物中 argv 为 [exe, ...args]；VM 中 process.argv 末尾也是显式参数，
+// 非数字项 parseInt 得 0，故用较大阈值只接受显式传入的种子。
+// "sweep" 参数表示只跑长距离遗忘扫描（跳过前置实验），便于低成本多种子。
+ARGSV = args()
+NARGV = len(ARGSV)
+ARGSEED = 0
+SWEEP_ONLY = 0
+SLOW_ON = 0
+FLOOR_ON = 0
+BASE_ON = 0
+S512_ON = 0
+SHORT_ON = 0
+let ai = 0
+while ai < NARGV {
+  if ARGSV[ai] == "sweep" {
+    SWEEP_ONLY = 1
+  } else if ARGSV[ai] == "slow" {
+    SLOW_ON = 1
+  } else if ARGSV[ai] == "floor" {
+    FLOOR_ON = 1
+  } else if ARGSV[ai] == "base" {
+    BASE_ON = 1
+  } else if ARGSV[ai] == "s512" {
+    S512_ON = 1
+  } else if ARGSV[ai] == "short" {
+    SHORT_ON = 1
+  } else {
+    let av = parseInt(ARGSV[ai])
+    if av > 100000 {
+      ARGSEED = av
+    }
+  }
+  ai = ai + 1
+}
+if ARGSEED > 100000 {
+  rngState = ARGSEED
+}
+
+fn rnd() {
+  rngState = (rngState * 16807) % 2147483647
+  return rngState / 2147483647.0
+}
+
+fn zeros(n: int) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out 0.0)
+    i = i + 1
+  }
+  return out
+}
+
+fn init_w(n: int scale: double) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out scale * (rnd() * 2.0 - 1.0))
+    i = i + 1
+  }
+  return out
+}
+
+// 带偏置的初始化：围绕 val 抖动（每个元素仍只消耗一次 rnd，便于和 init_w 对拍）
+fn init_bias(n: int val: double jitter: double) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out val + jitter * (rnd() * 2.0 - 1.0))
+    i = i + 1
+  }
+  return out
+}
+
+fn fabsd(x: double) {
+  if x < 0.0 {
+    return -x
+  }
+  return x
+}
+
+// 有限差分 / 解析梯度对拍报告（各实验模块共用）
+fn report(tag: string num: double ana: double) {
+  let d = fabsd(num - ana)
+  let tol = 0.003 + 0.03 * fabsd(ana)
+  if d > tol {
+    print("FAIL " + tag + "  fd=" + toString(round(num * 1000000.0) / 1000000.0) +
+          "  tape=" + toString(round(ana * 1000000.0) / 1000000.0) +
+          "  diff=" + toString(round(d * 1000000.0) / 1000000.0))
+    return 1
+  }
+  print("PASS " + tag + "  fd=" + toString(round(num * 1000000.0) / 1000000.0) +
+        "  tape=" + toString(round(ana * 1000000.0) / 1000000.0) +
+        "  diff=" + toString(round(d * 1000000.0) / 1000000.0))
+  return 0
+}
+
+// 每个 epoch 的余弦学习率（前 10% epoch 线性 warmup），写入全局 LR
+fn lr_epoch(ep: int total: int) {
+  let frac = toFloat(ep) / toFloat(total)
+  let base = 0.1 + 0.9 * 0.5 * (1.0 + cos(3.141592653589793 * frac))
+  let warmN = total / 10
+  if warmN < 1 {
+    warmN = 1
+  }
+  if ep < warmN {
+    base = base * toFloat(ep + 1) / toFloat(warmN)
+  }
+  LR = LR0 * base
+}
+
+fn lr_reset() {
+  LR = LR0
+}
+
+// ---------------- 数据：time-major（先时间后序列） ----------------
+CUE = []
+DX = []
+DY = []
+
+fn build_data() {
+  let c = 0
+  while c < C {
+    let j = 0
+    while j < IN {
+      push(CUE rnd() * 2.0 - 1.0)
+      j = j + 1
+    }
+    c = c + 1
+  }
+  // 每条序列随机分配一个类别（而不是 s % C 的固定轮转），
+  // 迫使模型真正读取 t=0 的 cue，而不能靠批内位置猜类别。
+  let scls = []
+  let s0 = 0
+  while s0 < NSEQ {
+    let cls = toInt(rnd() * toFloat(C))
+    if cls >= C {
+      cls = C - 1
+    }
+    push(scls cls)
+    s0 = s0 + 1
+  }
+  let t = 0
+  while t < L {
+    let s = 0
+    while s < NSEQ {
+      let cls = scls[s]
+      let j = 0
+      while j < IN {
+        let nz = (rnd() - 0.5) * 0.1
+        if t == 0 {
+          nz = nz + CUE[cls * IN + j]
+        }
+        push(DX nz)
+        j = j + 1
+      }
+      push(DY toFloat(cls))
+      s = s + 1
+    }
+    t = t + 1
+  }
+}
+
+// ---------------- tape ----------------
+// KIND: 0=leaf 1=matmul 2=addcols 3=relu 4=softmax-CE 6=scale 8=add 10=mul
+//       21=批量 matmul 22=掩码广播加 23=批内求和 24=批量转置（头维度批处理）
+
+AG_KIND = []
+AG_H = []
+AG_GRAD = []
+AG_P1 = []
+AG_P2 = []
+AG_M = []
+AG_N = []
+AG_P = []
+AG_F = []
+AG_BATCH = []    // kind 21/23/24 的 batch 数
+AG_MODE = []     // kind 21 的 GEMM 布局（0/1/2）
+AG_SHARE = []    // kind 21：1 = 左操作数在所有 batch 间共享
+AG_LEN = 0
+// 多根（逐步 CE）时的根种子权重：单根任务为 1，按步平均的任务为 1/L
+CE_W = 1.0
+
+ROOTS = []
+ROOTN = 0
+CE_LBL = []      // 与 ROOTS 对齐的标签 handle（用于统计准确率）
+CE_CORRECT = 0   // 当前前向累计的正确样本数
+CE_TOTAL = 0     // 当前前向累计的样本数
+ACC_ON = 0       // 1 = 在 CE 处顺带统计准确率
+LAST_ACC = 0.0
+// 逐时间步准确率：ACC_STEP_* 为当前前向；VAL_STEP_* 为验证集累计
+// 长度按 MAXSTEPS 预留，长程遗忘扫描时把 ACC_STEPS 调到 S 即可复用
+MAXSTEPS = 512
+ACC_STEPS = L
+ACC_STEP_C = []
+ACC_STEP_T = []
+VAL_STEP_C = []
+VAL_STEP_T = []
+
+PV = -1
+PCV = -1
+PWX = -1
+PBX = -1
+PWC = -1
+PBC = -1
+
+fn ag_rid(arr: [double] i: int) {
+  return toInt(arr[i])
+}
+
+// GPU 张量池耗尽时分配会返回 0 句柄并置错误码（读后清零），
+// 不检查就会静默算出错误数值。每个 epoch / 每次评估后调用。
+fn gpu_err_check(tag: string) {
+  let e = gpuTensorError()
+  if e != 0 {
+    print("FAIL GPU tensor error " + toString(e) + " at " + tag)
+    exit(1)
+  }
+}
+
+fn ag_init() {
+  let i = 0
+  while i < MAXN {
+    push(AG_KIND 0)
+    push(AG_H 0.0)
+    push(AG_GRAD 0.0)
+    push(AG_P1 0)
+    push(AG_P2 0)
+    push(AG_M 0)
+    push(AG_N 0)
+    push(AG_P 0)
+    push(AG_F 0.0)
+    push(AG_BATCH 0)
+    push(AG_MODE 0)
+    push(AG_SHARE 0)
+    i = i + 1
+  }
+  i = 0
+  while i < MAXSTEPS {
+    push(ROOTS 0)
+    push(ACC_STEP_C 0)
+    push(ACC_STEP_T 0)
+    push(VAL_STEP_C 0)
+    push(VAL_STEP_T 0)
+    i = i + 1
+  }
+}
+
+fn ag_reset() {
+  let i = 0
+  while i < AG_LEN {
+    AG_KIND[i] = 0
+    AG_H[i] = 0.0
+    AG_GRAD[i] = 0.0
+    AG_P1[i] = 0
+    AG_P2[i] = 0
+    AG_M[i] = 0
+    AG_N[i] = 0
+    AG_P[i] = 0
+    AG_F[i] = 0.0
+    AG_BATCH[i] = 0
+    AG_MODE[i] = 0
+    AG_SHARE[i] = 0
+    i = i + 1
+  }
+  AG_LEN = 0
+  ROOTN = 0
+  CE_CORRECT = 0
+  CE_TOTAL = 0
+  i = 0
+  while i < ACC_STEPS {
+    ACC_STEP_C[i] = 0
+    ACC_STEP_T[i] = 0
+    i = i + 1
+  }
+}
+
+fn ag_new(kind: int h: int pa: int pb: int d1: int d2: int d3: int) {
+  if AG_LEN >= MAXN {
+    print("FAIL tape overflow: MAXN=" + toString(MAXN))
+    exit(1)
+  }
+  let id = AG_LEN
+  AG_LEN = AG_LEN + 1
+  AG_KIND[id] = kind
+  AG_H[id] = h
+  AG_GRAD[id] = 0.0
+  AG_P1[id] = pa
+  AG_P2[id] = pb
+  AG_M[id] = d1
+  AG_N[id] = d2
+  AG_P[id] = d3
+  AG_BATCH[id] = 0
+  AG_MODE[id] = 0
+  AG_SHARE[id] = 0
+  return id
+}
+
+fn ag_leaf(h: int) {
+  return ag_new(0 h -1 -1 0 0 0)
+}
+
+fn ag_matmul(a: int b: int mm: int nn: int pp: int) {
+  let h = gpuTensorMatmul(AG_H[a] AG_H[b] mm nn pp)
+  return ag_new(1 h a b mm nn pp)
+}
+
+fn ag_addcols(a: int b: int mm: int nn: int) {
+  let h = gpuTensorAddCols(AG_H[a] AG_H[b] mm nn)
+  return ag_new(2 h a b mm nn 0)
+}
+
+fn ag_relu(a: int cnt: int) {
+  let h = gpuTensorScale(AG_H[a] 1.0 cnt)
+  gpuTensorRelu(h cnt)
+  return ag_new(3 h a -1 cnt 0 0)
+}
+
+fn ag_scale(a: int sv: double cnt: int) {
+  let h = gpuTensorScale(AG_H[a] sv cnt)
+  let id = ag_new(6 h a -1 cnt 0 0)
+  AG_F[id] = sv
+  return id
+}
+
+fn ag_add(a: int b: int cnt: int) {
+  let h = gpuTensorAdd(AG_H[a] AG_H[b] cnt)
+  return ag_new(8 h a b cnt 0 0)
+}
+
+fn ag_mul(a: int b: int cnt: int) {
+  let h = gpuTensorMul(AG_H[a] AG_H[b] cnt)
+  return ag_new(10 h a b cnt 0 0)
+}
+
+fn ag_sigmoid(a: int cnt: int) {
+  let h = gpuTensorScale(AG_H[a] 1.0 cnt)
+  gpuTensorSigmoid(h cnt)
+  return ag_new(11 h a -1 cnt 0 0)
+}
+
+fn ag_tanh(a: int cnt: int) {
+  let h = gpuTensorScale(AG_H[a] 1.0 cnt)
+  gpuTensorTanh(h cnt)
+  return ag_new(12 h a -1 cnt 0 0)
+}
+
+fn ag_transpose(a: int mm: int nn: int) {
+  let h = gpuTensorTranspose(AG_H[a] mm nn)
+  return ag_new(13 h a -1 mm nn 0)
+}
+
+fn ag_softmax(a: int mm: int nn: int) {
+  let h = gpuTensorSoftmax(AG_H[a] mm nn)
+  return ag_new(14 h a -1 mm nn 0)
+}
+
+fn ag_layernorm(a: int mm: int nn: int) {
+  let h = gpuTensorLayernorm(AG_H[a] mm nn 0.00001)
+  return ag_new(15 h a -1 mm nn 0)
+}
+
+// 连续切片：从 [total] 中取 [off, off+n)
+fn ag_gather(a: int off: int n: int total: int) {
+  let h = gpuTensorGather(AG_H[a] off n)
+  return ag_new(16 h a -1 off n total)
+}
+
+fn ag_exp(a: int cnt: int) {
+  let h = gpuTensorExp(AG_H[a] cnt)
+  return ag_new(17 h a -1 cnt 0 0)
+}
+
+fn ag_sub(a: int b: int cnt: int) {
+  let h = gpuTensorSub(AG_H[a] AG_H[b] cnt)
+  return ag_new(18 h a b cnt 0 0)
+}
+
+// x [M,N] 与按列向量 g [N] 逐元素相乘
+fn ag_mulcols(a: int b: int mm: int nn: int) {
+  let h = gpuTensorMulCols(AG_H[a] AG_H[b] mm nn)
+  return ag_new(19 h a b mm nn 0)
+}
+
+// 融合 RoPE（kind 20）：out[i] = x[i]*cos[i] + x[i^1]*sin[i]（行内 pair 互换）
+// c/s 为 cos/sin 叶节点（按行位置），cnt=总元素数，wd=每行维度。
+// AG_N 在这里存 sin 的句柄（整数），AG_P 存 wd。
+fn ag_rope(a: int c: int s: int cnt: int wd: int) {
+  let h = gpuTensorRope(AG_H[a] AG_H[c] AG_H[s] cnt wd 0)
+  let id = ag_new(20 h a c cnt wd wd)
+  AG_N[id] = toInt(AG_H[s])
+  return id
+}
+
+// ---------------- 头维度批处理（GBAT）节点 ----------------
+// 张量布局统一为 head-major：[batch][rows][cols] 连续。
+// share=1 表示左操作数在所有 batch 间共用（stride=0，例如 q/k/v 共用的 LN 输出），
+// 反向时它的梯度要对 batch 求和。
+
+fn ag_mmB(a: int b: int mm: int nn: int pp: int batch: int mode: int share: int) {
+  let h = gpuTensorMatmulB(AG_H[a] AG_H[b] mm nn pp batch mode)
+  let id = ag_new(21 h a b mm nn pp)
+  AG_BATCH[id] = batch
+  AG_MODE[id] = mode
+  AG_SHARE[id] = share
+  return id
+}
+
+// 掩码广播加：O[i] = X[i] + MK[i % period]，掩码按 batch 维重复。
+// mk 直接是张量 handle（常量掩码，不走 tape 节点）。
+fn ag_addmask(a: int mk: int cnt: int period: int) {
+  let h = gpuTensorAddMask(AG_H[a] mk cnt period)
+  return ag_new(22 h a -1 cnt period 0)
+}
+
+// 批内求和：[batch][n] → [n]
+fn ag_headsum(a: int n: int batch: int) {
+  let h = gpuTensorSumBatch(AG_H[a] n batch)
+  let id = ag_new(23 h a -1 n batch 0)
+  AG_BATCH[id] = batch
+  return id
+}
+
+// 批量转置：[batch][M][N] → [batch][N][M]
+fn ag_transposeB(a: int mm: int nn: int batch: int) {
+  let h = gpuTensorTransposeB(AG_H[a] mm nn batch)
+  let id = ag_new(24 h a -1 mm nn batch)
+  AG_BATCH[id] = batch
+  return id
+}
+
+fn ag_ce(a: int labels: int hLoss: int mm: int cc: int off: int) {  if ACC_ON == 1 {
+    let lv = gpuTensorTo(AG_H[a] mm * cc)
+    let yv = gpuTensorTo(labels mm)
+    let i = 0
+    while i < mm {
+      let best = 0
+      let bv = lv[i * cc]
+      let j = 1
+      while j < cc {
+        if lv[i * cc + j] > bv {
+          bv = lv[i * cc + j]
+          best = j
+        }
+        j = j + 1
+      }
+      let ts = toInt((off + i) / B)
+      if ts < 0 {
+        ts = 0
+      }
+      if ts >= ACC_STEPS {
+        ts = ACC_STEPS - 1
+      }
+      if toInt(yv[i]) == best {
+        CE_CORRECT = CE_CORRECT + 1
+        ACC_STEP_C[ts] = ACC_STEP_C[ts] + 1
+      }
+      CE_TOTAL = CE_TOTAL + 1
+      ACC_STEP_T[ts] = ACC_STEP_T[ts] + 1
+      i = i + 1
+    }
+  }
+  gpuTensorCEOff(AG_H[a] labels hLoss mm cc 0.0 off)
+  let id = ag_new(4 0 a -1 mm cc 0)
+  ROOTS[ROOTN] = id
+  CE_LBL[ROOTN] = labels
+  ROOTN = ROOTN + 1
+  return id
+}
+
+// 当前前向的累计准确率（由 ag_ce 在 ACC_ON 时累加）
+fn ce_accuracy() {
+  if CE_TOTAL == 0 {
+    return 0.0
+  }
+  return toFloat(CE_CORRECT) / toFloat(CE_TOTAL)
+}
+
+// 时间步 k 的准确率（当前前向）
+fn ce_step_accuracy(k: int) {
+  if k < 0 or k >= ACC_STEPS {
+    return 0.0
+  }
+  if ACC_STEP_T[k] == 0 {
+    return 0.0
+  }
+  return toFloat(ACC_STEP_C[k]) / toFloat(ACC_STEP_T[k])
+}
+
+fn val_step_reset() {
+  let i = 0
+  while i < ACC_STEPS {
+    VAL_STEP_C[i] = 0
+    VAL_STEP_T[i] = 0
+    i = i + 1
+  }
+}
+
+fn val_step_add() {
+  let i = 0
+  while i < ACC_STEPS {
+    VAL_STEP_C[i] = VAL_STEP_C[i] + ACC_STEP_C[i]
+    VAL_STEP_T[i] = VAL_STEP_T[i] + ACC_STEP_T[i]
+    i = i + 1
+  }
+}
+
+fn step_acc_at(k: int) {
+  if VAL_STEP_T[k] == 0 {
+    return "n/a"
+  }
+  return toString(round(toFloat(VAL_STEP_C[k]) / toFloat(VAL_STEP_T[k]) * 10000.0) / 10000.0)
+}
+
+// 验证集逐时间步准确率摘要（t=0 / L/2 / L-1）
+fn step_acc_line() {
+  return "  acc@0 " + step_acc_at(0) +
+         "  acc@" + toString(L / 2) + " " + step_acc_at(L / 2) +
+         "  acc@" + toString(L - 1) + " " + step_acc_at(L - 1)
+}
+
+// 长序列遗忘曲线：t=0 / S/4 / S/2 / 3S/4 / S-1
+fn step_acc_line_frac(n: int) {
+  return "  acc@0 " + step_acc_at(0) +
+         "  acc@" + toString(n / 4) + " " + step_acc_at(n / 4) +
+         "  acc@" + toString(n / 2) + " " + step_acc_at(n / 2) +
+         "  acc@" + toString(3 * n / 4) + " " + step_acc_at(3 * n / 4) +
+         "  acc@" + toString(n - 1) + " " + step_acc_at(n - 1)
+}
+
+fn ag_acc(id: int h: int n: int) {
+  let g = AG_GRAD[id]
+  if g == 0.0 {
+    AG_GRAD[id] = h
+  } else {
+    let nh = gpuTensorAdd(g h n)
+    gpuTensorFree(g)
+    gpuTensorFree(h)
+    AG_GRAD[id] = nh
+  }
+}
+
+// 多根反向：每条序列的每个时间步各有一个 CE，损失按步相加
+fn ag_backward_all() {
+  let r = 0
+  while r < ROOTN {
+    let ce = ROOTS[r]
+    let logits = ag_rid(AG_P1 ce)
+    let mc = AG_M[ce] * AG_N[ce]
+    let g0 = gpuTensorScale(AG_H[logits] CE_W mc)
+    ag_acc(logits g0 mc)
+    r = r + 1
+  }
+  let id = AG_LEN - 1
+  while id >= 0 {
+    let kind = AG_KIND[id]
+    let g = AG_GRAD[id]
+    if kind == 1 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let b = ag_rid(AG_P2 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let pp = AG_P[id]
+        let dA = gpuTensorMatmulNT(g AG_H[b] mm pp nn)
+        let dB = gpuTensorMatmulTN(AG_H[a] g mm nn pp)
+        ag_acc(a dA mm * nn)
+        ag_acc(b dB nn * pp)
+        gpuTensorFree(g)
+      }
+    } else if kind == 2 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let b = ag_rid(AG_P2 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let db = gpuTensorSumRows(g mm nn)
+        ag_acc(a g mm * nn)
+        ag_acc(b db nn)
+      }
+    } else if kind == 3 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let cnt = AG_M[id]
+        gpuTensorReluBwd(g AG_H[a] cnt)
+        ag_acc(a g cnt)
+      }
+    } else if kind == 6 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let cnt = AG_M[id]
+        let dA = gpuTensorScale(g AG_F[id] cnt)
+        gpuTensorFree(g)
+        ag_acc(a dA cnt)
+      }
+    } else if kind == 8 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let b = ag_rid(AG_P2 id)
+        let cnt = AG_M[id]
+        let dA = g
+        let dB = gpuTensorScale(g 1.0 cnt)
+        ag_acc(a dA cnt)
+        ag_acc(b dB cnt)
+      }
+    } else if kind == 10 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let b = ag_rid(AG_P2 id)
+        let cnt = AG_M[id]
+        let dA = gpuTensorMul(g AG_H[b] cnt)
+        let dB = gpuTensorMul(g AG_H[a] cnt)
+        gpuTensorFree(g)
+        ag_acc(a dA cnt)
+        ag_acc(b dB cnt)
+      }
+    } else if kind == 11 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let cnt = AG_M[id]
+        gpuTensorSigmoidBwd(g AG_H[id] cnt)
+        ag_acc(a g cnt)
+      }
+    } else if kind == 12 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let cnt = AG_M[id]
+        gpuTensorTanhBwd(g AG_H[id] cnt)
+        ag_acc(a g cnt)
+      }
+    } else if kind == 13 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let dA = gpuTensorTranspose(g nn mm)
+        gpuTensorFree(g)
+        ag_acc(a dA mm * nn)
+      }
+    } else if kind == 14 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let dA = gpuTensorSoftmaxBwd(AG_H[id] g mm nn)
+        gpuTensorFree(g)
+        ag_acc(a dA mm * nn)
+      }
+    } else if kind == 15 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let dA = gpuTensorLayernormBwd(AG_H[a] g mm nn 0.00001)
+        gpuTensorFree(g)
+        ag_acc(a dA mm * nn)
+      }
+    } else if kind == 16 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let off = AG_M[id]
+        let n = AG_N[id]
+        let total = AG_P[id]
+        let dA = gpuTensorZeros(total)
+        gpuTensorScatterAdd(g dA off n)
+        gpuTensorFree(g)
+        ag_acc(a dA total)
+      }
+    } else if kind == 17 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let cnt = AG_M[id]
+        let dA = gpuTensorMul(g AG_H[id] cnt)
+        gpuTensorFree(g)
+        ag_acc(a dA cnt)
+      }
+    } else if kind == 18 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let b = ag_rid(AG_P2 id)
+        let cnt = AG_M[id]
+        let negOne = -1.0
+        let ng = gpuTensorScale(g negOne cnt)
+        ag_acc(a g cnt)
+        ag_acc(b ng cnt)
+      }
+    } else if kind == 19 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let b = ag_rid(AG_P2 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let gx = gpuTensorMul(g AG_H[a] mm * nn)
+        let dG = gpuTensorSumRows(gx mm nn)
+        gpuTensorFree(gx)
+        let dX = gpuTensorMulCols(g AG_H[b] mm nn)
+        gpuTensorFree(g)
+        ag_acc(a dX mm * nn)
+        ag_acc(b dG nn)
+      }
+    } else if kind == 20 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let c = ag_rid(AG_P2 id)
+        let sh = AG_N[id]
+        let cnt = AG_M[id]
+        let wd = AG_P[id]
+        let dA = gpuTensorRope(g AG_H[c] sh cnt wd 1)
+        gpuTensorFree(g)
+        ag_acc(a dA cnt)
+      }
+    } else if kind == 21 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let b = ag_rid(AG_P2 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let pp = AG_P[id]
+        let bt = AG_BATCH[id]
+        let md = AG_MODE[id]
+        let dA = 0
+        let dB = 0
+        if md == 0 {
+          dA = gpuTensorMatmulB(g AG_H[b] mm pp nn bt 2)
+          dB = gpuTensorMatmulB(AG_H[a] g mm nn pp bt 1)
+        } else if md == 2 {
+          dA = gpuTensorMatmulB(g AG_H[b] mm pp nn bt 0)
+          dB = gpuTensorMatmulB(g AG_H[a] mm pp nn bt 1)
+        } else {
+          dA = gpuTensorMatmulB(AG_H[b] g mm pp nn bt 2)
+          dB = gpuTensorMatmulB(AG_H[a] g mm nn pp bt 0)
+        }
+        let na = mm * nn
+        if AG_SHARE[id] == 1 {
+          // 左操作数被所有 head 共用：梯度按 batch 求和后再累加
+          let dr = gpuTensorSumBatch(dA na bt)
+          gpuTensorFree(dA)
+          dA = dr
+        } else {
+          na = na * bt
+        }
+        ag_acc(a dA na)
+        ag_acc(b dB nn * pp * bt)
+        gpuTensorFree(g)
+      }
+    } else if kind == 22 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let cnt = AG_M[id]
+        ag_acc(a g cnt)
+      }
+    } else if kind == 23 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let n = AG_M[id]
+        let bt = AG_BATCH[id]
+        let dA = gpuTensorRepBatch(g n bt)
+        gpuTensorFree(g)
+        ag_acc(a dA n * bt)
+      }
+    } else if kind == 24 {
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let bt = AG_BATCH[id]
+        let dA = gpuTensorTransposeB(g nn mm bt)
+        gpuTensorFree(g)
+        ag_acc(a dA mm * nn * bt)
+      }
+    }
+    // 非叶节点的梯度在本轮已消费完（显式 free 或转移给子节点）。
+    // 必须清槽：否则槽里残留的句柄可能被后续分配复用，
+    // ag_free_grads 会把新张量当梯度二次释放。
+    if kind != 0 {
+      AG_GRAD[id] = 0.0
+    }
+    id = id - 1
+  }
+}
+
+fn ag_free_vals() {
+  let i = 0
+  while i < AG_LEN {
+    let h = AG_H[i]
+    if AG_KIND[i] != 0 and h != 0.0 {
+      gpuTensorFree(h)
+    }
+    i = i + 1
+  }
+}
+
+fn ag_free_grads() {
+  let i = 0
+  while i < AG_LEN {
+    let g = AG_GRAD[i]
+    if g != 0.0 {
+      gpuTensorFree(g)
+    }
+    AG_GRAD[i] = 0.0
+    i = i + 1
+  }
+}
+

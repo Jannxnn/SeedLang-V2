@@ -26,26 +26,47 @@ EPS = 0.02
 // 让它与天花板/侧墙真正重叠（压进去 0.3 米），而不是只差 0.02。
 LAP = 0.30
 // 所有面都向外伸进相邻面 LAPF，让它们真正互相穿插（相切会漏光）
-LAPF = 0.10
+LAPF = 0.0    // 归零：面严格对齐房间边界，避免与 WTALL 叠加出多层面
+WTALL = 0.25   // 所有墙体厚度
+// 水平面（地板/天花板）要铺到墙的最外层，否则墙厚那段下方是空的 -> 细缝
+OUTX = WTALL
+OUTZ = WT
+OUTY = WTALL   // 垂直方向也要覆盖到地板/天花板外层
 // 负数法线单独放变量：-1.0 紧跟表达式时会被并进上一个参数
 NXM = -1.0
 // 墙厚：零厚度遮挡体在掠射角下阴影图里深度没差，光会从边缘渗出。
 // 复制一层后移 WT，让遮挡体在阴影图里有真实体积。
-WT = 0.15
+WT = 0.25    // 与 WTALL 一致，避免接缝处出现台阶
 WZ = RZ0
 
 // 花格窗阵列：列间距 / 行间距 / 孔半宽
 SX = 1.0
-SY = 0.9
+SY = 1.0
 HW = 0.20
-OV = 0.01   // 每格边框外扩，保证格子之间、格子与补条之间都有重叠
-COLS = 11
+OV = 0.02   // 格间边框重叠量
+LATPAD = 0.27   // 格栅整体外扩：覆盖侧墙外层(0.25)+余量
+COLS = 12
 ROWS = 6
-Y0 = 0.9
+Y0 = 0.5    // 首行中心：Y0-ty=0 正好贴地，末行 Y0+5*SY+ty=6 贴顶
 
-C_FLOOR = ci(24 23 21)
-C_WALL = ci(26 27 31)
-C_CEIL = ci(20 20 24)
+C_FLOOR = ci(95 92 86)
+C_WALL = ci(105 108 118)
+C_CEIL = ci(88 88 98)
+// ---- 诊断配色：每个面一种颜色，便于肉眼分辨「看到的是哪个面」----
+// SEED_DBG_COLOR=1 时启用（默认仍用上面的暗色，保持正常观感）
+DCOLOR = win32.envInt("SEED_DBG_COLOR", 0)
+if DCOLOR == 1 {
+    C_FLOOR = ci(60 220 60)      // 地板 = 绿
+    C_CEIL = ci(220 60 60)       // 天花板 = 红
+    C_WALL = ci(60 60 220)       // 侧墙(共用) = 蓝
+}
+// 各面独立色（仅诊断模式下用）
+C_LEFT = ci(230 230 50)           // 左墙 x=-6 = 黄
+C_RIGHT = ci(50 230 230)          // 右墙 x=+6 = 青
+C_LAT_IN = ci(230 50 230)         // 格栅内层 z=-9.00 = 品红
+C_LAT_OUT = ci(240 140 40)        // 格栅外层 z=-9.15 = 橙
+C_FILL = ci(40 130 240)           // 补条 = 蓝绿
+C_RIM = ci(250 250 250)            // 封边 = 白灰
 
 fn ci(r g b) {
     return -16777216 + b * 65536 + g * 256 + r
@@ -76,48 +97,199 @@ fn quad(ax ay az bx by bz cx cy cz dx dy dz nx ny nz col emis) {
     vert(dx dy dz nx ny nz 0.0 1.0 col emis 255 0)
 }
 
+
+// 有厚度的板：给一个矩形面 + 加厚方向，生成 inner/outer 两层 + 四条侧边。
+// axis: 0=X 1=Y 2=Z；dir: +1 或 -1（往房间外侧加厚）
+// 用逐轴写法避免 SeedLang 不支持数组下标动态索引。
+fn slabX(x0 y0 z0 y1 z1 dir col) {
+    x1 = x0 + dir * WTALL
+    nIn = 0.0 - dir
+    nOut = dir
+    // inner (朝房间内)
+    quad(x0 y0 z1  x0 y0 z0  x0 y1 z0  x0 y1 z1  nIn 0.0 0.0 col 0)
+    // outer
+    quad(x1 y0 z0  x1 y0 z1  x1 y1 z1  x1 y1 z0  nOut 0.0 0.0 col 0)
+    // 四条侧边
+    quad(x0 y0 z0  x1 y0 z0  x1 y0 z1  x0 y0 z1  0.0 -1.0 0.0 col 0)
+    quad(x0 y1 z1  x1 y1 z1  x1 y1 z0  x0 y1 z0  0.0 1.0 0.0 col 0)
+    quad(x0 y0 z1  x1 y0 z1  x1 y1 z1  x0 y1 z1  0.0 0.0 1.0 col 0)
+    quad(x0 y0 z0  x1 y0 z0  x1 y1 z0  x0 y1 z0  0.0 0.0 -1.0 col 0)
+}
+
+fn slabY(y0 x0 z0 x1 z1 dir col) {
+    y1 = y0 + dir * WTALL
+    nIn = 0.0 - dir
+    nOut = dir
+    quad(x0 y0 z0  x1 y0 z0  x1 y0 z1  x0 y0 z1  0.0 nIn 0.0 col 0)
+    quad(x0 y1 z1  x1 y1 z1  x1 y1 z0  x0 y1 z0  0.0 nOut 0.0 col 0)
+    quad(x0 y0 z0  x1 y0 z0  x1 y1 z0  x0 y1 z0  0.0 0.0 -1.0 col 0)
+    quad(x0 y0 z1  x1 y0 z1  x1 y1 z1  x0 y1 z1  0.0 0.0 1.0 col 0)
+    quad(x0 y0 z0  x0 y0 z1  x0 y1 z1  x0 y1 z0  -1.0 0.0 0.0 col 0)
+    quad(x1 y0 z1  x1 y0 z0  x1 y1 z0  x1 y1 z1  1.0 0.0 0.0 col 0)
+}
+
+// Z 轴厚板：z0 = 内表面，dir 往房间外侧加厚（+1 = 往 +Z）。
+// 之前只有 slabX/slabY，所以房间的 +Z 侧一直没墙 —— 相机（和镜像相机）从这里
+// 能看到房间外的天空，表现为"墙上凭空出现一块亮区"。
+fn slabZ(z0 x0 y0 x1 y1 dir col) {
+    z1 = z0 + dir * WTALL
+    nIn = 0.0 - dir
+    nOut = dir
+    // inner（朝房间内）
+    quad(x0 y0 z0  x1 y0 z0  x1 y1 z0  x0 y1 z0  0.0 0.0 nIn col 0)
+    // outer
+    quad(x1 y1 z1  x0 y1 z1  x0 y0 z1  x1 y0 z1  0.0 0.0 nOut col 0)
+    // 四条侧边
+    quad(x0 y0 z0  x0 y0 z1  x0 y1 z1  x0 y1 z0  -1.0 0.0 0.0 col 0)
+    quad(x1 y0 z1  x1 y0 z0  x1 y1 z0  x1 y1 z1  1.0 0.0 0.0 col 0)
+    quad(x0 y0 z1  x1 y0 z1  x1 y0 z0  x0 y0 z0  0.0 -1.0 0.0 col 0)
+    quad(x0 y1 z0  x1 y1 z0  x1 y1 z1  x0 y1 z1  0.0 1.0 0.0 col 0)
+}
+
+// NDC 矩形：x/y/w/h 用像素，内部转成 [-1,1] 裁剪空间。
+// flags=2 让 VS 走 NDC 直通分支，PS 不做光照，颜色原样输出。
+fn uiRect(px py pw ph col) {
+    sw = gpu.width()
+    sh = gpu.height()
+    if sw < 1 { sw = win32.width() }
+    if sh < 1 { sh = win32.height() }
+    x0 = px / sw * 2.0 - 1.0
+    x1 = (px + pw) / sw * 2.0 - 1.0
+    y0 = 1.0 - py / sh * 2.0
+    y1 = 1.0 - (py + ph) / sh * 2.0
+    vert(x0 y0 0.0  0.0 0.0 1.0  0.0 0.0 col 0 255 2)
+    vert(x1 y0 0.0  0.0 0.0 1.0  0.0 0.0 col 0 255 2)
+    vert(x1 y1 0.0  0.0 0.0 1.0  0.0 0.0 col 0 255 2)
+    vert(x0 y0 0.0  0.0 0.0 1.0  0.0 0.0 col 0 255 2)
+    vert(x1 y1 0.0  0.0 0.0 1.0  0.0 0.0 col 0 255 2)
+    vert(x0 y1 0.0  0.0 0.0 1.0  0.0 0.0 col 0 255 2)
+}
+
+// 命中判定：鼠标是否在矩形内
+fn uiHit(px py pw ph) {
+    mx2 = win32.mouseX()
+    my2 = win32.mouseY()
+    if mx2 >= px {
+        if mx2 < px + pw {
+            if my2 >= py {
+                if my2 < py + ph { return 1 }
+            }
+        }
+    }
+    return 0
+}
+
 fn buildFloor() {
-    x = RX0-LAPF
-    while x <= RX1+LAPF - 0.001 {
-        z = RZ0-LAPF
-        while z <= RZ1+LAPF - 0.001 {
+    x = RX0-OUTX
+    while x <= RX1+OUTX - 0.001 {
+        z = RZ0-OUTZ
+        while z <= RZ1 - 0.001 {
             quad(x 0.0 z  x+CELL 0.0 z  x+CELL 0.0 z+CELL  x 0.0 z+CELL  0.0 1.0 0.0 C_FLOOR 0)
             z = z + CELL
         }
         x = x + CELL
     }
+    // 地板厚度：网格 quad 已经是 y=0 的上表面，这里只补底面 + 四条侧边，
+    // 不再重复铺一层 y=0（旧版 slabY 会生成完整 6 面，与网格重叠）。
+    fy = 0.0 - WTALL
+    ex0 = RX0-OUTX
+    ex1 = RX1+OUTX
+    ez0 = RZ0-OUTZ
+    quad(ex0 fy RZ1  ex1 fy RZ1  ex1 fy ez0  ex0 fy ez0  0.0 -1.0 0.0 C_FLOOR 0)
+    quad(ex0 fy ez0  ex1 fy ez0  ex1 0.0 ez0  ex0 0.0 ez0  0.0 0.0 -1.0 C_FLOOR 0)
+    quad(ex0 fy RZ1  ex1 fy RZ1  ex1 0.0 RZ1  ex0 0.0 RZ1  0.0 0.0 1.0 C_FLOOR 0)
+    quad(ex0 fy ez0  ex0 fy RZ1  ex0 0.0 RZ1  ex0 0.0 ez0  -1.0 0.0 0.0 C_FLOOR 0)
+    quad(ex1 fy RZ1  ex1 fy ez0  ex1 0.0 ez0  ex1 0.0 RZ1  1.0 0.0 0.0 C_FLOOR 0)
 }
 
-// 实心天花板
+// 天花板：有厚度（内表面 y=RH，外表面 y=RH+WTALL，四边封口）
 fn buildCeil() {
-    quad(RX0-LAPF RH RZ0-LAPF  RX1+LAPF RH RZ0-LAPF  RX1+LAPF RH RZ1+LAPF  RX0-LAPF RH RZ1+LAPF  0.0 -1.0 0.0 C_CEIL 0)
+    cx0 = RX0-OUTX
+    cz0 = RZ0-OUTZ
+    cx1 = RX1+OUTX
+    cz1 = RZ1
+    slabY(RH cx0 cz0 cx1 cz1 1.0 C_CEIL)
 }
 
-// 左右两面实心墙
+// 左右两面实心墙（诊断模式下左黄右青）
 fn buildSides() {
-    quad(RX0 0.0-LAPF RZ1+LAPF  RX0 0.0-LAPF RZ0-LAPF  RX0 RH+LAPF RZ0-LAPF  RX0 RH+LAPF RZ1+LAPF  1.0 0.0 0.0 C_WALL 0)
-    quad(RX1 0.0-LAPF RZ0-LAPF  RX1 0.0-LAPF RZ1+LAPF  RX1 RH+LAPF RZ1+LAPF  RX1 RH+LAPF RZ0-LAPF  NXM 0.0 0.0 C_WALL 0)
+    cl = C_WALL
+    cr = C_WALL
+    if DCOLOR == 1 {
+        cl = C_LEFT
+        cr = C_RIGHT
+    }
+    // 左墙 x=RX0，往 -X 加厚；右墙 x=RX1，往 +X 加厚
+    // 覆盖到地板外层(y=-WTALL)、天花板外层(y=RH+WTALL)、花格窗外层(z=RZ0-WT)
+    sy0 = 0.0-OUTY
+    sz0 = RZ0-OUTZ
+    sy1 = RH+OUTY
+    sz1 = RZ1
+    slabX(RX0 sy0 sz0 sy1 sz1 -1.0 cl)
+    slabX(RX1 sy0 sz0 sy1 sz1 1.0 cr)
+    // 后墙 z=RZ1：房间原来是「三面墙 + 一面开口」，相机/镜像视锥会从这个缺口
+    // 看到房间外的天空（镜像里那块天空还会被 bloom 晕成一个亮白圆球）。
+    //
+    // ⚠ 这里的写法有讲究：条件必须**先存到变量**再判。
+    //    直接写 `if win32.envInt("SEED_BACKWALL", 1) == 1 { ... }` 时，
+    //    实测 SEED_BACKWALL=0 与 =1 渲染逐像素相同（条件恒真）——
+    //    clc 对「内联调用作为 if 条件」的处理有坑。先赋值给局部变量就正常。
+    backWall = win32.envInt("SEED_BACKWALL", 1)
+    if DBGUI == 2 { print("backWall=" + backWall) }
+    if backWall == 1 {
+        slabZ(RZ1 RX0-OUTX sy0 RX1+OUTX sy1 1.0 C_WALL)
+    }
 }
 
 // 花格窗墙（z = RZ0，朝房间法线 +Z）：每个格子由 4 条窄边框组成，
 // 中间留一个 2*HW 的方形孔洞。孔洞即光束出口。
-fn buildLattice(wz) {
+fn buildLattice(wz col thick) {
     i = 0
     while i < COLS {
         xc = RX0 + SX * 0.5 + i * SX
+        // 最外列向外多铺 LATPAD，贴合侧墙外层
+        padL = OV
+        padR = OV
+        if i == 0 { padL = LATPAD }
+        if i == COLS - 1 { padR = LATPAD }
         j = 0
         while j < ROWS {
             yc = Y0 + j * SY
             tx = SX * 0.5
             ty = SY * 0.5
+            // 最外行向外多铺 LATPAD，贴合地板/天花板外层
+            padB = OV
+            padT = OV
+            if j == 0 { padB = LATPAD }
+            if j == ROWS - 1 { padT = LATPAD }
+            xl = xc-tx-padL
+            xr = xc+tx+padR
+            yb = yc-ty-padB
+            yt = yc+ty+padT
             // 上边框
-            quad(xc-tx-OV yc+HW wz  xc+tx+OV yc+HW wz  xc+tx+OV yc+ty+OV wz  xc-tx-OV yc+ty+OV wz  0.0 0.0 1.0 C_WALL 0)
+            quad(xl yc+HW wz  xr yc+HW wz  xr yt wz  xl yt wz  0.0 0.0 1.0 col 0)
             // 下边框
-            quad(xc-tx-OV yc-ty-OV wz  xc+tx+OV yc-ty-OV wz  xc+tx+OV yc-HW wz  xc-tx-OV yc-HW wz  0.0 0.0 1.0 C_WALL 0)
+            quad(xl yb wz  xr yb wz  xr yc-HW wz  xl yc-HW wz  0.0 0.0 1.0 col 0)
             // 左边框
-            quad(xc-tx-OV yc-HW wz  xc-HW yc-HW wz  xc-HW yc+HW wz  xc-tx-OV yc+HW wz  0.0 0.0 1.0 C_WALL 0)
+            quad(xl yc-HW wz  xc-HW yc-HW wz  xc-HW yc+HW wz  xl yc+HW wz  0.0 0.0 1.0 col 0)
             // 右边框
-            quad(xc+HW yc-HW wz  xc+tx+OV yc-HW wz  xc+tx+OV yc+HW wz  xc+HW yc+HW wz  0.0 0.0 1.0 C_WALL 0)
+            quad(xc+HW yc-HW wz  xr yc-HW wz  xr yc+HW wz  xc+HW yc+HW wz  0.0 0.0 1.0 col 0)
+            // 孔洞四壁：让窗洞有真实深度，光束穿过时能看到洞口侧面
+            if thick > 0.0 {
+                wz2 = wz - thick
+                hx0 = xc-HW
+                hx1 = xc+HW
+                hy0 = yc-HW
+                hy1 = yc+HW
+                // 上壁（朝下）
+                quad(hx0 hy1 wz  hx1 hy1 wz  hx1 hy1 wz2  hx0 hy1 wz2  0.0 -1.0 0.0 col 0)
+                // 下壁（朝上）
+                quad(hx0 hy0 wz2  hx1 hy0 wz2  hx1 hy0 wz  hx0 hy0 wz  0.0 1.0 0.0 col 0)
+                // 左壁（朝右）
+                quad(hx0 hy0 wz  hx0 hy0 wz2  hx0 hy1 wz2  hx0 hy1 wz  1.0 0.0 0.0 col 0)
+                // 右壁（朝左）
+                quad(hx1 hy0 wz2  hx1 hy0 wz  hx1 hy1 wz  hx1 hy1 wz2  -1.0 0.0 0.0 col 0)
+            }
             j = j + 1
         }
         i = i + 1
@@ -128,30 +300,36 @@ fn buildLattice(wz) {
 // 实测漏洞：上边 y 5.85..6.0、下边 y 0..0.45、右边 x 5.0..6.0 各有一条缝，
 // 太阳会从这些缝里直接射进来，变成一条贯穿画面的横向/纵向光带。
 // 这里用三块实心把洞封死 —— 光只能从设计的方孔里进来。
-fn buildLatticeFill(wz) {
+fn buildLatticeFill(wz col) {
     tx = SX * 0.5
     ty = SY * 0.5
     top = Y0 + (ROWS - 1) * SY + ty
     bot = Y0 - ty
     right = RX0 + tx + (COLS - 1) * SX + tx
-    // 下边条
-    quad(RX0-LAP 0.0-LAP wz  RX1+LAP 0.0-LAP wz  RX1+LAP bot wz  RX0-LAP bot wz  0.0 0.0 1.0 C_WALL 0)
-    // 上边条
+    // 所有补条严格限制在房间边界 [RX0,RX1] x [0,RH] 内。
+    // 之前外扩到 ±LAPF 会越过侧墙内表面，在墙角露出一条竖直亮带
+    // （主人截图里右侧那条「多铺的墙」就是它）。
+    quad(RX0 0.0 wz  RX1 0.0 wz  RX1 bot wz  RX0 bot wz  0.0 0.0 1.0 col 0)
     if top < RH {
-        quad(RX0-LAP top wz  RX1+LAP top wz  RX1+LAP RH+LAP wz  RX0-LAP RH+LAP wz  0.0 0.0 1.0 C_WALL 0)
+        quad(RX0 top wz  RX1 top wz  RX1 RH wz  RX0 RH wz  0.0 0.0 1.0 col 0)
     }
-    // 右边条
+    // 右边条：从最后一列右缘铺到 RX1，不外扩
     if right < RX1 {
-        quad(right 0.0-LAP wz  RX1+LAP 0.0-LAP wz  RX1+LAP RH wz  right RH wz  0.0 0.0 1.0 C_WALL 0)
+        quad(right 0.0 wz  RX1 0.0 wz  RX1 RH wz  right RH wz  0.0 0.0 1.0 col 0)
+    }
+    // 左边条：第一列左缘是 RX0，理论上无缝；留判据以防 COLS/SX 改动
+    left = RX0 + tx - tx
+    if left > RX0 {
+        quad(RX0 0.0 wz  left 0.0 wz  left RH wz  RX0 RH wz  0.0 0.0 1.0 col 0)
     }
 }
 
 // 封边：把前后两层墙的四周连成闭合体。没有它，掠射角能看到两层之间的缝。
 fn buildLatticeRim(wz0 wz1) {
-    quad(RX0-LAP 0.0-LAP wz0  RX1+LAP 0.0-LAP wz0  RX1+LAP 0.0-LAP wz1  RX0-LAP 0.0-LAP wz1  0.0 -1.0 0.0 C_WALL 0)
-    quad(RX0-LAP RH+LAP wz1  RX1+LAP RH+LAP wz1  RX1+LAP RH+LAP wz0  RX0-LAP RH+LAP wz0  0.0 1.0 0.0 C_WALL 0)
-    quad(RX0-LAP 0.0-LAP wz1  RX0-LAP RH+LAP wz1  RX0-LAP RH+LAP wz0  RX0-LAP 0.0-LAP wz0  -1.0 0.0 0.0 C_WALL 0)
-    quad(RX1+LAP 0.0-LAP wz0  RX1+LAP RH+LAP wz0  RX1+LAP RH+LAP wz1  RX1+LAP 0.0-LAP wz1  1.0 0.0 0.0 C_WALL 0)
+    quad(RX0-OUTX 0.0-OUTY wz0  RX1+OUTX 0.0-OUTY wz0  RX1+OUTX 0.0-OUTY wz1  RX0-OUTX 0.0-OUTY wz1  0.0 -1.0 0.0 C_RIM 0)
+    quad(RX0-OUTX RH+OUTY wz1  RX1+OUTX RH+OUTY wz1  RX1+OUTX RH+OUTY wz0  RX0-OUTX RH+OUTY wz0  0.0 1.0 0.0 C_RIM 0)
+    quad(RX0-OUTX 0.0-OUTY wz1  RX0-OUTX RH+OUTY wz1  RX0-OUTX RH+OUTY wz0  RX0-OUTX 0.0-OUTY wz0  -1.0 0.0 0.0 C_RIM 0)
+    quad(RX1+OUTX 0.0-OUTY wz0  RX1+OUTX RH+OUTY wz0  RX1+OUTX RH+OUTY wz1  RX1+OUTX 0.0-OUTY wz1  1.0 0.0 0.0 C_RIM 0)
 }
 
 // 前景遮挡：两张矮台，让光束被真实切断
@@ -172,38 +350,280 @@ CELL = 1.0
 // ============================================================================
 gpu.init()
 gpu.res(1600 900)
+// 让窗口客户区跟上渲染目标：这样鼠标坐标（客户区像素）与 gpu.width()/height()
+// 是同一个坐标系，UI 的命中判定才和画出来的矩形对齐。
+win32.resize(gpu.width() gpu.height())
 gpu.tex(0 ":4")
-gpu.fog(0.0 0.0 0.0 1000.0 2000.0)
-// 曝光 / bloom 强度 / 颗粒：bloom 拉到 0.55 让光柱有真实照片那种晕开
-gpu.grade(1.0 0.40 0.8)
+// 地板纹理材质：":0"..":3" 是程序化纹理（0=棋盘 1=噪点 2=网格 3=渐变），
+// ":4" 不在表里 → 落到纯白：地板变成一块没有任何细节的白板，太阳一照就整片过曝，
+// 这是"看着不真实"的材料层根因。网格(:2) 最像地砖。SEED_TEXKIND 可覆盖。
+TEXK = win32.envInt("SEED_TEXKIND", 2)
+TEXS = ":0"
+if TEXK == 1 { TEXS = ":1" }
+if TEXK == 2 { TEXS = ":2" }
+if TEXK == 3 { TEXS = ":3" }
+if TEXK == 4 { TEXS = ":4" }
+gpu.tex(0 TEXS)
+// 天空基色 = fog 颜色（同一个量）：给一点底色，房间才有环境光；0 = 纯黑虚空
+// 底光：0 = 纯黑虚空（只适合查 bug，光柱边界会掉到 0，看着就是"被裁"）。
+// 判观感必须有环境底光，否则任何边界都是黑的。
+SKYB = win32.envInt("SEED_SKYBASE100", 60) * 0.01
+gpu.fog(SKYB SKYB*0.96 SKYB*0.88 1000.0 2000.0)
+// 曝光 / bloom 强度 / 颗粒。bloom 只负责把高光边缘晕开一点点 ——
+// 体积雾已经从 bloom 权重里解耦了（见 sl_gpu_rt.c 的 1/bloom 预补偿），
+// 所以这个数现在只影响高光亮度，不会连带把光柱一起放大/缩小。
+// 曝光是"整体观感"最敏感的一个数：2.2 会把地板推到 ACES 的白色拐点以上（纹理全丢），
+// 1.5 左右才留得住材质层次。SEED_EXPO10 可覆盖（×0.1）。
+EXPO = win32.envInt("SEED_EXPO10", 15) * 0.1
+BLOOMW = win32.envInt("SEED_BLOOM100", 12) * 0.01
+gpu.grade(EXPO BLOOMW 0.8)
+
+// ---- 渲染参数（全部走语言内置，环境变量只为批处理留口子）----
+// 这些量原先只有 SEED_GPU_* 能改，语言层够不着。
+gpu.shadow(win32.envInt("SEED_SHADOW", 1) 0.03 16 12.0 26.0)
+gpu.ao(1.6 2.2 0.045 0.18)
+gpu.bloom(1.05 0.85 0.62 0.80)
+gpu.surface(1.0 0.55 0.55 win32.envInt("SEED_TEXMOD100", 72) * 0.01)
+gpu.emissive(1 0.55 2.513 9.425)
+gpu.fogShape(0.0 0.55)
 
 // 体积光：房间极暗、光束集中，σs 可以推得比较高而不泛白
-gpu.godray(0.28 0.32 0.0 32)
-// 密度噪声：0.7 对应 1.4 米特征，16~32 步能分辨
-gpu.godNoise(0.7 0.55)
-// 雾贴地：6 米高的房间若用默认 0.12，天花板处还剩 49% 密度，朝天看会糊一层灰
-gpu.godFog(0.55)
+// 三个数都能用环境变量覆盖（×0.01 保留两位小数），方便只改参数不重编译：
+//   SEED_GOD_S10=30  SEED_GOD_ST10=40  SEED_GOD_STEPS=160  SEED_FOG_H10=20
+GODS = win32.envInt("SEED_GOD_S10", 15) * 0.01
+GODT = win32.envInt("SEED_GOD_ST10", 25) * 0.01
+// 步数：光柱上那些等距横纹就是"点光源按固定步长采样"，步数不到位就只能靠软化
+// 糊过去。160 步把横纹压到看不见，代价约 +2ms。这个参数以前被 C 侧丢掉了
+// （sl_gpu_godray 只有三个形参），所以调它一直没反应 —— 已修。
+GODN = win32.envInt("SEED_GOD_STEPS", 160)
+gpu.godray(GODS GODT 0.0 GODN)
+// 密度噪声：频率越高，碎絮越细；1.5 对应 0.67 米特征。
+// amount 决定雾里有多少浓淡结构 —— 光柱的"棉絮感"就靠它，太高会脏。
+NOISEF = win32.envInt("SEED_GOD_NOISEF10", 15) * 0.1
+NOISEA = win32.envInt("SEED_GOD_NOISEA100", 62) * 0.01
+// 密度场漂移（米/秒量级）：0 = 静态场（历史行为）。>0 时两层噪声反向滚动，
+// 光柱里的亮暗结构会像悬浮微尘那样流动。太大就成"跑马灯"了，0.3~0.8 才像空气。
+DRIFT = win32.envInt("SEED_GOD_DRIFT100", 0) * 0.01
+gpu.godNoise(NOISEF NOISEA DRIFT)
+// 雾的高度衰减（每米）：0.55 时 5 米高处只剩 6% 密度 —— 顶部打下来的
+// 光柱正好落在雾最稀的地方，所以光柱会「看不见」。0.2 左右才是室内体积光的量级。
+FOGH = win32.envInt("SEED_FOG_H10", 20) * 0.01
+gpu.godFog(FOGH)
 // 太阳对雾的散射强度：封闭室内给 0，开孔场景 0.1~0.5
 gpu.godSun(0.12)
 
 // 相机逆光：朝花格窗看
 DBG = win32.envInt("SEED_DBG_BATCH", 0)
+DBGUI = win32.envInt("SEED_DBG_UI", 0)
 SUNF = 0
+// ---- 调试开关（运行时按键切换）----
+// F1 = 太阳扫动开/关    F2 = 太阳开/关    F3 = 聚光灯开/关    F4 = 聚光灯档位
+// 初值也能用环境变量给（不打字也能进指定状态，方便批量出图对比）
+sunSweep = win32.envInt("SEED_SWEEP", 1)
+sunOn = win32.envInt("SEED_SUN_ON", 1)
+spotOn = win32.envInt("SEED_SPOT_ON", 1)
+// 按键去抖：记录上一帧状态，只在「刚按下」时翻转
+kF1 = 0
+kF2 = 0
+kF3 = 0
+kF4 = 0
+// 聚光灯参数：从右前上方斜穿房间打向左后下方 —— 侧看才看得见「柱」，
+// 从背后顺着轴看只会看到一团光晕。envInt 读进来的是整数，×0.1 变成米。
+spX = win32.envInt("SEED_SPOT_X10", 40) * 0.1
+// 灯必须在房间内（天花 RH=6）：放 y=7 时它在天花板外面，天花板会把它挡掉，
+// 在地面和墙上切出直边 —— 这就是一直"像被裁掉"的真正原因。
+spY = win32.envInt("SEED_SPOT_Y10", 55) * 0.1
+spZ = win32.envInt("SEED_SPOT_Z10", 40) * 0.1
+spDX = win32.envInt("SEED_SPOT_DX10", -60) * 0.1
+spDY = win32.envInt("SEED_SPOT_DY10", -70) * 0.1
+spDZ = win32.envInt("SEED_SPOT_DZ10", -60) * 0.1
+// 锥角（度）：内锥到外锥之间线性过渡。
+// 内锥给很小（1.5°）才有"亮芯→柔边"的自然衰减；给 4° 以上会在中心留一块
+// 等亮度的平台，光柱看起来像一片灰带子而不是光。
+SPIN = win32.envInt("SEED_SPOT_IN10", 50) * 0.1
+SPOUT = win32.envInt("SEED_SPOT_OUT10", 200) * 0.1
+// 作用距离上限（米）：0 = 不截断
+/* 22 米:墙在灯后 ~20m,正好落在 (1-(d/22)^4)^2 的塌陷段上 —— 墙面上会被切出一条
+   干净直边。放到 60 米后,墙完全在窗口内,边界变成连续渐隐。 */
+SPMD = win32.envInt("SEED_SPOT_MAXD", 60)
+// 近场软化半径档位 0..4：0=理想点光源（贴脸爆白，能看到 R16F 洋葱圈），
+// 越大近场越平。语言侧 gpu.spotFalloff 的第二个数是半径，第一个数就是它。
+softIdx = win32.envInt("SEED_SPOT_SOFTIDX", 3)
+spSoft = 1.0
+if softIdx == 0 { spSoft = 0.0 }
+if softIdx == 1 { spSoft = 0.5 }
+if softIdx == 2 { spSoft = 1.0 }
+if softIdx == 3 { spSoft = 2.0 }
+if softIdx == 4 { spSoft = 3.5 }
+// 档位 0..3 -> 亮度；散射项按 1/(spSoft²+d²) 衰减，档位就是唯一的曝光旋钮
+pwrIdx = win32.envInt("SEED_SPOT_PWRIDX", 1)
+spPow = 140.0
+if pwrIdx == 0 { spPow = 60.0 }
+if pwrIdx == 1 { spPow = 140.0 }
+if pwrIdx == 2 { spPow = 300.0 }
+if pwrIdx == 3 { spPow = 600.0 }
+// ---- 屏幕 UI 面板（用 GPU 的 NDC 批次绘制，不会被 present 覆盖）----
+// win32.button 画在 CPU framebuffer 上，GPU present 会盖掉它，
+// 所以这里自己画矩形 + 用 win32.mouseX/Y/isMouseDown 做命中判定。
+UIX = 12
+UIY = 12
+UIW = 190
+UIH = 26
+UIGAP = 4
+uiPrevDown = 0
+// 面板背景色 / 按钮色
+C_UI_BG = ci(18 18 22)
+C_UI_OFF = ci(52 52 58)
+C_UI_ON = ci(60 130 70)
+C_UI_TXT = ci(235 235 235)
+// yaw=0 朝 -Z（正对花格窗）；pitch=0 水平
+// SEED_CAM_YAW100 / SEED_CAM_PITCH100 可以指定初始朝向（×0.01 弧度），
+// 用来拍后方视角（验证 z=RZ1 的后墙确实存在）。
 camX = 0.0
 camY = 2.2
 camZ = 7.4
-tgtX = 0.0
-tgtY = 1.9
-tgtZ = -9.0
+yaw = win32.envInt("SEED_CAM_YAW100", 0) * 0.01
+pitch = win32.envInt("SEED_CAM_PITCH100", -2) * 0.01
+SPD = 0.12
+RSPD = 0.022
+// 鼠标右键拖拽转视角：记录上一帧鼠标位置
+MSENS = 0.004
+pmx = 0
+pmy = 0
+mInit = 0
 
 while win32.pollEvents() {
-    win32.setWindowTitle("GODRAY LATTICE  SEED_GPU_EM=1 / SEED_GPU_RAD=1")
+    win32.setWindowTitle("WASD/QE move  RMB look  F1 sweep  F2 sun  F3 spotlight")
+
+    // ---- UI 点击：只在「本帧刚按下」时触发一次 ----
+    mdown = win32.isMouseDown(0)
+    clicked = 0
+    if mdown == 1 {
+        if uiPrevDown == 0 { clicked = 1 }
+    }
+    uiPrevDown = mdown
+
+    if clicked == 1 {
+        if DBGUI == 1 { print("CLICK") }
+        if DBGUI == 1 { print(win32.mouseX()) }
+        if DBGUI == 1 { print(win32.mouseY()) }
+        if uiHit(UIX UIY UIW UIH) == 1 { sunSweep = 1 - sunSweep }
+        if uiHit(UIX UIY+UIH+UIGAP UIW UIH) == 1 { sunOn = 1 - sunOn }
+        if uiHit(UIX UIY+(UIH+UIGAP)*2 UIW UIH) == 1 { spotOn = 1 - spotOn }
+        if uiHit(UIX UIY+(UIH+UIGAP)*3 UIW UIH) == 1 {
+            pwrIdx = pwrIdx + 1
+            if pwrIdx > 3 { pwrIdx = 0 }
+            spPow = 140.0
+            if pwrIdx == 0 { spPow = 60.0 }
+            if pwrIdx == 1 { spPow = 140.0 }
+            if pwrIdx == 2 { spPow = 300.0 }
+            if pwrIdx == 3 { spPow = 600.0 }
+        }
+        if uiHit(UIX UIY+(UIH+UIGAP)*4 UIW UIH) == 1 {
+            softIdx = softIdx + 1
+            if softIdx > 4 { softIdx = 0 }
+            spSoft = 1.0
+            if softIdx == 0 { spSoft = 0.0 }
+            if softIdx == 1 { spSoft = 0.5 }
+            if softIdx == 2 { spSoft = 1.0 }
+            if softIdx == 3 { spSoft = 2.0 }
+            if softIdx == 4 { spSoft = 3.5 }
+        }
+    }
+
+    // ---- 调试开关：F1 扫动 / F2 太阳 / F3 聚光灯 ----
+    if win32.isKeyDown(win32.VK_F1) {
+        if kF1 == 0 { sunSweep = 1 - sunSweep }
+        kF1 = 1
+    } else { kF1 = 0 }
+    if win32.isKeyDown(win32.VK_F2) {
+        if kF2 == 0 { sunOn = 1 - sunOn }
+        kF2 = 1
+    } else { kF2 = 0 }
+    if win32.isKeyDown(win32.VK_F3) {
+        if kF3 == 0 { spotOn = 1 - spotOn }
+        kF3 = 1
+    } else { kF3 = 0 }
+    if win32.isKeyDown(win32.VK_F4) {
+        if kF4 == 0 {
+            pwrIdx = pwrIdx + 1
+            if pwrIdx > 3 { pwrIdx = 0 }
+        }
+        kF4 = 1
+    } else { kF4 = 0 }
+    spPow = 140.0
+    if pwrIdx == 0 { spPow = 60.0 }
+    if pwrIdx == 1 { spPow = 140.0 }
+    if pwrIdx == 2 { spPow = 300.0 }
+    if pwrIdx == 3 { spPow = 600.0 }
+
+    if DBGUI == 1 {
+        print(mdown)
+        print(win32.mouseX())
+        print(win32.mouseY())
+        print(spotOn)
+    }
+
+    // ---- 自由飞行相机 ----
+    // 按住右键拖拽转视角（首次按下时只记录基准，不产生跳变）
+    mx = win32.mouseX()
+    my = win32.mouseY()
+    if win32.isMouseDown(1) {
+        if mInit == 1 {
+            yaw = yaw + (mx - pmx) * MSENS
+            pitch = pitch - (my - pmy) * MSENS
+        }
+        pmx = mx
+        pmy = my
+        mInit = 1
+    } else {
+        mInit = 0
+    }
+    // 方向键也能转（备用）
+    if win32.isKeyDown(win32.VK_LEFT) { yaw = yaw - RSPD }
+    if win32.isKeyDown(win32.VK_RIGHT) { yaw = yaw + RSPD }
+    if win32.isKeyDown(win32.VK_UP) { pitch = pitch + RSPD }
+    if win32.isKeyDown(win32.VK_DOWN) { pitch = pitch - RSPD }
+    if pitch > 1.4 { pitch = 1.4 }
+    if pitch < -1.4 { pitch = -1.4 }
+
+    // 前向/右向单位向量（yaw 绕 Y 轴）
+    fx = sin(yaw)
+    fz = -cos(yaw)
+    rx = cos(yaw)
+    rz = sin(yaw)
+
+    mv = SPD
+    if win32.isKeyDown(win32.VK_SHIFT) { mv = SPD * 3.0 }
+
+    // WASD 平移：A=左 D=右（右向量为 (cos yaw, sin yaw)，A 取负）
+    if win32.isKeyDown(win32.VK_W) { camX = camX + fx * mv
+        camZ = camZ + fz * mv }
+    if win32.isKeyDown(win32.VK_S) { camX = camX - fx * mv
+        camZ = camZ - fz * mv }
+    if win32.isKeyDown(win32.VK_A) { camX = camX + rx * mv
+        camZ = camZ + rz * mv }
+    if win32.isKeyDown(win32.VK_D) { camX = camX - rx * mv
+        camZ = camZ - rz * mv }
+    if win32.isKeyDown(win32.VK_Q) { camY = camY - mv }
+    if win32.isKeyDown(win32.VK_E) { camY = camY + mv }
+
+    // 由 yaw/pitch 算注视点
+    cp = cos(pitch)
+    tgtX = camX + fx * cp * 10.0
+    tgtY = camY + sin(pitch) * 10.0
+    tgtZ = camZ + fz * cp * 10.0
 
     gpu.begin(0.0 0.0 0.0)
     gpu.camera(camX camY camZ tgtX tgtY tgtZ 72.0 0.05 120.0)
     // gpu.light 前三个参数是「指向光源」的方向：-Z = 光源在花格窗外侧（逆光）
     // 太阳左右扫动：把细线的形成过程看清。周期约 400 帧。
-    SUNF = SUNF + 1
+    // ⚠️ 只在太阳开着时才推进相位。以前无论 sunOn 都推进，sunOn=0 时
+    // gpu.light 的**方向**照样每帧变 → 阴影图/天空跟着动，
+    // 画面上就永远有一团"背后移动的光"，聚光灯根本没法单独调。
+    if sunOn == 1 {
+        if sunSweep == 1 { SUNF = SUNF + 1 }
+    }
     SUNPH = SUNF % 400
     SUNT = SUNPH / 400.0
     if SUNT < 0.5 {
@@ -211,7 +631,90 @@ while win32.pollEvents() {
     } else {
         SUNX = 0.85 - 3.4 * (SUNT - 0.5)
     }
-    gpu.light(SUNX 0.30 -1.0 0.0 0.0 0.0)
+    if sunOn == 0 { SUNX = 0.0 }
+    // 天空亮度：太阳关掉时必须连天空一起压黑，否则花格窗孔洞里那片亮天空
+    // 永远在，看起来就像"背后还有一团光源"，光柱根本没法单独调。
+    // SEED_SKY100 可以覆盖（0 = 纯黑）。
+    SKYI = win32.envInt("SEED_SKY100", 100) * 0.01
+    // 环境光（gpu.light 的 rgb）：0 = 纯黑虚空，只适合查 bug；判观感要给一点底光。
+    // 1.0 会把地板的环境项顶到和直射同量级 → 整屋发白、没有暗部；0.45 才有对比。
+    AMB = win32.envInt("SEED_AMB100", 45) * 0.01
+    if sunOn == 1 {
+        gpu.sky(SKYI SKYI*0.55 SKYI*0.35)
+        // 太阳强度：1.6 会让地板直射 + 环境叠加后直接过曝（ACES 白色拐点以上），
+        // 1.1 保留高光的同时能看见材质。SEED_SUN_INT100 可覆盖（×0.01）。
+        SUNI = win32.envInt("SEED_SUN_INT100", 110) * 0.01
+        gpu.sun(1.0 0.94 0.84 SUNI)
+        gpu.light(SUNX 0.30 -1.0 AMB AMB AMB*0.7)
+        gpu.godSun(0.12)
+    } else {
+        // 真关灯：太阳的 rgb 与强度全部置 0，天空也压黑。
+        // 只调 gpu.godSun(0) 是不够的 —— 那只关雾里的散射，直射光和房间照样亮。
+        gpu.sky(SKYI*0.08 SKYI*0.08 SKYI*0.05)
+        gpu.sun(0.0 0.0 0.0 0.0)
+        gpu.light(SUNX 0.30 -1.0 AMB AMB AMB*0.7)
+        gpu.godSun(0.0)
+    }
+
+    // ---- 聚光灯：锥形光束，在雾里切出明确光柱 ----
+    // 颜色走环境变量（×0.01），这样同一份 seed 能批量对比不同灯色：
+    //   SEED_SPOT_R100 / G100 / B100（默认 100/94/82 = 暖白，与历史截图一致）
+    SPR = win32.envInt("SEED_SPOT_R100", 100) * 0.01
+    SPG = win32.envInt("SEED_SPOT_G100", 94) * 0.01
+    SPB = win32.envInt("SEED_SPOT_B100", 82) * 0.01
+    if spotOn == 1 {
+        gpu.spotCone(SPIN SPOUT SPR SPG SPB)
+        gpu.spotFalloff(spSoft SPMD)
+        gpu.spotLight(spX spY spZ spDX spDY spDZ spPow)
+    } else {
+        gpu.spotLight(spX spY spZ spDX spDY spDZ 0.0)
+    }
+
+    // ---- 平面反射（地板，y=0）----
+    // strength 0 = 关闭：关掉时渲染器不跑镜像 pass，成本为 0。
+    // blur 以镜像靶纹素计（靶是半分辨率，所以 1 纹素 = 2 屏幕像素）。
+    // 反射只作用在「贴地且朝上」的面，竖直侧墙需要另一张靶（单张靶只解一个平面）。
+    REFLS = win32.envInt("SEED_REFLECT100", 55) * 0.01
+    REFLB = win32.envInt("SEED_REFLECT_BLUR10", 12) * 0.1
+    if win32.envInt("SEED_REFLECT_ON", 1) == 1 {
+        gpu.reflect(REFLS REFLB)
+    } else {
+        gpu.reflect(0.0 0.0)
+    }
+    // 侧墙同理（x 轴平面）：两面各一张切片，房间夹在 RX0..RX1 之间。
+    // 侧墙是漫反射为主的涂料/砖面，反射要比地板弱得多、也要糊得多：
+    // 0.45 + blur 1.2 会让整面墙变成镜子（格栅倒影清清楚楚，很不真实）。
+    WALLS = win32.envInt("SEED_WALLREFLECT100", 18) * 0.01
+    WALLB = win32.envInt("SEED_WALLREFLECT_BLUR10", 35) * 0.1
+    if win32.envInt("SEED_WALLREFLECT_ON", 1) == 1 {
+        gpu.reflectWalls(WALLS WALLB RX0 RX1)
+    } else {
+        gpu.reflectWalls(0.0 0.0 RX0 RX1)
+    }
+
+    // ---- 尘埃粒子：只有被聚光灯照到才亮（体积雾给不出颗粒感，靠这个）----
+    // count=0 关闭；size 是**屏幕角尺寸(弧度)**（0.0010 ≈ 0.7 px，不是世界米数）；
+    // speed 是下落速度(米/秒) —— 灰尘主要靠重力**下落**，不是随机漂浮；
+    // bright 是亮度倍率。锥项 4 次方保证它只在光柱核心亮。
+    DUSTC = win32.envInt("SEED_DUST_COUNT", 18000)
+    DUSTS = win32.envInt("SEED_DUST_SIZE10000", 14) * 0.0001
+    DUSTV = win32.envInt("SEED_DUST_SPEED100", 9) * 0.01
+    DUSTB = win32.envInt("SEED_DUST_BRIGHT100", 250) * 0.01
+    if win32.envInt("SEED_DUST_ON", 1) == 1 {
+        gpu.dust(DUSTC DUSTS DUSTV DUSTB)
+    } else {
+        gpu.dust(0.0 0.0 0.0 1.0)
+    }
+
+    // 诊断配色：内层品红 / 外层橙 / 补条蓝绿；非诊断模式全用 C_WALL
+    colIn = C_WALL
+    colOut = C_WALL
+    colFill = C_WALL
+    if DCOLOR == 1 {
+        colIn = C_LAT_IN
+        colOut = C_LAT_OUT
+        colFill = C_FILL
+    }
 
     gpu.bind(0)
     // 批次隔离开关：SEED_DBG_BATCH=0 全开，1=只地板 2=只墙/天花板/花格窗 3=只箱子
@@ -226,19 +729,103 @@ while win32.pollEvents() {
         buildSides()
         // 真实厚度：内表面 + 后移 WT 的外表面 + 四边封口。
         // 零厚度遮挡体在阴影图里与接收面同深度，掠射角下 bias 挡不住，会渗光。
-        buildLattice(RZ0)
-        buildLatticeFill(RZ0)
-        buildLattice(RZ0 - WT)
-        buildLatticeFill(RZ0 - WT)
+        buildLattice(RZ0 colIn WT)
+        // buildLatticeFill(RZ0 colFill)  // 格栅已铺满整墙，补条会重叠
+        buildLattice(RZ0 - WT colOut 0.0)
+        // buildLatticeFill(RZ0 - WT colFill)
         buildLatticeRim(RZ0 RZ0 - WT)
         gpu.mesh(VB, VI / 12)
     }
-    if DBG == 0 or DBG == 3 {
+    // 细粒度隔离：把 batch2 拆成 4 份，定位那条 3px 亮带属于哪一份
+    if DBG == 4 {
+        VI = 0
+        buildCeil()
+        gpu.mesh(VB, VI / 12)
+    }
+    if DBG == 5 {
+        VI = 0
+        buildSides()
+        gpu.mesh(VB, VI / 12)
+    }
+    if DBG == 6 {
+        VI = 0
+        buildLattice(RZ0 colIn WT)
+        buildLattice(RZ0 - WT colOut 0.0)
+        gpu.mesh(VB, VI / 12)
+    }
+    if DBG == 7 {
+        VI = 0
+        // buildLatticeFill(RZ0 colFill)  // 格栅已铺满整墙，补条会重叠
+        // buildLatticeFill(RZ0 - WT colFill)
+        buildLatticeRim(RZ0 RZ0 - WT)
+        gpu.mesh(VB, VI / 12)
+    }
+    // SEED_NOBOX=1 藏起两个箱子：用来确认画面里那些暗区到底是"箱子自己的背光面"还是"箱子投的影子"
+    if (DBG == 0 or DBG == 3) and win32.envInt("SEED_NOBOX", 0) == 0 {
         VI = 0
         box(-2.6 0.5 1.4 0.9 1.4)
         box(2.2 -1.5 1.6 1.5 1.2)
         gpu.mesh(VB, VI / 12)
     }
 
+    // ---- UI 面板（NDC 批次，最后提交 -> HUD pass 画在场景之上）----
+    VI = 0
+    // SEED_NOUI=1 连 UI 一起不画：验证 UI 的 NDC 批次有没有混进立方体阴影（会在世界原点投一块方影）
+    if win32.envInt("SEED_NOUI", 0) == 0 {
+    VI = 0
+    uiRect(UIX-6 UIY-6 UIW+12 (UIH+UIGAP)*5+4 C_UI_BG)
+    // 四个开关按钮：绿=开 灰=关
+    c1 = C_UI_OFF
+    if sunSweep == 1 { c1 = C_UI_ON }
+    c2 = C_UI_OFF
+    if sunOn == 1 { c2 = C_UI_ON }
+    c3 = C_UI_OFF
+    if spotOn == 1 { c3 = C_UI_ON }
+    // 档位用四个颜色档表示强度
+    c4 = C_UI_OFF
+    if pwrIdx == 1 { c4 = ci(46 96 56) }
+    if pwrIdx == 2 { c4 = ci(60 130 70) }
+    if pwrIdx == 3 { c4 = ci(96 190 96) }
+    uiRect(UIX UIY UIW UIH c1)
+    uiRect(UIX UIY+UIH+UIGAP UIW UIH c2)
+    uiRect(UIX UIY+(UIH+UIGAP)*2 UIW UIH c3)
+    uiRect(UIX UIY+(UIH+UIGAP)*3 UIW UIH c4)
+    // 近场软化档位：0 = 理想点光源（会爆），越大越平
+    c5 = ci(30 34 42)
+    if softIdx == 1 { c5 = ci(56 78 110) }
+    if softIdx == 2 { c5 = ci(64 104 150) }
+    if softIdx == 3 { c5 = ci(74 132 190) }
+    if softIdx == 4 { c5 = ci(90 160 220) }
+    uiRect(UIX UIY+(UIH+UIGAP)*4 UIW UIH c5)
+    gpu.mesh(VB, VI / 12)
+
+    // 文字标签：用语言内置 gpu.text（GPU HUD 通道）
+    // win32.drawText 在 GPU 模式下不显示，所以必须走这条
+    // 垂直居中：行高 8*scale=24，按钮高 26 -> +1
+    T1 = UIY + 1
+    T2 = UIY + UIH + UIGAP + 1
+    T3 = UIY + (UIH+UIGAP)*2 + 1
+    T4 = UIY + (UIH+UIGAP)*3 + 1
+    T5 = UIY + (UIH+UIGAP)*4 + 1
+    gpu.text(UIX+8 T1 3 0.95 0.95 0.95 "SWEEP")
+    gpu.text(UIX+8 T2 3 0.95 0.95 0.95 "SUN")
+    gpu.text(UIX+8 T3 3 0.95 0.95 0.95 "SPOT")
+    gpu.text(UIX+8 T4 3 0.95 0.95 0.95 "POWER")
+    gpu.text(UIX+8 T5 3 0.95 0.95 0.95 "SOFT")
+    gpu.text(UIX+UIW-34 T1 3 0.72 0.72 0.72 "F1")
+    gpu.text(UIX+UIW-34 T2 3 0.72 0.72 0.72 "F2")
+    gpu.text(UIX+UIW-34 T3 3 0.72 0.72 0.72 "F3")
+    // 档位数字不拼接字符串，每个档位各一条固定标签
+    if pwrIdx == 0 { gpu.text(UIX+UIW-34 T4 3 0.72 0.72 0.72 "1") }
+    if pwrIdx == 1 { gpu.text(UIX+UIW-34 T4 3 0.72 0.72 0.72 "2") }
+    if pwrIdx == 2 { gpu.text(UIX+UIW-34 T4 3 0.72 0.72 0.72 "3") }
+    if pwrIdx == 3 { gpu.text(UIX+UIW-34 T4 3 0.72 0.72 0.72 "4") }
+    if softIdx == 0 { gpu.text(UIX+UIW-34 T5 3 0.72 0.72 0.72 "1") }
+    if softIdx == 1 { gpu.text(UIX+UIW-34 T5 3 0.72 0.72 0.72 "2") }
+    if softIdx == 2 { gpu.text(UIX+UIW-34 T5 3 0.72 0.72 0.72 "3") }
+    if softIdx == 3 { gpu.text(UIX+UIW-34 T5 3 0.72 0.72 0.72 "4") }
+    if softIdx == 4 { gpu.text(UIX+UIW-34 T5 3 0.72 0.72 0.72 "5") }
+
+    }   // SEED_NOUI
     gpu.end()
 }

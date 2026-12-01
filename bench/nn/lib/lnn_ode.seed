@@ -1,0 +1,503 @@
+// lnn_ode.seed —— LTC（显式 ODE 向量场 + Euler 步进）与 RK4 积分，含主机侧参考解对拍
+// 依赖 lnn_core.seed 中定义的 report()。
+// ---------------- LTC：ODE 向量场 + Euler 积分 ----------------
+// dh/dt = -k(x,h) ⊙ h + f(x,h)
+//   k = 1 + sigmoid(x Wk + h Uk + bk)   // 输入依赖的时间常数（倒数），恒正
+//   f = tanh(x Wf + h Uf + bf)          // 驱动项
+// Euler: h_{t+1} = h_t + dt · F(x_t, h_t)
+// 与 CfC 的区别：这里显式写出向量场并按 ODE 步进展开在 tape 上。
+
+DT_LTC = 0.1
+LTC_EPOCHS = 15
+LNP = 8
+
+LH = []
+LSZ = []
+LPID = []
+LM = []
+LV = []
+
+fn ltc_add(scale: double cnt: int) {
+  let hh = gpuTensorFrom(init_w(cnt scale))
+  let mm = gpuTensorFrom(zeros(cnt))
+  let vv = gpuTensorFrom(zeros(cnt))
+  push(LH hh)
+  push(LSZ cnt)
+  push(LM mm)
+  push(LV vv)
+}
+
+fn ltc_init() {
+  let sx = IN * H
+  let sh = H * H
+  let sb = H
+  let so = H * C
+  let sc = C
+  ltc_add(0.3 sx)   // 0 Wk
+  ltc_add(0.3 sh)   // 1 Uk
+  ltc_add(0.0 sb)   // 2 bk
+  ltc_add(0.3 sx)   // 3 Wf
+  ltc_add(0.3 sh)   // 4 Uf
+  ltc_add(0.0 sb)   // 5 bf
+  ltc_add(0.3 so)   // 6 Wc
+  ltc_add(0.0 sc)   // 7 bc
+  let i = 0
+  while i < LNP {
+    push(LPID 0)
+    i = i + 1
+  }
+}
+
+// 向量场 F(x,h)，参数叶子由 build 传入
+fn ltc_F(x: int h: int wk: int uk: int bk: int wf: int uf: int bf: int ones: int) {
+  let k1 = ag_matmul(x wk B IN H)
+  let k2 = ag_matmul(h uk B H H)
+  let ks = ag_add(k1 k2 B * H)
+  let kb = ag_addcols(ks bk B H)
+  let kg = ag_sigmoid(kb B * H)
+  let kk = ag_add(kg ones B * H)
+
+  let f1 = ag_matmul(x wf B IN H)
+  let f2 = ag_matmul(h uf B H H)
+  let fs = ag_add(f1 f2 B * H)
+  let fb = ag_addcols(fs bf B H)
+  let ff = ag_tanh(fb B * H)
+
+  let negOne = -1.0
+  let nh = ag_scale(h negOne B * H)
+  let leak = ag_mul(kk nh B * H)
+  return ag_add(leak ff B * H)
+}
+
+fn build_ltc(hLoss: int) {
+  CE_W = 1.0
+  let wk = ag_leaf(LH[0])
+  LPID[0] = wk
+  let uk = ag_leaf(LH[1])
+  LPID[1] = uk
+  let bk = ag_leaf(LH[2])
+  LPID[2] = bk
+  let wf = ag_leaf(LH[3])
+  LPID[3] = wf
+  let uf = ag_leaf(LH[4])
+  LPID[4] = uf
+  let bf = ag_leaf(LH[5])
+  LPID[5] = bf
+  let wc = ag_leaf(LH[6])
+  LPID[6] = wc
+  let bc = ag_leaf(LH[7])
+  LPID[7] = bc
+  let ones = ag_leaf(H_ONES)
+  let prev = ag_leaf(H_H0)
+  let t = 0
+  while t < L {
+    let x = ag_leaf(ag_rid(HXT t))
+    let fv = ltc_F(x prev wk uk bk wf uf bf ones)
+    let dts = ag_scale(fv DT_LTC B * H)
+    let h = ag_add(prev dts B * H)
+    let lg = ag_matmul(h wc B H C)
+    let lgb = ag_addcols(lg bc B C)
+    ag_ce(lgb ag_rid(HYT t) hLoss B C t * B)
+    prev = h
+    t = t + 1
+  }
+}
+
+fn ltc_loss_only(hLoss: int) {
+  ag_reset()
+  build_ltc(hLoss)
+  let l = gpuTensorTo(hLoss L * B)
+  let s = 0.0
+  let i = 0
+  while i < len(l) {
+    s = s + l[i]
+    i = i + 1
+  }
+  if ACC_ON == 1 {
+    LAST_ACC = ce_accuracy()
+  }
+  ag_free_vals()
+  return s / toFloat(B)
+}
+
+fn fd_ltc(hLoss: int idx: int k: int) {
+  let old = LH[idx]
+  let host = gpuTensorTo(toInt(old) LSZ[idx])
+  let base = host[k]
+  host[k] = base + FD_EPS
+  let hp = gpuTensorFrom(host)
+  LH[idx] = hp
+  let lp = ltc_loss_only(hLoss)
+  LH[idx] = old
+  gpuTensorFree(hp)
+  host[k] = base - FD_EPS
+  hp = gpuTensorFrom(host)
+  LH[idx] = hp
+  let lm = ltc_loss_only(hLoss)
+  LH[idx] = old
+  gpuTensorFree(hp)
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn ltc_grad_check(hLoss: int) {
+  ag_reset()
+  build_ltc(hLoss)
+  ag_backward_all()
+  let d0 = gpuTensorTo(AG_GRAD[ag_rid(LPID 0)] IN * H)
+  let d1 = gpuTensorTo(AG_GRAD[ag_rid(LPID 1)] H * H)
+  let d2 = gpuTensorTo(AG_GRAD[ag_rid(LPID 2)] H)
+  let d3 = gpuTensorTo(AG_GRAD[ag_rid(LPID 3)] IN * H)
+  let d4 = gpuTensorTo(AG_GRAD[ag_rid(LPID 4)] H * H)
+  let d5 = gpuTensorTo(AG_GRAD[ag_rid(LPID 5)] H)
+  let d6 = gpuTensorTo(AG_GRAD[ag_rid(LPID 6)] H * C)
+  let d7 = gpuTensorTo(AG_GRAD[ag_rid(LPID 7)] C)
+  ag_free_grads()
+  ag_free_vals()
+
+  let fails = 0
+  let fd = 0.0
+  fd = fd_ltc(hLoss 0 3)
+  fails = fails + report("Wk[3]" fd d0[3])
+  fd = fd_ltc(hLoss 0 41)
+  fails = fails + report("Wk[41]" fd d0[41])
+  fd = fd_ltc(hLoss 1 9)
+  fails = fails + report("Uk[9]" fd d1[9])
+  fd = fd_ltc(hLoss 2 5)
+  fails = fails + report("bk[5]" fd d2[5])
+  fd = fd_ltc(hLoss 3 11)
+  fails = fails + report("Wf[11]" fd d3[11])
+  fd = fd_ltc(hLoss 4 23)
+  fails = fails + report("Uf[23]" fd d4[23])
+  fd = fd_ltc(hLoss 5 7)
+  fails = fails + report("bf[7]" fd d5[7])
+  fd = fd_ltc(hLoss 6 9)
+  fails = fails + report("Wc[9]" fd d6[9])
+  fd = fd_ltc(hLoss 7 2)
+  fails = fails + report("bc[2]" fd d7[2])
+  return fails
+}
+
+fn ltc_step(hXall: int hYall: int b: int hLoss: int bc1: double bc2: double) {
+  gather_batch(hXall hYall b)
+  ag_reset()
+  build_ltc(hLoss)
+  ag_backward_all()
+  let i = 0
+  while i < LNP {
+    let pid = ag_rid(LPID i)
+    let gg = AG_GRAD[pid]
+    if gg != 0.0 {
+      gpuTensorAdamW(LH[i] gg LM[i] LV[i] LSZ[i] LR B1 B2 EPS WD bc1 bc2)
+    }
+    i = i + 1
+  }
+  ag_free_grads()
+  ag_free_vals()
+  free_batch()
+}
+
+fn ltc_train(hXall: int hYall: int) {
+  let hLoss = gpuTensorFrom(zeros(L * B))
+  let b1p = 1.0
+  let b2p = 1.0
+  let last = 0.0
+  let ep = 0
+  lr_reset()
+  while ep < LTC_EPOCHS {
+    lr_epoch(ep LTC_EPOCHS)
+    let b = 0
+    let lsum = 0.0
+    while b < NTRAIN {
+      b1p = b1p * B1
+      b2p = b2p * B2
+      ltc_step(hXall hYall b hLoss 1.0 - b1p 1.0 - b2p)
+      let lv = gpuTensorTo(hLoss L * B)
+      let s = 0.0
+      let i = 0
+      while i < L * B {
+        s = s + lv[i]
+        i = i + 1
+      }
+      lsum = lsum + s / toFloat(L * B)
+      b = b + 1
+    }
+    last = lsum / toFloat(NTRAIN)
+    if ep == 0 or ep == LTC_EPOCHS - 1 {
+      print("ltc epoch " + toString(ep + 1) + "  loss " + toString(round(last * 1000000.0) / 1000000.0))
+    }
+    gpu_err_check("ltc")
+    ep = ep + 1
+  }
+  let vloss = 0.0
+  let vacc = 0.0
+  let vb = NTRAIN
+  val_step_reset()
+  ACC_ON = 1
+  while vb < BATCHES {
+    gather_batch(hXall hYall vb)
+    vloss = vloss + ltc_loss_only(hLoss)
+    vacc = vacc + LAST_ACC
+    val_step_add()
+    free_batch()
+    vb = vb + 1
+  }
+  ACC_ON = 0
+  print("ltc val loss " + toString(round((vloss / toFloat(NVAL)) * 1000000.0) / 1000000.0) +
+        "  acc " + toString(round((vacc / toFloat(NVAL)) * 10000.0) / 10000.0) + step_acc_line())
+  gpuTensorFree(hLoss)
+  return last
+}
+
+fn ltc_free() {
+  let i = 0
+  while i < LNP {
+    gpuTensorFree(LH[i])
+    gpuTensorFree(LM[i])
+    gpuTensorFree(LV[i])
+    i = i + 1
+  }
+}
+
+// ---------------- RK4 积分 + 主机参考解对拍 ----------------
+R4 = 4
+
+fn rk4_step_nodes(x: int h: int wk: int uk: int bk: int wf: int uf: int bf: int ones: int) {
+  let half = DT_LTC * 0.5
+  let k1 = ltc_F(x h wk uk bk wf uf bf ones)
+  let h2 = ag_add(h ag_scale(k1 half B * H) B * H)
+  let k2 = ltc_F(x h2 wk uk bk wf uf bf ones)
+  let h3 = ag_add(h ag_scale(k2 half B * H) B * H)
+  let k3 = ltc_F(x h3 wk uk bk wf uf bf ones)
+  let h4 = ag_add(h ag_scale(k3 DT_LTC B * H) B * H)
+  let k4 = ltc_F(x h4 wk uk bk wf uf bf ones)
+  let s1 = ag_add(k1 k4 B * H)
+  let s2 = ag_add(k2 k3 B * H)
+  let s3 = ag_scale(s2 2.0 B * H)
+  let s4 = ag_add(s1 s3 B * H)
+  let sixth = DT_LTC / 6.0
+  return ag_add(h ag_scale(s4 sixth B * H) B * H)
+}
+
+fn build_rk4_seq(hLoss: int) {
+  CE_W = 1.0
+  let wk = ag_leaf(LH[0])
+  LPID[0] = wk
+  let uk = ag_leaf(LH[1])
+  LPID[1] = uk
+  let bk = ag_leaf(LH[2])
+  LPID[2] = bk
+  let wf = ag_leaf(LH[3])
+  LPID[3] = wf
+  let uf = ag_leaf(LH[4])
+  LPID[4] = uf
+  let bf = ag_leaf(LH[5])
+  LPID[5] = bf
+  let wc = ag_leaf(LH[6])
+  LPID[6] = wc
+  let bc = ag_leaf(LH[7])
+  LPID[7] = bc
+  let ones = ag_leaf(H_ONES)
+  let prev = ag_leaf(H_H0)
+  let t = 0
+  while t < R4 {
+    let x = ag_leaf(ag_rid(HXT t))
+    let h = rk4_step_nodes(x prev wk uk bk wf uf bf ones)
+    let lg = ag_matmul(h wc B H C)
+    let lgb = ag_addcols(lg bc B C)
+    ag_ce(lgb ag_rid(HYT t) hLoss B C t * B)
+    prev = h
+    t = t + 1
+  }
+}
+
+fn rk4_loss_only(hLoss: int) {
+  ag_reset()
+  build_rk4_seq(hLoss)
+  let l = gpuTensorTo(hLoss R4 * B)
+  let s = 0.0
+  let i = 0
+  while i < len(l) {
+    s = s + l[i]
+    i = i + 1
+  }
+  ag_free_vals()
+  return s / toFloat(B)
+}
+
+fn fd_rk4(hLoss: int idx: int k: int) {
+  let old = LH[idx]
+  let host = gpuTensorTo(toInt(old) LSZ[idx])
+  let base = host[k]
+  host[k] = base + FD_EPS
+  let hp = gpuTensorFrom(host)
+  LH[idx] = hp
+  let lp = rk4_loss_only(hLoss)
+  LH[idx] = old
+  gpuTensorFree(hp)
+  host[k] = base - FD_EPS
+  hp = gpuTensorFrom(host)
+  LH[idx] = hp
+  let lm = rk4_loss_only(hLoss)
+  LH[idx] = old
+  gpuTensorFree(hp)
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn rk4_grad_check(hLoss: int) {
+  ag_reset()
+  build_rk4_seq(hLoss)
+  ag_backward_all()
+  let d0 = gpuTensorTo(AG_GRAD[ag_rid(LPID 0)] IN * H)
+  let d1 = gpuTensorTo(AG_GRAD[ag_rid(LPID 1)] H * H)
+  let d2 = gpuTensorTo(AG_GRAD[ag_rid(LPID 2)] H)
+  let d3 = gpuTensorTo(AG_GRAD[ag_rid(LPID 3)] IN * H)
+  let d4 = gpuTensorTo(AG_GRAD[ag_rid(LPID 4)] H * H)
+  let d6 = gpuTensorTo(AG_GRAD[ag_rid(LPID 6)] H * C)
+  let d7 = gpuTensorTo(AG_GRAD[ag_rid(LPID 7)] C)
+  ag_free_grads()
+  ag_free_vals()
+
+  let fails = 0
+  let fd = 0.0
+  fd = fd_rk4(hLoss 0 3)
+  fails = fails + report("RK4.Wk[3]" fd d0[3])
+  fd = fd_rk4(hLoss 1 9)
+  fails = fails + report("RK4.Uk[9]" fd d1[9])
+  fd = fd_rk4(hLoss 2 5)
+  fails = fails + report("RK4.bk[5]" fd d2[5])
+  fd = fd_rk4(hLoss 3 11)
+  fails = fails + report("RK4.Wf[11]" fd d3[11])
+  fd = fd_rk4(hLoss 4 23)
+  fails = fails + report("RK4.Uf[23]" fd d4[23])
+  fd = fd_rk4(hLoss 6 9)
+  fails = fails + report("RK4.Wc[9]" fd d6[9])
+  fd = fd_rk4(hLoss 7 2)
+  fails = fails + report("RK4.bc[2]" fd d7[2])
+  return fails
+}
+
+fn sigm(x: double) {
+  return 1.0 / (1.0 + exp(-x))
+}
+
+fn tanhh(x: double) {
+  let e = exp(2.0 * x)
+  return (e - 1.0) / (e + 1.0)
+}
+
+fn vf_row(x: [double] h: [double] wk: [double] uk: [double] bk: [double]
+          wf: [double] uf: [double] bf: [double] o: [double]) {
+  let j = 0
+  while j < H {
+    let sk = bk[j]
+    let sf = bf[j]
+    let i = 0
+    while i < IN {
+      sk = sk + x[i] * wk[i * H + j]
+      sf = sf + x[i] * wf[i * H + j]
+      i = i + 1
+    }
+    let m = 0
+    while m < H {
+      sk = sk + h[m] * uk[m * H + j]
+      sf = sf + h[m] * uf[m * H + j]
+      m = m + 1
+    }
+    let kk = 1.0 + sigm(sk)
+    o[j] = -kk * h[j] + tanhh(sf)
+    j = j + 1
+  }
+}
+
+// 主机侧 RK4 参考：从 h=0 出发走一步
+fn rk4_ref_row(x: [double] wk: [double] uk: [double] bk: [double]
+               wf: [double] uf: [double] bf: [double] o: [double]) {
+  let h0 = zeros(H)
+  let half = DT_LTC * 0.5
+  let k1 = zeros(H)
+  vf_row(x h0 wk uk bk wf uf bf k1)
+  let h2 = zeros(H)
+  let j = 0
+  while j < H {
+    h2[j] = h0[j] + half * k1[j]
+    j = j + 1
+  }
+  let k2 = zeros(H)
+  vf_row(x h2 wk uk bk wf uf bf k2)
+  let h3 = zeros(H)
+  j = 0
+  while j < H {
+    h3[j] = h0[j] + half * k2[j]
+    j = j + 1
+  }
+  let k3 = zeros(H)
+  vf_row(x h3 wk uk bk wf uf bf k3)
+  let h4 = zeros(H)
+  j = 0
+  while j < H {
+    h4[j] = h0[j] + DT_LTC * k3[j]
+    j = j + 1
+  }
+  let k4 = zeros(H)
+  vf_row(x h4 wk uk bk wf uf bf k4)
+  let c = DT_LTC / 6.0
+  j = 0
+  while j < H {
+    o[j] = h0[j] + c * (k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j])
+    j = j + 1
+  }
+}
+
+fn rk4_ref_check() {
+  ag_reset()
+  let wk = ag_leaf(LH[0])
+  let uk = ag_leaf(LH[1])
+  let bk = ag_leaf(LH[2])
+  let wf = ag_leaf(LH[3])
+  let uf = ag_leaf(LH[4])
+  let bf = ag_leaf(LH[5])
+  let ones = ag_leaf(H_ONES)
+  let x = ag_leaf(ag_rid(HXT 0))
+  let h = rk4_step_nodes(x ag_leaf(H_H0) wk uk bk wf uf bf ones)
+  let dev = gpuTensorTo(AG_H[h] B * H)
+  ag_free_vals()
+
+  let hwk = gpuTensorTo(toInt(LH[0]) IN * H)
+  let huk = gpuTensorTo(toInt(LH[1]) H * H)
+  let hbk = gpuTensorTo(toInt(LH[2]) H)
+  let hwf = gpuTensorTo(toInt(LH[3]) IN * H)
+  let huf = gpuTensorTo(toInt(LH[4]) H * H)
+  let hbf = gpuTensorTo(toInt(LH[5]) H)
+  let hx = gpuTensorTo(ag_rid(HXT 0) B * IN)
+
+  let big = 0.0
+  let b = 0
+  while b < B {
+    let xr = []
+    let i = 0
+    while i < IN {
+      push(xr hx[b * IN + i])
+      i = i + 1
+    }
+    let ref = zeros(H)
+    rk4_ref_row(xr hwk huk hbk hwf huf hbf ref)
+    let j = 0
+    while j < H {
+      let d = dev[b * H + j] - ref[j]
+      if d < 0.0 {
+        d = -d
+      }
+      if d > big {
+        big = d
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  print("RK4 one-step vs host ref  maxdiff=" + toString(big))
+  if big > 0.0001 {
+    return 1
+  }
+  return 0
+}
+

@@ -1,0 +1,6 @@
+arr = []
+v = 258
+push(arr v & 255)
+print("bitand ok " + toString(arr[0]))
+push(arr (v >>> 8) & 255)
+print("paren shift ok " + toString(len(arr)))

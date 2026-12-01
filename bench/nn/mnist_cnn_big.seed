@@ -1,0 +1,453 @@
+// mnist_cnn_big.seed —— MNIST 上的设备端 CNN 训练闭环（64/128 大网络）
+//
+// 数据准备（一次）：
+//   node bench/nn/prepare_mnist.js <解压后的 idx.gz 目录> bench/nn/data/mnist 60000 2000
+// 运行：
+//   node dist/cli.js bench/nn/mnist_cnn_big.seed --compile-c --gpu
+//
+// 网络：conv3x3(1→64, pad=1) → ReLU → maxpool2 → conv3x3(64→128, pad=1) → ReLU
+//       → maxpool2 → FC(6272→256) → ReLU → FC(256→10) → softmax-CE
+// 全部 forward/backward/AdamW 在显存；训练集常驻，每 batch 设备内按索引表 gather。
+// 与 mnist_cnn.seed（32/64）同构，只把通道/FC 宽度翻倍，用于观察更大显存压力下的表现。
+
+IMG = 28
+R = 3
+S = 3
+PAD = 1
+STRIDE = 1
+DIL = 1
+POOL = 2
+
+K1 = 64
+K2 = 128
+OH1 = 28
+OW1 = 28
+PH1 = 14
+PW1 = 14
+OH2 = 14
+OW2 = 14
+PH2 = 7
+PW2 = 7
+CRS1 = R * S
+CRS2 = K1 * R * S
+FCN_IN = K2 * PH2 * PW2
+FCN = 256
+OUT = 10
+
+M = 32
+// 评估批比训练批大：前向没有权重更新，批越大主机同步次数越少。
+// 上限受缓冲池"单块 ≤ 32MB"约束：Winograd 的 M 平面在 128 批时是 51MB，
+// 会超出上限、每批重新 CreateBuffer；64 批时 25.7MB 仍可复用。
+EVAL_M = 64
+N_TRAIN = 60000
+N_TEST = 10000
+EPOCHS = 8
+// `/` 是浮点除法：直接当循环上界可能多跑一步、写越界 loss 缓冲。
+// 60000/32 = 1875 整除，没有剩余样本被丢弃。
+STEPS = toInt(N_TRAIN / M)
+
+LR = 0.002
+B1 = 0.9
+B2 = 0.999
+EPS = 0.00000001
+WD = 0.0
+LABEL_SMOOTH = 0.05
+
+DATA_DIR = "bench/nn/data/mnist/"
+
+rngState = 20261127
+errN = 0
+
+fn note_err(tag) {
+  let e = gpuTensorError()
+  if e != 0 and errN < 6 {
+    errN = errN + 1
+    print("  [err] " + tag + " = " + toString(e))
+  }
+}
+
+fn rnd() {
+  rngState = (rngState * 16807) % 2147483647
+  return rngState / 2147483647.0
+}
+
+fn zeros(n) {
+  let a = []
+  let i = 0
+  while i < n {
+    push(a 0.0)
+    i = i + 1
+  }
+  return a
+}
+
+fn init_w(n scale) {
+  let a = []
+  let i = 0
+  while i < n {
+    push(a scale * (rnd() * 2.0 - 1.0))
+    i = i + 1
+  }
+  return a
+}
+
+fn argmax(row: [double] n) {
+  let bi = 0
+  let bv = row[0]
+  let i = 1
+  while i < n {
+    if row[i] > bv {
+      bv = row[i]
+      bi = i
+    }
+    i = i + 1
+  }
+  return bi
+}
+
+fn slice_row(flat: [double] start cols) {
+  let row = []
+  let i = 0
+  while i < cols {
+    push(row flat[start + i])
+    i = i + 1
+  }
+  return row
+}
+
+// ---------------- 单步训练 ----------------
+
+fn train_step(hX hY hWc1 hbc1 hWc2 hbc2 hWf1 hbf1 hWf2 hbf2
+              hmc1 hvc1 hmbc1 hvbc1 hmc2 hvc2 hmbc2 hvbc2
+              hmf1 hvf1 hmbf1 hvbf1 hmf2 hvf2 hmbf2 hvbf2
+              m lr bc1 bc2 hLOSS off) {
+  let MP1 = m * OH1 * OW1
+  let MP2 = m * OH2 * OW2
+
+  // forward（隐式 GEMM 卷积：不物化 cols）
+  let hZ1 = gpuTensorConv(hX hWc1 m 1 IMG IMG R S PAD STRIDE DIL K1)
+  // ReLU 与 bias 一起融进池化：池化逐元素比较 fl(raw+b)，与参考的 hZ 完全同值
+  let hPool1 = gpuTensorAlloc(m * K1 * PH1 * PW1)
+  let hIdx1 = gpuTensorAlloc(m * K1 * PH1 * PW1)
+  gpuTensorMaxpoolEx(hZ1 hPool1 hIdx1 m K1 OH1 OW1 POOL POOL 1 0 1 hbc1)
+
+  // conv2 用 Winograd F(2x2,3x3)：域 GEMM 乘加少 2.25×，数值与直接卷积差 ~1e-6。
+  let hU2 = gpuTensorWinoWeight(hWc2 K1 K2)
+  let hV2 = gpuTensorWinoIn(hPool1 m K1 PH1 PW1)
+  let hZ2 = gpuTensorWinoConv(hV2 hU2 m K1 K2 OH2 OW2)
+  // 第二层池化输出直接就是 FC 需要的 NHWC，不再 permute。
+  let hPool2 = gpuTensorAlloc(m * K2 * PH2 * PW2)
+  let hIdx2 = gpuTensorAlloc(m * K2 * PH2 * PW2)
+  gpuTensorMaxpoolEx(hZ2 hPool2 hIdx2 m K2 OH2 OW2 POOL POOL 1 1 1 hbc2)
+
+  let hFC1 = gpuTensorMatmul(hPool2 hWf1 m FCN_IN FCN)
+  gpuTensorAddBias(hFC1 hbf1 m FCN)
+  gpuTensorRelu(hFC1 m * FCN)
+  let hFC2 = gpuTensorMatmul(hFC1 hWf2 m FCN OUT)
+  gpuTensorAddBias(hFC2 hbf2 m OUT)
+  gpuTensorCEOff(hFC2 hY hLOSS m OUT LABEL_SMOOTH off)
+
+  // backward
+  let dWf2 = gpuTensorMatmulTN(hFC1 hFC2 m FCN OUT)
+  let dbf2 = gpuTensorSumRows(hFC2 m OUT)
+  let dA1 = gpuTensorMatmulNT(hFC2 hWf2 m OUT FCN)
+  gpuTensorReluBwd(dA1 hFC1 m * FCN)
+
+  let dWf1 = gpuTensorMatmulTN(hPool2 dA1 m FCN_IN FCN)
+  let dbf1 = gpuTensorSumRows(dA1 m FCN)
+  let dFlat = gpuTensorMatmulNT(dA1 hWf1 m FCN FCN_IN)
+
+  // dFlat 已是 NHWC，反向也直接写回 NHWC（dZ24），省掉两次 permute。
+  let dZ24 = gpuTensorAlloc(m * K2 * OH2 * OW2)
+  gpuTensorMaxpoolBwdEx(dFlat hIdx2 dZ24 m K2 OH2 OW2 POOL POOL 1 1 hZ2 hbc2 1)
+
+  let hdM2 = gpuTensorWinoDy(dZ24 m K2 OH2 OW2)
+  let dWc2 = gpuTensorWinoDw(hV2 hdM2 m K1 K2 OH2 OW2)
+  let dbc2 = gpuTensorSumRows(dZ24 MP2 K2)
+  let dCol2 = gpuTensorWinoDx(hdM2 hU2 m K1 PH1 PW1 K2)
+
+  // dCol2 已经是 NCHW 的 dX（Winograd 逆变换直接完成 col2im），不再转置/散射。
+  let dZ14 = gpuTensorAlloc(m * K1 * OH1 * OW1)
+  // 梯度写回 NHWC（dZ14）给下一层；ReLU 掩码在同一内核里做。
+  gpuTensorMaxpoolBwdEx(dCol2 hIdx1 dZ14 m K1 OH1 OW1 POOL POOL 0 1 hZ1 hbc1 1)
+
+  let dWc1 = gpuTensorConvBwdW(hX dZ14 m 1 IMG IMG R S PAD STRIDE DIL K1)
+  let dbc1 = gpuTensorSumRows(dZ14 MP1 K1)
+
+  // AdamW
+  gpuTensorAdamW(hWc1 dWc1 hmc1 hvc1 CRS1 * K1 lr B1 B2 EPS WD bc1 bc2)
+  gpuTensorAdamW(hbc1 dbc1 hmbc1 hvbc1 K1 lr B1 B2 EPS 0.0 bc1 bc2)
+  gpuTensorAdamW(hWc2 dWc2 hmc2 hvc2 CRS2 * K2 lr B1 B2 EPS WD bc1 bc2)
+  gpuTensorAdamW(hbc2 dbc2 hmbc2 hvbc2 K2 lr B1 B2 EPS 0.0 bc1 bc2)
+  gpuTensorAdamW(hWf1 dWf1 hmf1 hvf1 FCN_IN * FCN lr B1 B2 EPS WD bc1 bc2)
+  gpuTensorAdamW(hbf1 dbf1 hmbf1 hvbf1 FCN lr B1 B2 EPS 0.0 bc1 bc2)
+  gpuTensorAdamW(hWf2 dWf2 hmf2 hvf2 FCN * OUT lr B1 B2 EPS WD bc1 bc2)
+  gpuTensorAdamW(hbf2 dbf2 hmbf2 hvbf2 OUT lr B1 B2 EPS 0.0 bc1 bc2)
+
+  gpuTensorFree(hZ1)
+  gpuTensorFree(hPool1)
+  gpuTensorFree(hIdx1)
+  gpuTensorFree(hZ2)
+  gpuTensorFree(hU2)
+  gpuTensorFree(hV2)
+  gpuTensorFree(hdM2)
+  gpuTensorFree(hPool2)
+  gpuTensorFree(hIdx2)
+  gpuTensorFree(hFC1)
+  gpuTensorFree(hFC2)
+  gpuTensorFree(dWf2)
+  gpuTensorFree(dbf2)
+  gpuTensorFree(dA1)
+  gpuTensorFree(dWf1)
+  gpuTensorFree(dbf1)
+  gpuTensorFree(dFlat)
+  gpuTensorFree(dZ24)
+  gpuTensorFree(dWc2)
+  gpuTensorFree(dbc2)
+  gpuTensorFree(dCol2)
+  gpuTensorFree(dZ14)
+  gpuTensorFree(dWc1)
+  gpuTensorFree(dbc1)
+}
+
+// ---------------- 设备端分批前向 -> logits ----------------
+
+fn device_logits(hTX hWc1 hbc1 hWc2 hbc2 hWf1 hbf1 hWf2 hbf2 n) {
+  let out = []
+  let start = 0
+  let m2 = 0
+  while start < n {
+    m2 = EVAL_M
+    if start + m2 > n {
+      m2 = n - start
+    }
+    let MP1 = m2 * OH1 * OW1
+    let MP2 = m2 * OH2 * OW2
+    let hX = gpuTensorGather(hTX start * IMG * IMG m2 * IMG * IMG)
+    let hZ1 = gpuTensorConv(hX hWc1 m2 1 IMG IMG R S PAD STRIDE DIL K1)
+    let hPool1 = gpuTensorAlloc(m2 * K1 * PH1 * PW1)
+    let hIdx1 = gpuTensorAlloc(m2 * K1 * PH1 * PW1)
+    gpuTensorMaxpoolEx(hZ1 hPool1 hIdx1 m2 K1 OH1 OW1 POOL POOL 1 0 1 hbc1)
+    let hU2 = gpuTensorWinoWeight(hWc2 K1 K2)
+    let hV2 = gpuTensorWinoIn(hPool1 m2 K1 PH1 PW1)
+    let hZ2 = gpuTensorWinoConv(hV2 hU2 m2 K1 K2 OH2 OW2)
+    let hPool2 = gpuTensorAlloc(m2 * K2 * PH2 * PW2)
+    let hIdx2 = gpuTensorAlloc(m2 * K2 * PH2 * PW2)
+    gpuTensorMaxpoolEx(hZ2 hPool2 hIdx2 m2 K2 OH2 OW2 POOL POOL 1 1 1 hbc2)
+    let hFC1 = gpuTensorMatmul(hPool2 hWf1 m2 FCN_IN FCN)
+    gpuTensorAddBias(hFC1 hbf1 m2 FCN)
+    gpuTensorRelu(hFC1 m2 * FCN)
+    let hFC2 = gpuTensorMatmul(hFC1 hWf2 m2 FCN OUT)
+    gpuTensorAddBias(hFC2 hbf2 m2 OUT)
+    let logits = gpuTensorTo(hFC2 m2 * OUT)
+    let i = 0
+    while i < len(logits) {
+      push(out logits[i])
+      i = i + 1
+    }
+    gpuTensorFree(hX)
+    gpuTensorFree(hZ1)
+    gpuTensorFree(hPool1)
+    gpuTensorFree(hIdx1)
+    gpuTensorFree(hZ2)
+    gpuTensorFree(hU2)
+    gpuTensorFree(hV2)
+    gpuTensorFree(hPool2)
+    gpuTensorFree(hIdx2)
+    gpuTensorFree(hFC1)
+    gpuTensorFree(hFC2)
+    note_err("eval start=" + toString(start) + " m=" + toString(m2))
+    start = start + m2
+  }
+  return out
+}
+
+fn accuracy(logits: [double] labels: [double] n) {
+  let ok = 0
+  let i = 0
+  while i < n {
+    if argmax(slice_row(logits i * OUT OUT) OUT) == toInt(labels[i]) {
+      ok = ok + 1
+    }
+    i = i + 1
+  }
+  return toFloat(ok) / toFloat(n)
+}
+
+// 分类别准确率：用来判断误差是"均匀散点"还是"某一类系统性出错"。
+fn per_class_acc(logits: [double] labels: [double] n) {
+  let total = zeros(OUT)
+  let ok = zeros(OUT)
+  let i = 0
+  while i < n {
+    let lab = toInt(labels[i])
+    total[lab] = total[lab] + 1.0
+    if argmax(slice_row(logits i * OUT OUT) OUT) == lab {
+      ok[lab] = ok[lab] + 1.0
+    }
+    i = i + 1
+  }
+  let k = 0
+  while k < OUT {
+    print("  class " + toString(k) + "  " + toString(round(ok[k] / total[k] * 10000.0) / 100.0)
+          + "%  (" + toString(toInt(ok[k])) + "/" + toString(toInt(total[k])) + ")")
+    k = k + 1
+  }
+}
+
+// ---------------- 训练循环 ----------------
+
+// 生成 [0, n) 的一个随机排列（Fisher–Yates）。
+// 每个 epoch 都要重新打乱：固定顺序下相邻 batch 的样本分布一致，
+// 6 epoch 内模型看到的"批次组合"始终相同，实测测试准确率会低约 0.3 点
+// （PyTorch 同结构、不打乱的对照为 98.85%，打乱后 99.10%）。
+fn make_idx(n) {
+  let idx = []
+  let i = 0
+  while i < n {
+    push(idx i)
+    i = i + 1
+  }
+  return idx
+}
+
+// 原地打乱：避免每个 epoch 返回一个新数组。
+// 注意 CLC 目前不会释放"函数调用结果直接当实参"的临时容器（见文档 §16.9），
+// 所以索引表申请一次、之后在原地洗牌。
+fn shuffle_in_place(idx) {
+  let i = len(idx) - 1
+  while i > 0 {
+    let j = toInt(rnd() * toFloat(i + 1))
+    let t = idx[i]
+    idx[i] = idx[j]
+    idx[j] = t
+    i = i - 1
+  }
+}
+
+fn run_training(hTX hTY hWc1 hbc1 hWc2 hbc2 hWf1 hbf1 hWf2 hbf2
+                hmc1 hvc1 hmbc1 hvbc1 hmc2 hvc2 hmbc2 hvbc2
+                hmf1 hvf1 hmbf1 hvbf1 hmf2 hvf2 hmbf2 hvbf2) {
+  let hLOSS = gpuTensorZeros(STEPS * M)
+  let b1p = 1.0
+  let b2p = 1.0
+  let t0 = time()
+  // 余弦退火：lr_t = LR · (1 + cos(π·t/T))/2。恒定学习率在末期会在最优点附近
+  // 抖动，退火后同样 8 个 epoch 的最终测试准确率更高（见文档 §16.8）。
+  let total = toFloat(EPOCHS * STEPS)
+  let idx = make_idx(N_TRAIN)
+  let ep = 0
+  while ep < EPOCHS {
+    // 索引表上传一次，本 epoch 内所有 batch 按它取行（设备内复制，无主机同步）。
+    shuffle_in_place(idx)
+    let hIdx = gpuTensorFrom(idx)
+    let st = 0
+    while st < STEPS {
+      let hX = gpuTensorGatherIdx(hTX hIdx M IMG * IMG st * M)
+      let hY = gpuTensorGatherIdx(hTY hIdx M 1 st * M)
+      let lr = LR * 0.5 * (1.0 + cos(3.141592653589793 * toFloat(ep * STEPS + st) / total))
+      b1p = b1p * B1
+      b2p = b2p * B2
+      train_step(hX hY hWc1 hbc1 hWc2 hbc2 hWf1 hbf1 hWf2 hbf2
+                 hmc1 hvc1 hmbc1 hvbc1 hmc2 hvc2 hmbc2 hvbc2
+                 hmf1 hvf1 hmbf1 hvbf1 hmf2 hvf2 hmbf2 hvbf2
+                 M lr 1.0 - b1p 1.0 - b2p hLOSS st * M)
+      note_err("train ep" + toString(ep) + " st" + toString(st))
+      gpuTensorFree(hX)
+      gpuTensorFree(hY)
+      st = st + 1
+    }
+    gpuTensorFree(hIdx)
+    let losses = gpuTensorTo(hLOSS STEPS * M)
+    let sum = 0.0
+    let i = 0
+    while i < len(losses) {
+      sum = sum + losses[i]
+      i = i + 1
+    }
+    print("epoch " + toString(ep + 1) + "  loss " + toString(round(sum / toFloat(STEPS * M) * 1000000.0) / 1000000.0))
+    ep = ep + 1
+  }
+  let ms = time() - t0
+  gpuTensorFree(hLOSS)
+  return ms
+}
+
+// ---------------- 主流程 ----------------
+
+print("==============================================================")
+print(" MNIST CNN  28x28 → conv3x3(" + toString(K1) + ") → pool → conv3x3(" + toString(K2) + ") → pool → FC → 10")
+print(" gpuTensorReady = " + toString(gpuTensorReady()) + "   gpuBackend = " + toString(gpuBackend()))
+print("==============================================================")
+
+if gpuTensorReady() == 0 {
+  print("OpenCL 不可用，退出")
+  exit(1)
+}
+
+let tLoad = time()
+TRAIN_X = readF32(DATA_DIR + "train_x.f32")
+TRAIN_Y = readF32(DATA_DIR + "train_y.f32")
+TEST_X = readF32(DATA_DIR + "test_x.f32")
+TEST_Y = readF32(DATA_DIR + "test_y.f32")
+if len(TRAIN_X) == 0 {
+  print("找不到数据文件，先运行 prepare_mnist.js")
+  exit(1)
+}
+print("数据: train " + toString(len(TRAIN_X) / 784) + " 条, test " + toString(len(TEST_X) / 784) + " 条, 读取 " + toString(time() - tLoad) + " ms")
+
+let sc1 = sqrt(6.0 / toFloat(CRS1 + K1))
+let sc2 = sqrt(6.0 / toFloat(CRS2 + K2))
+let sf1 = sqrt(6.0 / toFloat(FCN_IN + FCN))
+let sf2 = sqrt(6.0 / toFloat(FCN + OUT))
+
+let hWc1 = gpuTensorFrom(init_w(CRS1 * K1 sc1))
+let hbc1 = gpuTensorFrom(zeros(K1))
+let hWc2 = gpuTensorFrom(init_w(CRS2 * K2 sc2))
+let hbc2 = gpuTensorFrom(zeros(K2))
+let hWf1 = gpuTensorFrom(init_w(FCN_IN * FCN sf1))
+let hbf1 = gpuTensorFrom(zeros(FCN))
+let hWf2 = gpuTensorFrom(init_w(FCN * OUT sf2))
+let hbf2 = gpuTensorFrom(zeros(OUT))
+
+let hmc1 = gpuTensorFrom(zeros(CRS1 * K1))
+let hvc1 = gpuTensorFrom(zeros(CRS1 * K1))
+let hmbc1 = gpuTensorFrom(zeros(K1))
+let hvbc1 = gpuTensorFrom(zeros(K1))
+let hmc2 = gpuTensorFrom(zeros(CRS2 * K2))
+let hvc2 = gpuTensorFrom(zeros(CRS2 * K2))
+let hmbc2 = gpuTensorFrom(zeros(K2))
+let hvbc2 = gpuTensorFrom(zeros(K2))
+let hmf1 = gpuTensorFrom(zeros(FCN_IN * FCN))
+let hvf1 = gpuTensorFrom(zeros(FCN_IN * FCN))
+let hmbf1 = gpuTensorFrom(zeros(FCN))
+let hvbf1 = gpuTensorFrom(zeros(FCN))
+let hmf2 = gpuTensorFrom(zeros(FCN * OUT))
+let hvf2 = gpuTensorFrom(zeros(FCN * OUT))
+let hmbf2 = gpuTensorFrom(zeros(OUT))
+let hvbf2 = gpuTensorFrom(zeros(OUT))
+
+let hTRAIN_X = gpuTensorFrom(TRAIN_X)
+let hTRAIN_Y = gpuTensorFrom(TRAIN_Y)
+
+let trainMs = run_training(hTRAIN_X hTRAIN_Y hWc1 hbc1 hWc2 hbc2 hWf1 hbf1 hWf2 hbf2
+                           hmc1 hvc1 hmbc1 hvbc1 hmc2 hvc2 hmbc2 hvbc2
+                           hmf1 hvf1 hmbf1 hvbf1 hmf2 hvf2 hmbf2 hvbf2)
+
+let tEval = time()
+let trainLogits = device_logits(hTRAIN_X hWc1 hbc1 hWc2 hbc2 hWf1 hbf1 hWf2 hbf2 N_TRAIN)
+let hTEST_X = gpuTensorFrom(TEST_X)
+let testLogits = device_logits(hTEST_X hWc1 hbc1 hWc2 hbc2 hWf1 hbf1 hWf2 hbf2 N_TEST)
+let evalMs = time() - tEval
+
+print("--------------------------------------------------------------")
+print("训练耗时   : " + toString(trainMs) + " ms  (" + toString(round(toFloat(EPOCHS * STEPS) / (trainMs / 1000.0) * 10.0) / 10.0) + " step/s)")
+print("评估耗时   : " + toString(evalMs) + " ms")
+print("训练准确率 : " + toString(round(accuracy(trainLogits TRAIN_Y N_TRAIN) * 10000.0) / 100.0) + "%")
+print("测试准确率 : " + toString(round(accuracy(testLogits TEST_Y N_TEST) * 10000.0) / 100.0) + "%")
+per_class_acc(testLogits TEST_Y N_TEST)
+print("算子错误   : " + toString(errN) + " 次")
+
+gpuTensorFree(hTRAIN_X)
+gpuTensorFree(hTRAIN_Y)
+gpuTensorFree(hTEST_X)

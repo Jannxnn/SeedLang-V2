@@ -1,0 +1,1351 @@
+// gpu_autograd_smoke.seed —— SeedLang 语言层 tape 反向自动微分（GPU）最小闭环
+//
+// 目标：不新增运行时而只用现有设备张量 API 搭一个 tape，验证：
+//   1. 前向：matmul -> addcols(bias) -> relu -> matmul -> addcols -> softmax-CE
+//   2. 反向：手写每种节点的反向规则，梯度写回父节点并累加
+//   3. 正确性：与有限差分逐项对拍（W1/b1/W2/b2 各挑若干元素）
+//   4. 可用性：用 AdamW 训练若干步，loss 下降、准确率上升
+//   5. 单头注意力：Q=XWq K=XWk V=XWv, S=QK^T/sqrt(D), P=softmax(S), O=PV
+//      （transpose / scale / softmax 节点），Wq/Wk/Wv 同样做有限差分对拍
+//   6. 多头 + 多层：2 头（每头 D/H 维）叠 2 层，多头输出逐元素相加等价于
+//      concat 后乘 Wo；对 8 个（层,头,权重,下标）组合做有限差分对拍
+//   7. 完整 Transformer block：pre-LN + 残差 + 2 头注意力 + FFN，AdamW 训练
+//      token 分类任务，验证整体可收敛
+//
+// 运行：
+//   node dist/cli.js bench/nn/gpu_autograd_smoke.seed --compile-c --gpu
+//
+// 设计：节点值/梯度全部是设备 handle，存在扁平数组里（AG_*），
+//       避免数组套数组在 CLC 下的元素类型推断问题。节点按拓扑序创建，
+//       反向直接按 id 逆序遍历（父节点 id 一定小于子节点）。
+
+M = 16
+IN = 12
+HID = 32
+OUT = 6
+D = 8                  // 单头注意力的特征维度
+HEADS = 2              // 多头注意力的头数
+DH = 4                 // 每头维度 = D / HEADS
+LAYERS = 2             // 堆叠层数
+MAXN = 128
+
+N_TRAIN = 512
+EPOCHS = 8
+STEPS = 32             // = N_TRAIN / M，写死避免浮点除法当循环上界
+LR = 0.01
+B1 = 0.9
+B2 = 0.999
+EPS = 0.00000001
+WD = 0.0
+FD_EPS = 0.01
+
+rngState = 20261130
+
+fn rnd() {
+  rngState = (rngState * 16807) % 2147483647
+  return rngState / 2147483647.0
+}
+
+fn zeros(n: int) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out 0.0)
+    i = i + 1
+  }
+  return out
+}
+
+fn init_w(n: int scale: double) {
+  let out = []
+  let i = 0
+  while i < n {
+    push(out scale * (rnd() * 2.0 - 1.0))
+    i = i + 1
+  }
+  return out
+}
+
+fn fabsd(x: double) {
+  if x < 0.0 {
+    return -x
+  }
+  return x
+}
+
+// ---------------- 合成数据：每类一个原型 + 小噪声 ----------------
+
+PROTO = []
+
+fn build_protos() {
+  let c = 0
+  while c < OUT {
+    let i = 0
+    while i < IN {
+      push(PROTO rnd() * 2.0 - 1.0)
+      i = i + 1
+    }
+    c = c + 1
+  }
+}
+
+DATA_X = []
+DATA_Y = []
+
+fn build_data(n: int) {
+  let k = 0
+  while k < n {
+    let c = k % OUT
+    let i = 0
+    while i < IN {
+      push(DATA_X PROTO[c * IN + i] + (rnd() - 0.5) * 0.6)
+      i = i + 1
+    }
+    push(DATA_Y toFloat(c))
+    k = k + 1
+  }
+}
+
+// ---------------- tape ----------------
+// KIND: 0=leaf 1=matmul 2=addcols 3=relu 4=softmax-CE
+// H   : 节点值 handle（CE 节点没有值，恒为 0）
+// GRAD: 节点梯度 handle（0 表示尚未有梯度）
+// A/B : 父节点 id；CE 只有 A（logits）
+// M/N/P: 维度或元素数（relu 存元素数；addcols 存行/列）
+
+AG_KIND = []
+AG_H = []
+AG_GRAD = []
+AG_P1 = []
+AG_P2 = []
+AG_M = []
+AG_N = []
+AG_P = []
+AG_F = []
+AG_LEN = 0
+
+G_W1 = -1
+G_B1 = -1
+G_W2 = -1
+G_B2 = -1
+G_WQ = -1
+G_WK = -1
+G_WV = -1
+
+fn ag_init() {
+  let i = 0
+  while i < MAXN {
+    push(AG_KIND 0)
+    push(AG_H 0.0)
+    push(AG_GRAD 0.0)
+    push(AG_P1 0)
+    push(AG_P2 0)
+    push(AG_M 0)
+    push(AG_N 0)
+    push(AG_P 0)
+    push(AG_F 0.0)
+    i = i + 1
+  }
+}
+
+fn ag_reset() {
+  let i = 0
+  while i < AG_LEN {
+    AG_KIND[i] = 0
+    AG_H[i] = 0.0
+    AG_GRAD[i] = 0.0
+    AG_P1[i] = 0
+    AG_P2[i] = 0
+    AG_M[i] = 0
+    AG_N[i] = 0
+    AG_P[i] = 0
+    AG_F[i] = 0.0
+    i = i + 1
+  }
+  AG_LEN = 0
+}
+
+// 读整数数组的辅助：形参显式 [double]，避免全局数组元素类型被推断成容器
+fn ag_rid(arr: [double] i: int) {
+  return toInt(arr[i])
+}
+
+fn ag_new(kind: int h: int pa: int pb: int d1: int d2: int d3: int) {
+  let id = AG_LEN
+  AG_LEN = AG_LEN + 1
+  AG_KIND[id] = kind
+  AG_H[id] = h
+  AG_GRAD[id] = 0.0
+  AG_P1[id] = pa
+  AG_P2[id] = pb
+  AG_M[id] = d1
+  AG_N[id] = d2
+  AG_P[id] = d3
+  return id
+}
+
+fn ag_leaf(h: int) {
+  return ag_new(0 h -1 -1 0 0 0)
+}
+
+fn ag_matmul(a: int b: int mm: int nn: int pp: int) {
+  let h = gpuTensorMatmul(AG_H[a] AG_H[b] mm nn pp)
+  return ag_new(1 h a b mm nn pp)
+}
+
+fn ag_addcols(a: int b: int mm: int nn: int) {
+  let h = gpuTensorAddCols(AG_H[a] AG_H[b] mm nn)
+  return ag_new(2 h a b mm nn 0)
+}
+
+// relu 是原地算子：先复制一份再原地 relu，保证父节点值不被破坏
+fn ag_relu(a: int cnt: int) {
+  let h = gpuTensorScale(AG_H[a] 1.0 cnt)
+  gpuTensorRelu(h cnt)
+  return ag_new(3 h a -1 cnt 0 0)
+}
+
+// softmax-CE 会把 logits 原地覆盖成 dLogits，loss 逐行写进 hLoss[off..]
+fn ag_ce(a: int labels: int hLoss: int mm: int cc: int off: int) {
+  gpuTensorCEOff(AG_H[a] labels hLoss mm cc 0.0 off)
+  return ag_new(4 0 a -1 mm cc 0)
+}
+
+// C = A^T：输入 [mm, nn] -> 输出 [nn, mm]
+fn ag_transpose(a: int mm: int nn: int) {
+  let h = gpuTensorTranspose(AG_H[a] mm nn)
+  return ag_new(5 h a -1 mm nn 0)
+}
+
+// C = A * s（标量广播）
+fn ag_scale(a: int sv: double cnt: int) {
+  let h = gpuTensorScale(AG_H[a] sv cnt)
+  let id = ag_new(6 h a -1 cnt 0 0)
+  AG_F[id] = sv
+  return id
+}
+
+// 行 softmax（[mm, nn] 每行一组）
+fn ag_softmax(a: int mm: int nn: int) {
+  let h = gpuTensorSoftmax(AG_H[a] mm nn)
+  return ag_new(7 h a -1 mm nn 0)
+}
+
+// C = A + B（逐元素）：多头输出按列块相加，等价于 concat 后再乘 Wo
+fn ag_add(a: int b: int cnt: int) {
+  let h = gpuTensorAdd(AG_H[a] AG_H[b] cnt)
+  return ag_new(8 h a b cnt 0 0)
+}
+
+// 行 LayerNorm（无可学习仿射参数）
+fn ag_layernorm(a: int mm: int nn: int) {
+  let h = gpuTensorLayernorm(AG_H[a] mm nn 0.00001)
+  return ag_new(9 h a -1 mm nn 0)
+}
+
+// 把贡献 h 累加进节点 id 的梯度；h 的所有权随之转移（必要时会被释放）
+fn ag_acc(id: int h: int n: int) {
+  let g = AG_GRAD[id]
+  if g == 0.0 {
+    AG_GRAD[id] = h
+  } else {
+    let nh = gpuTensorAdd(g h n)
+    gpuTensorFree(g)
+    gpuTensorFree(h)
+    AG_GRAD[id] = nh
+  }
+}
+
+fn build_graph(hX: int hY: int hW1: int hb1: int hW2: int hb2: int hLoss: int off: int) {
+  let x = ag_leaf(hX)
+  let w1 = ag_leaf(hW1)
+  G_W1 = w1
+  let z1 = ag_matmul(x w1 M IN HID)
+  let b1n = ag_leaf(hb1)
+  G_B1 = b1n
+  let h1 = ag_addcols(z1 b1n M HID)
+  let a1 = ag_relu(h1 M * HID)
+  let w2 = ag_leaf(hW2)
+  G_W2 = w2
+  let z2 = ag_matmul(a1 w2 M HID OUT)
+  let b2n = ag_leaf(hb2)
+  G_B2 = b2n
+  let h2 = ag_addcols(z2 b2n M OUT)
+  let ce = ag_ce(h2 hY hLoss M OUT off)
+  return ce
+}
+
+fn ag_backward(ce: int) {
+  let logits = ag_rid(AG_P1 ce)
+  let mc = AG_M[ce] * AG_N[ce]
+  // CE 已把 dLogits 写进 logits 缓冲；复制成独立缓冲，避免与节点值别名
+  let g0 = gpuTensorScale(AG_H[logits] 1.0 mc)
+  AG_GRAD[logits] = g0
+  let id = AG_LEN - 1
+  while id >= 0 {
+    let kind = AG_KIND[id]
+    let g = AG_GRAD[id]
+    if kind == 1 {
+      // matmul: dA = dC * B^T ; dB = A^T * dC
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let b = ag_rid(AG_P2 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let pp = AG_P[id]
+        let dA = gpuTensorMatmulNT(g AG_H[b] mm pp nn)
+        let dB = gpuTensorMatmulTN(AG_H[a] g mm nn pp)
+        ag_acc(a dA mm * nn)
+        ag_acc(b dB nn * pp)
+        gpuTensorFree(g)
+      }
+    } else if kind == 2 {
+      // addcols: dA = dC ; db = 列和
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let b = ag_rid(AG_P2 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let db = gpuTensorSumRows(g mm nn)
+        ag_acc(a g mm * nn)
+        ag_acc(b db nn)
+      }
+    } else if kind == 3 {
+      // relu: 按输入符号掩码
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let cnt = AG_M[id]
+        gpuTensorReluBwd(g AG_H[a] cnt)
+        ag_acc(a g cnt)
+      }
+    } else if kind == 5 {
+      // transpose: dA = (dC)^T
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let dA = gpuTensorTranspose(g nn mm)
+        gpuTensorFree(g)
+        ag_acc(a dA mm * nn)
+      }
+    } else if kind == 6 {
+      // scale: dA = dC * s
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let cnt = AG_M[id]
+        let dA = gpuTensorScale(g AG_F[id] cnt)
+        gpuTensorFree(g)
+        ag_acc(a dA cnt)
+      }
+    } else if kind == 7 {
+      // softmax: 用本节点保存的输出 y 做反向
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let dA = gpuTensorSoftmaxBwd(AG_H[id] g mm nn)
+        gpuTensorFree(g)
+        ag_acc(a dA mm * nn)
+      }
+    } else if kind == 8 {
+      // add: 两个父节点各拿一份梯度（复制一份避免同一缓冲被释放两次）
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let b = ag_rid(AG_P2 id)
+        let cnt = AG_M[id]
+        let dA = g
+        let dB = gpuTensorScale(g 1.0 cnt)
+        ag_acc(a dA cnt)
+        ag_acc(b dB cnt)
+      }
+    } else if kind == 9 {
+      // layernorm: 反向需要原始输入 x（本节点的父节点值）
+      if g != 0.0 {
+        let a = ag_rid(AG_P1 id)
+        let mm = AG_M[id]
+        let nn = AG_N[id]
+        let dA = gpuTensorLayernormBwd(AG_H[a] g mm nn 0.00001)
+        gpuTensorFree(g)
+        ag_acc(a dA mm * nn)
+      }
+    }
+    id = id - 1
+  }
+}
+
+fn ag_free_vals() {
+  let i = 0
+  while i < AG_LEN {
+    let h = AG_H[i]
+    if AG_KIND[i] != 0 and h != 0.0 {
+      gpuTensorFree(h)
+    }
+    i = i + 1
+  }
+}
+
+fn ag_free_grads() {
+  let i = 0
+  while i < AG_LEN {
+    let g = AG_GRAD[i]
+    if g != 0.0 {
+      gpuTensorFree(g)
+    }
+    AG_GRAD[i] = 0.0
+    i = i + 1
+  }
+}
+
+// ---------------- 训练一步 ----------------
+
+fn train_step(hX: int hY: int hW1: int hb1: int hW2: int hb2: int
+              hm1: int hv1: int hmb1: int hvb1: int hm2: int hv2: int hmb2: int hvb2: int
+              hLoss: int off: int bc1: double bc2: double) {
+  ag_reset()
+  let ce = build_graph(hX hY hW1 hb1 hW2 hb2 hLoss off)
+  ag_backward(ce)
+
+  let gw1 = AG_GRAD[G_W1]
+  let gb1 = AG_GRAD[G_B1]
+  let gw2 = AG_GRAD[G_W2]
+  let gb2 = AG_GRAD[G_B2]
+  if gw1 != 0.0 {
+    gpuTensorAdamW(hW1 gw1 hm1 hv1 IN * HID LR B1 B2 EPS WD bc1 bc2)
+  }
+  if gb1 != 0.0 {
+    gpuTensorAdamW(hb1 gb1 hmb1 hvb1 HID LR B1 B2 EPS 0.0 bc1 bc2)
+  }
+  if gw2 != 0.0 {
+    gpuTensorAdamW(hW2 gw2 hm2 hv2 HID * OUT LR B1 B2 EPS WD bc1 bc2)
+  }
+  if gb2 != 0.0 {
+    gpuTensorAdamW(hb2 gb2 hmb2 hvb2 OUT LR B1 B2 EPS 0.0 bc1 bc2)
+  }
+
+  ag_free_grads()
+  ag_free_vals()
+}
+
+// ---------------- 梯度校验 ----------------
+
+fn loss_only(hX: int hY: int hW1: int hb1: int hW2: int hb2: int hLoss: int) {
+  ag_reset()
+  build_graph(hX hY hW1 hb1 hW2 hb2 hLoss 0)
+  let l = gpuTensorTo(hLoss M)
+  let s = 0.0
+  let i = 0
+  while i < M {
+    s = s + l[i]
+    i = i + 1
+  }
+  ag_free_vals()
+  return s / toFloat(M)
+}
+
+// 四个中心差分：分别扰动 W1 / b1 / W2 / b2 的第 k 个元素，重跑前向取 loss
+fn fd_w1(hX: int hY: int P: [double] hb1: int hW2: int hb2: int hLoss: int k: int) {
+  let base = P[k]
+  P[k] = base + FD_EPS
+  let hp = gpuTensorFrom(P)
+  let lp = loss_only(hX hY hp hb1 hW2 hb2 hLoss)
+  gpuTensorFree(hp)
+  P[k] = base - FD_EPS
+  let hm = gpuTensorFrom(P)
+  let lm = loss_only(hX hY hm hb1 hW2 hb2 hLoss)
+  gpuTensorFree(hm)
+  P[k] = base
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn fd_b1(hX: int hY: int hW1: int P: [double] hW2: int hb2: int hLoss: int k: int) {
+  let base = P[k]
+  P[k] = base + FD_EPS
+  let hp = gpuTensorFrom(P)
+  let lp = loss_only(hX hY hW1 hp hW2 hb2 hLoss)
+  gpuTensorFree(hp)
+  P[k] = base - FD_EPS
+  let hm = gpuTensorFrom(P)
+  let lm = loss_only(hX hY hW1 hm hW2 hb2 hLoss)
+  gpuTensorFree(hm)
+  P[k] = base
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn fd_w2(hX: int hY: int hW1: int hb1: int P: [double] hb2: int hLoss: int k: int) {
+  let base = P[k]
+  P[k] = base + FD_EPS
+  let hp = gpuTensorFrom(P)
+  let lp = loss_only(hX hY hW1 hb1 hp hb2 hLoss)
+  gpuTensorFree(hp)
+  P[k] = base - FD_EPS
+  let hm = gpuTensorFrom(P)
+  let lm = loss_only(hX hY hW1 hb1 hm hb2 hLoss)
+  gpuTensorFree(hm)
+  P[k] = base
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn fd_b2(hX: int hY: int hW1: int hb1: int hW2: int P: [double] hLoss: int k: int) {
+  let base = P[k]
+  P[k] = base + FD_EPS
+  let hp = gpuTensorFrom(P)
+  let lp = loss_only(hX hY hW1 hb1 hW2 hp hLoss)
+  gpuTensorFree(hp)
+  P[k] = base - FD_EPS
+  let hm = gpuTensorFrom(P)
+  let lm = loss_only(hX hY hW1 hb1 hW2 hm hLoss)
+  gpuTensorFree(hm)
+  P[k] = base
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn report(tag: string num: double ana: double) {
+  let d = fabsd(num - ana)
+  let tol = 0.003 + 0.03 * fabsd(ana)
+  if d > tol {
+    print("FAIL " + tag + "  fd=" + toString(round(num * 1000000.0) / 1000000.0) +
+          "  tape=" + toString(round(ana * 1000000.0) / 1000000.0) +
+          "  diff=" + toString(round(d * 1000000.0) / 1000000.0))
+    return 1
+  }
+  print("PASS " + tag + "  fd=" + toString(round(num * 1000000.0) / 1000000.0) +
+        "  tape=" + toString(round(ana * 1000000.0) / 1000000.0) +
+        "  diff=" + toString(round(d * 1000000.0) / 1000000.0))
+  return 0
+}
+
+fn grad_check(hX: int hY: int hW1: int hb1: int hW2: int hb2: int hLoss: int) {
+  ag_reset()
+  let ce = build_graph(hX hY hW1 hb1 hW2 hb2 hLoss 0)
+  ag_backward(ce)
+  let dW1 = gpuTensorTo(AG_GRAD[G_W1] IN * HID)
+  let db1 = gpuTensorTo(AG_GRAD[G_B1] HID)
+  let dW2 = gpuTensorTo(AG_GRAD[G_W2] HID * OUT)
+  let db2 = gpuTensorTo(AG_GRAD[G_B2] OUT)
+  ag_free_grads()
+  ag_free_vals()
+
+  let W1h = gpuTensorTo(hW1 IN * HID)
+  let b1h = gpuTensorTo(hb1 HID)
+  let W2h = gpuTensorTo(hW2 HID * OUT)
+  let b2h = gpuTensorTo(hb2 OUT)
+
+  let fails = 0
+  let fd = 0.0
+
+  fd = fd_w1(hX hY W1h hb1 hW2 hb2 hLoss 0)
+  fails = fails + report("W1[0]" fd dW1[0])
+  fd = fd_w1(hX hY W1h hb1 hW2 hb2 hLoss 173)
+  fails = fails + report("W1[173]" fd dW1[173])
+  fd = fd_w1(hX hY W1h hb1 hW2 hb2 hLoss 301)
+  fails = fails + report("W1[301]" fd dW1[301])
+
+  fd = fd_b1(hX hY hW1 b1h hW2 hb2 hLoss 5)
+  fails = fails + report("b1[5]" fd db1[5])
+  fd = fd_b1(hX hY hW1 b1h hW2 hb2 hLoss 27)
+  fails = fails + report("b1[27]" fd db1[27])
+
+  fd = fd_w2(hX hY hW1 hb1 W2h hb2 hLoss 7)
+  fails = fails + report("W2[7]" fd dW2[7])
+  fd = fd_w2(hX hY hW1 hb1 W2h hb2 hLoss 101)
+  fails = fails + report("W2[101]" fd dW2[101])
+
+  fd = fd_b2(hX hY hW1 hb1 hW2 b2h hLoss 3)
+  fails = fails + report("b2[3]" fd db2[3])
+
+  return fails
+}
+
+// ---------------- 单头注意力：Q=XWq, K=XWk, V=XWv, S=QK^T/sqrt(D), P=softmax(S), O=PV ----------------
+
+fn build_attn(hX: int hWq: int hWk: int hWv: int labels: int hLoss: int) {
+  let x = ag_leaf(hX)
+  let wq = ag_leaf(hWq)
+  G_WQ = wq
+  let q = ag_matmul(x wq M IN D)
+  let wk = ag_leaf(hWk)
+  G_WK = wk
+  let k = ag_matmul(x wk M IN D)
+  let wv = ag_leaf(hWv)
+  G_WV = wv
+  let v = ag_matmul(x wv M IN D)
+  let kt = ag_transpose(k M D)
+  let s = ag_matmul(q kt M D M)
+  let sc = 1.0 / sqrt(toFloat(D))
+  let ss = ag_scale(s sc M * M)
+  let pp = ag_softmax(ss M M)
+  let o = ag_matmul(pp v M M D)
+  // 标量目标：把 O 当 logits、标签全 0 求交叉熵（只用于梯度对拍）
+  let ce = ag_ce(o labels hLoss M D 0)
+  return ce
+}
+
+fn attn_loss_only(hX: int hWq: int hWk: int hWv: int labels: int hLoss: int) {
+  ag_reset()
+  build_attn(hX hWq hWk hWv labels hLoss)
+  let l = gpuTensorTo(hLoss M)
+  let s = 0.0
+  let i = 0
+  while i < M {
+    s = s + l[i]
+    i = i + 1
+  }
+  ag_free_vals()
+  return s / toFloat(M)
+}
+
+fn fd_attn_q(hX: int P: [double] hWk: int hWv: int labels: int hLoss: int k: int) {
+  let base = P[k]
+  P[k] = base + FD_EPS
+  let hp = gpuTensorFrom(P)
+  let lp = attn_loss_only(hX hp hWk hWv labels hLoss)
+  gpuTensorFree(hp)
+  P[k] = base - FD_EPS
+  let hm = gpuTensorFrom(P)
+  let lm = attn_loss_only(hX hm hWk hWv labels hLoss)
+  gpuTensorFree(hm)
+  P[k] = base
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn fd_attn_k(hX: int hWq: int P: [double] hWv: int labels: int hLoss: int k: int) {
+  let base = P[k]
+  P[k] = base + FD_EPS
+  let hp = gpuTensorFrom(P)
+  let lp = attn_loss_only(hX hWq hp hWv labels hLoss)
+  gpuTensorFree(hp)
+  P[k] = base - FD_EPS
+  let hm = gpuTensorFrom(P)
+  let lm = attn_loss_only(hX hWq hm hWv labels hLoss)
+  gpuTensorFree(hm)
+  P[k] = base
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn fd_attn_v(hX: int hWq: int hWk: int P: [double] labels: int hLoss: int k: int) {
+  let base = P[k]
+  P[k] = base + FD_EPS
+  let hp = gpuTensorFrom(P)
+  let lp = attn_loss_only(hX hWq hWk hp labels hLoss)
+  gpuTensorFree(hp)
+  P[k] = base - FD_EPS
+  let hm = gpuTensorFrom(P)
+  let lm = attn_loss_only(hX hWq hWk hm labels hLoss)
+  gpuTensorFree(hm)
+  P[k] = base
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn grad_check_attn(hX: int hWq: int hWk: int hWv: int labels: int hLoss: int) {
+  ag_reset()
+  build_attn(hX hWq hWk hWv labels hLoss)
+  ag_backward(AG_LEN - 1)
+  let dWq = gpuTensorTo(AG_GRAD[G_WQ] IN * D)
+  let dWk = gpuTensorTo(AG_GRAD[G_WK] IN * D)
+  let dWv = gpuTensorTo(AG_GRAD[G_WV] IN * D)
+  ag_free_grads()
+  ag_free_vals()
+
+  let Wqh = gpuTensorTo(hWq IN * D)
+  let Wkh = gpuTensorTo(hWk IN * D)
+  let Wvh = gpuTensorTo(hWv IN * D)
+
+  let fails = 0
+  let fd = 0.0
+
+  fd = fd_attn_q(hX Wqh hWk hWv labels hLoss 0)
+  fails = fails + report("Wq[0]" fd dWq[0])
+  fd = fd_attn_q(hX Wqh hWk hWv labels hLoss 45)
+  fails = fails + report("Wq[45]" fd dWq[45])
+  fd = fd_attn_q(hX Wqh hWk hWv labels hLoss 83)
+  fails = fails + report("Wq[83]" fd dWq[83])
+
+  fd = fd_attn_k(hX hWq Wkh hWv labels hLoss 13)
+  fails = fails + report("Wk[13]" fd dWk[13])
+  fd = fd_attn_k(hX hWq Wkh hWv labels hLoss 88)
+  fails = fails + report("Wk[88]" fd dWk[88])
+
+  fd = fd_attn_v(hX hWq hWk Wvh labels hLoss 7)
+  fails = fails + report("Wv[7]" fd dWv[7])
+  fd = fd_attn_v(hX hWq hWk Wvh labels hLoss 90)
+  fails = fails + report("Wv[90]" fd dWv[90])
+
+  return fails
+}
+
+// ---------------- 多头 + 多层注意力 ----------------
+// 每个头的输出 o_h = softmax(Q_h K_h^T / sqrt(DH)) V_h，再经 Wo_h 投影到 D 维。
+// 多头合并用「逐元素相加」：sum_h (o_h Wo_h) 与 concat(o_h)·Wo 等价（Wo 按行分块）。
+
+H_ALL = []   // 参数 handle（按 slot 平铺）
+SZ = []      // 每个 slot 的元素数
+G_PID = []   // 每个 slot 对应的 tape 叶子节点 id
+
+fn mha_init() {
+  let l = 0
+  while l < LAYERS {
+    let indim = IN
+    if l > 0 {
+      indim = D
+    }
+    let h = 0
+    while h < HEADS {
+      let s1 = indim * DH
+      let hp1 = gpuTensorFrom(init_w(s1 0.3))
+      push(H_ALL hp1)
+      push(SZ s1)
+      let hp2 = gpuTensorFrom(init_w(s1 0.3))
+      push(H_ALL hp2)
+      push(SZ s1)
+      let hp3 = gpuTensorFrom(init_w(s1 0.3))
+      push(H_ALL hp3)
+      push(SZ s1)
+      let s2 = DH * D
+      let hp4 = gpuTensorFrom(init_w(s2 0.3))
+      push(H_ALL hp4)
+      push(SZ s2)
+      h = h + 1
+    }
+    l = l + 1
+  }
+  let i = 0
+  while i < LAYERS * HEADS * 4 {
+    push(G_PID 0)
+    i = i + 1
+  }
+}
+
+fn build_mha(hX: int labels: int hLoss: int) {
+  let cur = ag_leaf(hX)
+  let curdim = IN
+  let l = 0
+  while l < LAYERS {
+    let h = 0
+    let acc = -1
+    while h < HEADS {
+      let slot = (l * HEADS + h) * 4
+      let wq = ag_leaf(H_ALL[slot])
+      let wk = ag_leaf(H_ALL[slot + 1])
+      let wv = ag_leaf(H_ALL[slot + 2])
+      let wo = ag_leaf(H_ALL[slot + 3])
+      G_PID[slot] = wq
+      G_PID[slot + 1] = wk
+      G_PID[slot + 2] = wv
+      G_PID[slot + 3] = wo
+      let q = ag_matmul(cur wq M curdim DH)
+      let k = ag_matmul(cur wk M curdim DH)
+      let v = ag_matmul(cur wv M curdim DH)
+      let kt = ag_transpose(k M DH)
+      let s = ag_matmul(q kt M DH M)
+      let sc = 1.0 / sqrt(toFloat(DH))
+      let ss = ag_scale(s sc M * M)
+      let pp = ag_softmax(ss M M)
+      let o = ag_matmul(pp v M M DH)
+      let z = ag_matmul(o wo M DH D)
+      if acc < 0 {
+        acc = z
+      } else {
+        acc = ag_add(acc z M * D)
+      }
+      h = h + 1
+    }
+    cur = acc
+    curdim = D
+    l = l + 1
+  }
+  return ag_ce(cur labels hLoss M D 0)
+}
+
+fn mha_loss_only(hX: int labels: int hLoss: int) {
+  ag_reset()
+  build_mha(hX labels hLoss)
+  let l = gpuTensorTo(hLoss M)
+  let sum = 0.0
+  let i = 0
+  while i < M {
+    sum = sum + l[i]
+    i = i + 1
+  }
+  ag_free_vals()
+  return sum / toFloat(M)
+}
+
+// 中心差分：临时替换 H_ALL[slot] 的 handle，重建整张图
+fn fd_mha(hX: int labels: int hLoss: int slot: int k: int) {
+  let old = H_ALL[slot]
+  let sz = SZ[slot]
+  let host = gpuTensorTo(old sz)
+  let base = host[k]
+  host[k] = base + FD_EPS
+  let hp = gpuTensorFrom(host)
+  H_ALL[slot] = hp
+  let lp = mha_loss_only(hX labels hLoss)
+  H_ALL[slot] = old
+  gpuTensorFree(hp)
+  host[k] = base - FD_EPS
+  hp = gpuTensorFrom(host)
+  H_ALL[slot] = hp
+  let lm = mha_loss_only(hX labels hLoss)
+  H_ALL[slot] = old
+  gpuTensorFree(hp)
+  return (lp - lm) / (2.0 * FD_EPS)
+}
+
+fn mha_free() {
+  let i = 0
+  while i < len(H_ALL) {
+    gpuTensorFree(H_ALL[i])
+    i = i + 1
+  }
+}
+
+fn grad_check_mha(hX: int labels: int hLoss: int) {
+  ag_reset()
+  build_mha(hX labels hLoss)
+  ag_backward(AG_LEN - 1)
+  let p0 = ag_rid(G_PID 0)
+  let p1 = ag_rid(G_PID 1)
+  let p2 = ag_rid(G_PID 2)
+  let p3 = ag_rid(G_PID 3)
+  let p4 = ag_rid(G_PID 4)
+  let p8 = ag_rid(G_PID 8)
+  let p11 = ag_rid(G_PID 11)
+  let d0 = gpuTensorTo(AG_GRAD[p0] SZ[0])
+  let d1 = gpuTensorTo(AG_GRAD[p1] SZ[1])
+  let d2 = gpuTensorTo(AG_GRAD[p2] SZ[2])
+  let d3 = gpuTensorTo(AG_GRAD[p3] SZ[3])
+  let d4 = gpuTensorTo(AG_GRAD[p4] SZ[4])
+  let d8 = gpuTensorTo(AG_GRAD[p8] SZ[8])
+  let d11 = gpuTensorTo(AG_GRAD[p11] SZ[11])
+  ag_free_grads()
+  ag_free_vals()
+
+  let fails = 0
+  let fd = 0.0
+
+  fd = fd_mha(hX labels hLoss 0 0)
+  fails = fails + report("L0H0.Wq[0]" fd d0[0])
+  fd = fd_mha(hX labels hLoss 0 17)
+  fails = fails + report("L0H0.Wq[17]" fd d0[17])
+
+  fd = fd_mha(hX labels hLoss 1 5)
+  fails = fails + report("L0H0.Wk[5]" fd d1[5])
+  fd = fd_mha(hX labels hLoss 2 9)
+  fails = fails + report("L0H0.Wv[9]" fd d2[9])
+
+  fd = fd_mha(hX labels hLoss 3 7)
+  fails = fails + report("L0H0.Wo[7]" fd d3[7])
+
+  fd = fd_mha(hX labels hLoss 4 3)
+  fails = fails + report("L0H1.Wq[3]" fd d4[3])
+
+  // 第二层 Wq 的梯度整体偏小，取解析梯度绝对值最大的元素再对拍（避免抽到 0）
+  let best = 0
+  let bv = 0.0
+  let ii = 0
+  while ii < SZ[8] {
+    let av = fabsd(d8[ii])
+    if av > bv {
+      bv = av
+      best = ii
+    }
+    ii = ii + 1
+  }
+  fd = fd_mha(hX labels hLoss 8 best)
+  fails = fails + report("L1H0.Wq[max]" fd d8[best])
+
+  fd = fd_mha(hX labels hLoss 11 5)
+  fails = fails + report("L1H1.Wo[5]" fd d11[5])
+
+  return fails
+}
+
+// ---------------- 完整 Transformer block（pre-LN + 残差 + FFN） ----------------
+// 结构：x(+PE) -> LN -> 因果多头注意力 -> +x -> LN -> FFN(ReLU) -> +x -> CE
+// 因果 mask 与位置编码都用常量叶子 + ag_add 实现，不需要新内核。
+// 任务：每个 token 独立分类（原型 + 噪声），验证整块可训练、loss 下降。
+
+SEQ = 16        // 每步 token 数（也是 batch 行数）
+FF = 16         // FFN 隐层宽度
+NTOK = 1024
+TB_EPOCHS = 60
+TB_STEPS = 64   // = NTOK / SEQ
+TB_LR = 0.02
+TB_NP = 12      // 2 头 × 4 + 4 个 FFN 参数
+
+TB_H = []       // 参数 handle
+TB_SZ = []      // 元素数
+TB_PID = []     // tape 叶子节点 id
+TB_M = []       // AdamW 一阶矩
+TB_V = []       // AdamW 二阶矩
+TB_X = []       // 训练输入（token 平铺）
+TB_Y = []       // token 标签
+TP = []         // 每类原型 [D, D]
+PE = []         // 正弦位置编码 [SEQ, D]
+CM = []         // 因果 mask [SEQ, SEQ]：上三角 -1e9
+TB_PE_H = 0     // PE 的设备 handle
+TB_CM_H = 0     // mask 的设备 handle
+
+fn tb_build_data(n: int) {
+  let c = 0
+  while c < D {
+    let j = 0
+    while j < D {
+      push(TP rnd() * 2.0 - 1.0)
+      j = j + 1
+    }
+    c = c + 1
+  }
+  let k = 0
+  while k < n {
+    let cls = k % D
+    let j2 = 0
+    while j2 < D {
+      let xv = TP[cls * D + j2] + (rnd() - 0.5) * 0.8
+      push(TB_X xv)
+      j2 = j2 + 1
+    }
+    push(TB_Y toFloat(cls))
+    k = k + 1
+  }
+}
+
+// 正弦位置编码 + 上三角 causal mask（一次性构造，作为常量叶子参与前向/反向）
+fn tb_make_consts() {
+  let pos = 0
+  while pos < SEQ {
+    let i = 0
+    while i < D {
+      let half = toInt(i / 2)
+      let freq = exp(-9.210340371976184 * 2.0 * toFloat(half) / toFloat(D))
+      let ang = toFloat(pos) * freq
+      if i % 2 == 0 {
+        push(PE sin(ang))
+      } else {
+        push(PE cos(ang))
+      }
+      i = i + 1
+    }
+    pos = pos + 1
+  }
+  let nm = -1000000000.0
+  let r = 0
+  while r < SEQ {
+    let c2 = 0
+    while c2 < SEQ {
+      if c2 <= r {
+        push(CM 0.0)
+      } else {
+        push(CM nm)
+      }
+      c2 = c2 + 1
+    }
+    r = r + 1
+  }
+  TB_PE_H = gpuTensorFrom(PE)
+  TB_CM_H = gpuTensorFrom(CM)
+}
+
+fn tb_add_param(scale: double cnt: int) {
+  let h = gpuTensorFrom(init_w(cnt scale))
+  let mm = gpuTensorFrom(zeros(cnt))
+  let vv = gpuTensorFrom(zeros(cnt))
+  push(TB_H h)
+  push(TB_SZ cnt)
+  push(TB_M mm)
+  push(TB_V vv)
+}
+
+fn tb_init() {
+  // 每个头：Wq Wk Wv Wo，形状都是 [D, DH]
+  let hd = 0
+  while hd < HEADS {
+    let sz1 = D * DH
+    tb_add_param(0.5 sz1)
+    tb_add_param(0.5 sz1)
+    tb_add_param(0.5 sz1)
+    tb_add_param(0.5 sz1)
+    hd = hd + 1
+  }
+  let s1 = D * FF
+  let sb = FF
+  let s2 = FF * D
+  let sd = D
+  tb_add_param(0.4 s1)   // W1
+  tb_add_param(0.0 sb)   // b1
+  tb_add_param(0.4 s2)   // W2
+  tb_add_param(0.0 sd)   // b2
+  let i = 0
+  while i < TB_NP {
+    push(TB_PID 0)
+    i = i + 1
+  }
+}
+
+fn build_tb_core(hX: int) {
+  let x = ag_leaf(hX)
+  let pe = ag_leaf(TB_PE_H)
+  let xp = ag_add(x pe SEQ * D)
+  let ln1 = ag_layernorm(xp SEQ D)
+  let hd = 0
+  let acc = -1
+  while hd < HEADS {
+    let base = hd * 4
+    let wq = ag_leaf(TB_H[base])
+    let wk = ag_leaf(TB_H[base + 1])
+    let wv = ag_leaf(TB_H[base + 2])
+    let wo = ag_leaf(TB_H[base + 3])
+    TB_PID[base] = wq
+    TB_PID[base + 1] = wk
+    TB_PID[base + 2] = wv
+    TB_PID[base + 3] = wo
+    let q = ag_matmul(ln1 wq SEQ D DH)
+    let k = ag_matmul(ln1 wk SEQ D DH)
+    let v = ag_matmul(ln1 wv SEQ D DH)
+    let kt = ag_transpose(k SEQ DH)
+    let s = ag_matmul(q kt SEQ DH SEQ)
+    let sc = 1.0 / sqrt(toFloat(DH))
+    let ss = ag_scale(s sc SEQ * SEQ)
+    let mk = ag_leaf(TB_CM_H)
+    let sm = ag_add(ss mk SEQ * SEQ)
+    let pp = ag_softmax(sm SEQ SEQ)
+    let o = ag_matmul(pp v SEQ SEQ DH)
+    let z = ag_matmul(o wo SEQ DH D)
+    if acc < 0 {
+      acc = z
+    } else {
+      acc = ag_add(acc z SEQ * D)
+    }
+    hd = hd + 1
+  }
+  let r1 = ag_add(x acc SEQ * D)
+
+  let ln2 = ag_layernorm(r1 SEQ D)
+  let w1 = ag_leaf(TB_H[8])
+  let b1 = ag_leaf(TB_H[9])
+  let w2 = ag_leaf(TB_H[10])
+  let b2 = ag_leaf(TB_H[11])
+  TB_PID[8] = w1
+  TB_PID[9] = b1
+  TB_PID[10] = w2
+  TB_PID[11] = b2
+  let f1 = ag_matmul(ln2 w1 SEQ D FF)
+  let f1b = ag_addcols(f1 b1 SEQ FF)
+  let act = ag_relu(f1b SEQ * FF)
+  let f2 = ag_matmul(act w2 SEQ FF D)
+  let f2b = ag_addcols(f2 b2 SEQ D)
+  let out = ag_add(r1 f2b SEQ * D)
+  return out
+}
+
+fn build_tb(hX: int hY: int hLoss: int) {
+  let out = build_tb_core(hX)
+  return ag_ce(out hY hLoss SEQ D 0)
+}
+
+fn tb_step(hX: int hY: int hLoss: int bc1: double bc2: double) {
+  ag_reset()
+  let ce = build_tb(hX hY hLoss)
+  ag_backward(ce)
+  let i = 0
+  while i < TB_NP {
+    let pid = ag_rid(TB_PID i)
+    let g = AG_GRAD[pid]
+    if g != 0.0 {
+      gpuTensorAdamW(TB_H[i] g TB_M[i] TB_V[i] TB_SZ[i] TB_LR B1 B2 EPS WD bc1 bc2)
+    }
+    i = i + 1
+  }
+  ag_free_grads()
+  ag_free_vals()
+}
+
+fn tb_train(hTX: int hTY: int) {
+  let hLoss = gpuTensorFrom(zeros(SEQ))
+  let b1p = 1.0
+  let b2p = 1.0
+  let last = 0.0
+  let ep = 0
+  while ep < TB_EPOCHS {
+    let st = 0
+    let lsum = 0.0
+    while st < TB_STEPS {
+      let hX = gpuTensorGather(hTX st * SEQ * D SEQ * D)
+      let hY = gpuTensorGather(hTY st * SEQ SEQ)
+      b1p = b1p * B1
+      b2p = b2p * B2
+      tb_step(hX hY hLoss 1.0 - b1p 1.0 - b2p)
+      let lv = gpuTensorTo(hLoss SEQ)
+      let s = 0.0
+      let i = 0
+      while i < SEQ {
+        s = s + lv[i]
+        i = i + 1
+      }
+      lsum = lsum + s / toFloat(SEQ)
+      gpuTensorFree(hX)
+      gpuTensorFree(hY)
+      st = st + 1
+    }
+    last = lsum / toFloat(TB_STEPS)
+    if ep % 10 == 9 or ep == 0 {
+      print("tb epoch " + toString(ep + 1) + "  loss " + toString(round(last * 1000000.0) / 1000000.0))
+    }
+    ep = ep + 1
+  }
+  gpuTensorFree(hLoss)
+  return last
+}
+
+fn tb_free() {
+  let i = 0
+  while i < len(TB_H) {
+    gpuTensorFree(TB_H[i])
+    gpuTensorFree(TB_M[i])
+    gpuTensorFree(TB_V[i])
+    i = i + 1
+  }
+}
+
+// ---------------- 训练循环 ----------------
+
+fn run_training(hTX: int hTY: int hW1: int hb1: int hW2: int hb2: int
+                hm1: int hv1: int hmb1: int hvb1: int hm2: int hv2: int hmb2: int hvb2: int) {
+  let hLoss = gpuTensorFrom(zeros(STEPS * M))
+  let b1p = 1.0
+  let b2p = 1.0
+  let ep = 0
+  while ep < EPOCHS {
+    let st = 0
+    while st < STEPS {
+      let hX = gpuTensorGather(hTX st * M * IN M * IN)
+      let hY = gpuTensorGather(hTY st * M M)
+      b1p = b1p * B1
+      b2p = b2p * B2
+      train_step(hX hY hW1 hb1 hW2 hb2 hm1 hv1 hmb1 hvb1 hm2 hv2 hmb2 hvb2
+                 hLoss st * M 1.0 - b1p 1.0 - b2p)
+      gpuTensorFree(hX)
+      gpuTensorFree(hY)
+      st = st + 1
+    }
+    let losses = gpuTensorTo(hLoss STEPS * M)
+    let sum = 0.0
+    let i = 0
+    while i < len(losses) {
+      sum = sum + losses[i]
+      i = i + 1
+    }
+    let mean = sum / toFloat(STEPS * M)
+    print("epoch " + toString(ep + 1) + "  loss " + toString(round(mean * 1000000.0) / 1000000.0))
+    ep = ep + 1
+  }
+  gpuTensorFree(hLoss)
+  return 0
+}
+
+// ---------------- 主机侧 double 复算准确率 ----------------
+
+fn host_argmax(W1: [double] b1: [double] W2: [double] b2: [double] xoff: int) {
+  let z1 = zeros(HID)
+  let i = 0
+  while i < IN {
+    let xv = DATA_X[xoff + i]
+    let j = 0
+    while j < HID {
+      z1[j] = z1[j] + xv * W1[i * HID + j]
+      j = j + 1
+    }
+    i = i + 1
+  }
+  let a1 = zeros(HID)
+  let j = 0
+  while j < HID {
+    let v = z1[j] + b1[j]
+    if v > 0.0 {
+      a1[j] = v
+    }
+    j = j + 1
+  }
+  let z2 = zeros(OUT)
+  j = 0
+  while j < HID {
+    let av = a1[j]
+    let c = 0
+    while c < OUT {
+      z2[c] = z2[c] + av * W2[j * OUT + c]
+      c = c + 1
+    }
+    j = j + 1
+  }
+  let bi = 0
+  let bv = z2[0] + b2[0]
+  let c = 1
+  while c < OUT {
+    let v = z2[c] + b2[c]
+    if v > bv {
+      bv = v
+      bi = c
+    }
+    c = c + 1
+  }
+  return bi
+}
+
+fn host_accuracy(W1: [double] b1: [double] W2: [double] b2: [double] n: int) {
+  let ok = 0
+  let k = 0
+  while k < n {
+    if host_argmax(W1 b1 W2 b2 k * IN) == toInt(DATA_Y[k]) {
+      ok = ok + 1
+    }
+    k = k + 1
+  }
+  return toFloat(ok) / toFloat(n)
+}
+
+// ---------------- 主流程 ----------------
+
+print("==============================================================")
+print(" GPU tape 自动微分冒烟  " + toString(IN) + "-" + toString(HID) + "-" + toString(OUT) + "  (float32)")
+print(" gpuTensorReady = " + toString(gpuTensorReady()) + "   gpuBackend = " + toString(gpuBackend()))
+print("==============================================================")
+
+if gpuTensorReady() == 0 {
+  print("OpenCL 不可用，退出")
+  exit(1)
+}
+
+ag_init()
+build_protos()
+build_data(N_TRAIN)
+
+let W1h0 = init_w(IN * HID 0.3)
+let b1h0 = zeros(HID)
+let W2h0 = init_w(HID * OUT 0.2)
+let b2h0 = zeros(OUT)
+
+let hXall = gpuTensorFrom(DATA_X)
+let hYall = gpuTensorFrom(DATA_Y)
+let hW1 = gpuTensorFrom(W1h0)
+let hb1 = gpuTensorFrom(b1h0)
+let hW2 = gpuTensorFrom(W2h0)
+let hb2 = gpuTensorFrom(b2h0)
+let hm1 = gpuTensorFrom(zeros(IN * HID))
+let hv1 = gpuTensorFrom(zeros(IN * HID))
+let hmb1 = gpuTensorFrom(zeros(HID))
+let hvb1 = gpuTensorFrom(zeros(HID))
+let hm2 = gpuTensorFrom(zeros(HID * OUT))
+let hv2 = gpuTensorFrom(zeros(HID * OUT))
+let hmb2 = gpuTensorFrom(zeros(OUT))
+let hvb2 = gpuTensorFrom(zeros(OUT))
+let hCheckLoss = gpuTensorFrom(zeros(M))
+
+// 用第一个 batch 做梯度校验
+let hBx = gpuTensorGather(hXall 0 M * IN)
+let hBy = gpuTensorGather(hYall 0 M)
+let gradFails = grad_check(hBx hBy hW1 hb1 hW2 hb2 hCheckLoss)
+gpuTensorFree(hBx)
+gpuTensorFree(hBy)
+gpuTensorFree(hCheckLoss)
+
+print("--------------------------------------------------------------")
+print("grad check failures = " + toString(gradFails))
+if gradFails > 0 {
+  exit(1)
+}
+
+// 单头注意力梯度校验（用第二个 batch 的输入）
+let hAx = gpuTensorGather(hXall M * IN M * IN)
+let hZeroY = gpuTensorFrom(zeros(M))
+let hAttnLoss = gpuTensorFrom(zeros(M))
+let Wq0 = init_w(IN * D 0.4)
+let Wk0 = init_w(IN * D 0.4)
+let Wv0 = init_w(IN * D 0.4)
+let hWq = gpuTensorFrom(Wq0)
+let hWk = gpuTensorFrom(Wk0)
+let hWv = gpuTensorFrom(Wv0)
+let attnFails = grad_check_attn(hAx hWq hWk hWv hZeroY hAttnLoss)
+print("attention grad check failures = " + toString(attnFails))
+if attnFails > 0 {
+  exit(1)
+}
+gpuTensorFree(hAx)
+gpuTensorFree(hAttnLoss)
+gpuTensorFree(hZeroY)
+
+// 多头（2 头）+ 2 层注意力梯度校验
+let hMx = gpuTensorGather(hXall 2 * M * IN M * IN)
+let hMy = gpuTensorFrom(zeros(M))
+let hMhaLoss = gpuTensorFrom(zeros(M))
+mha_init()
+let mhaFails = grad_check_mha(hMx hMy hMhaLoss)
+print("multihead grad check failures = " + toString(mhaFails))
+if mhaFails > 0 {
+  exit(1)
+}
+gpuTensorFree(hMx)
+gpuTensorFree(hMy)
+gpuTensorFree(hMhaLoss)
+
+// 完整 Transformer block 训练（pre-LN + 残差 + FFN）
+tb_init()
+tb_build_data(NTOK)
+tb_make_consts()
+let hTBX = gpuTensorFrom(TB_X)
+let hTBY = gpuTensorFrom(TB_Y)
+let tbFinal = tb_train(hTBX hTBY)
+gpuTensorFree(hTBX)
+gpuTensorFree(hTBY)
+gpuTensorFree(TB_PE_H)
+gpuTensorFree(TB_CM_H)
+tb_free()
+print("--------------------------------------------------------------")
+print("transformer block final loss = " + toString(round(tbFinal * 1000000.0) / 1000000.0))
+if tbFinal > 0.2 {
+  print("FAIL transformer block 未收敛")
+  exit(1)
+}
+print("TRANSFORMER BLOCK TRAIN PASS")
+
+// 训练
+let t0 = time()
+run_training(hXall hYall hW1 hb1 hW2 hb2 hm1 hv1 hmb1 hvb1 hm2 hv2 hmb2 hvb2)
+let trainMs = time() - t0
+
+let W1f = gpuTensorTo(hW1 IN * HID)
+let b1f = gpuTensorTo(hb1 HID)
+let W2f = gpuTensorTo(hW2 HID * OUT)
+let b2f = gpuTensorTo(hb2 OUT)
+
+let acc = host_accuracy(W1f b1f W2f b2f N_TRAIN)
+
+print("--------------------------------------------------------------")
+print("训练耗时      : " + toString(round(trainMs * 100.0) / 100.0) + " ms  (" +
+      toString(EPOCHS * STEPS) + " steps)")
+print("训练准确率    : " + toString(round(acc * 10000.0) / 100.0) + "%")
+
+if acc < 0.9 {
+  print("FAIL 训练后准确率不足")
+  exit(1)
+}
+
+print("GPU AUTOGRAD SMOKE PASS")
+
+gpuTensorFree(hXall)
+gpuTensorFree(hYall)
+gpuTensorFree(hW1)
+gpuTensorFree(hb1)
+gpuTensorFree(hW2)
+gpuTensorFree(hb2)
+gpuTensorFree(hm1)
+gpuTensorFree(hv1)
+gpuTensorFree(hmb1)
+gpuTensorFree(hvb1)
+gpuTensorFree(hm2)
+gpuTensorFree(hv2)
+gpuTensorFree(hmb2)
+gpuTensorFree(hvb2)
+gpuTensorFree(hWq)
+gpuTensorFree(hWk)
+gpuTensorFree(hWv)
+mha_free()

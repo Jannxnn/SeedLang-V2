@@ -1,11 +1,10 @@
 // =============================================================================
-// physics2d_ascii.seed —— 终端 ASCII 动画（解释器 / 可选 VM）
+// physics2d_ascii.seed —— 终端 ASCII 动画（解释器 / VM / CLC）
 // -----------------------------------------------------------------------------
 //   node dist/cli.js examples/clc/physics2d_ascii.seed
+//   node dist/cli.js examples/clc/physics2d_ascii.seed --compile-c -o out.c
 //
-// ⚠️ 不要给这个文件加 --compile-c：渲染函数里同时有字符串与浮点局部变量，
-//   CLC 的「整数数组编码快路径」会把它们一律声明成 int，生成的 C 编不过。
-//   原生图形窗口请用 examples/clc/physics2d_win32.seed。
+// 原生图形窗口请用 examples/clc/physics2d_win32.seed。
 // =============================================================================
 
 import "physics2d"

@@ -1,0 +1,11 @@
+n = int(getEnv("BENCH_N"))
+if n < 1 {
+  n = 100000
+}
+s = ""
+i = 0
+while i < n {
+  s = s + "a"
+  i = i + 1
+}
+print(len(s))

@@ -1,0 +1,10 @@
+// gpt_lm.seed —— GPT 全栈聚合模块（实验 15-17）
+//
+// 子模块按依赖顺序内联：训练核心的全局参数/函数先定义，解码与持久化随后使用。
+//   gpt_train.seed    —— 实验 15：模型、前向/反向、梯度对拍、AdamW 训练与验证
+//   gpt_decode.seed   —— 实验 16：KV cache 增量解码、采样、批量并行解码
+//   gpt_persist.seed  —— 实验 17：save/load、断点续训、续训曲线、消融与释放
+
+import "./gpt_train"
+import "./gpt_decode"
+import "./gpt_persist"

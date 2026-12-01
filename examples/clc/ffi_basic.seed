@@ -1,0 +1,35 @@
+// M2：最小 extern C 调用，演示 c_link + extern "C"。
+//
+// 运行（CLC 直接编译并执行）：
+//   node dist/cli.js examples/clc/ffi_basic.seed --compile-c
+//
+// 期望输出：
+//   GetTickCount64 ok
+//   rand a ok
+//   rand b ok
+//   0
+//
+// 注意：extern 声明必须与系统头里的原型**类型一致**（例如 `rand` 是
+// `int rand(void)`、`srand` 是 `void srand(unsigned int)`）。若用 `u32` 去声明
+// 返回 `DWORD`（`unsigned long`）的函数，编译器会报 conflicting types。
+c_link "kernel32"
+
+extern "C" {
+  fn GetTickCount64(): u64
+  fn srand(seed: u32): void
+  fn rand(): i32
+}
+
+fn ffi_probe(): i32 {
+  let ticks: u64 = GetTickCount64()
+  if ticks > 0 { print("GetTickCount64 ok") } else { print("GetTickCount64 bad") }
+
+  srand(ticks as u32)
+  let a: i32 = rand()
+  let b: i32 = rand()
+  if a >= 0 { print("rand a ok") } else { print("rand a bad") }
+  if b >= 0 { print("rand b ok") } else { print("rand b bad") }
+  return 0
+}
+
+print(ffi_probe())

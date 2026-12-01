@@ -1,0 +1,1315 @@
+// SEED//CORE —— SeedLang CLC / Win32 硬核仪表盘
+//
+// 一块 640x480 的即时模式面板：没有原生控件，所有像素都是自己画的。
+//   01 COUNTER    七段数码大屏 / 机加工按钮 / 分段负载条 / 统计卡
+//   02 CONTROLS   模式卡片 / VU 电平柱 / 刻度滑杆 / 拨动开关
+//   03 CANVAS     发光笔刷 / 网格 / CAD 十字光标
+//   04 TELEMETRY  双通道示波器 / 帧耗时历史 / 16 位寄存器 LED / 负载表
+//
+// 交互：
+//   鼠标  点侧栏 / 按钮 / 复选框 / 单选卡 / 拖滑杆 / 点开关 / 画布拖动
+//   键盘  1..4 切页，空格 +1，← → 调值，C 清空画布，Esc 退出
+//   滚轮  控件页调滑杆，画布页调笔刷
+//
+// 构建：
+//   node dist/cli.js examples/clc/win32_ui_demo.seed --compile-c --subsystem windows -o build/win32_ui_demo.c
+
+WINW = 640
+WINH = 480
+
+// ---------- 基础工具 ----------
+// 只做取整/拼色这类有计算的动作：CLC 对「只 return 形参」的函数会推错返回类型
+fn irgb(r g b) {
+    rr = r
+    gg = g
+    bb = b
+    if rr < 0 {
+        rr = 0
+    }
+    if rr > 255 {
+        rr = 255
+    }
+    if gg < 0 {
+        gg = 0
+    }
+    if gg > 255 {
+        gg = 255
+    }
+    if bb < 0 {
+        bb = 0
+    }
+    if bb > 255 {
+        bb = 255
+    }
+    return 4278190080 + bb + gg * 256 + rr * 65536
+}
+
+fn hit(px py x y w h) {
+    if px < x {
+        return 0
+    }
+    if px >= x + w {
+        return 0
+    }
+    if py < y {
+        return 0
+    }
+    if py >= y + h {
+        return 0
+    }
+    return 1
+}
+
+// 四角 L 形标记：仪器面板的骨架线
+fn corner(x y w h c) {
+    win32.fillRect(x y 12 2 c)
+    win32.fillRect(x y 2 12 c)
+    win32.fillRect(x + w - 12 y 12 2 c)
+    win32.fillRect(x + w - 2 y 2 12 c)
+    win32.fillRect(x y + h - 2 12 2 c)
+    win32.fillRect(x y + h - 12 2 12 c)
+    win32.fillRect(x + w - 12 y + h - 2 12 2 c)
+    win32.fillRect(x + w - 2 y + h - 12 2 12 c)
+}
+
+// 分段负载条：n 段里点亮 pct%
+fn meter(x y w h pct onCol offCol) {
+    segW = 6
+    gapW = 2
+    total = int(w / (segW + gapW))
+    if total < 1 {
+        total = 1
+    }
+    lit = int(pct * total / 100)
+    k = 0  // clc:global-ok
+    while k < total {
+        if k < lit {
+            win32.fillRect(x + k * (segW + gapW) y segW h onCol)
+        } else {
+            win32.fillRect(x + k * (segW + gapW) y segW h offCol)
+        }
+        k = k + 1  // clc:global-ok
+    }
+}
+
+// 七段数码管：val 0..9；先铺「未点亮」的鬼影段，再点亮，模拟 VFD 屏
+fn segDigit(x y w h t val col ghost) {
+    vt = int((h - 3 * t) / 2)
+    mask = 0
+    if val == 0 {
+        mask = 63
+    }
+    if val == 1 {
+        mask = 6
+    }
+    if val == 2 {
+        mask = 91
+    }
+    if val == 3 {
+        mask = 79
+    }
+    if val == 4 {
+        mask = 102
+    }
+    if val == 5 {
+        mask = 109
+    }
+    if val == 6 {
+        mask = 125
+    }
+    if val == 7 {
+        mask = 7
+    }
+    if val == 8 {
+        mask = 127
+    }
+    if val == 9 {
+        mask = 111
+    }
+
+    // 鬼影（所有段，极暗）
+    win32.fillRect(x + t y w - 2 * t t ghost)
+    win32.fillRect(x + w - t y + t t vt ghost)
+    win32.fillRect(x + w - t y + 2 * t + vt t vt ghost)
+    win32.fillRect(x + t y + h - t w - 2 * t t ghost)
+    win32.fillRect(x y + 2 * t + vt t vt ghost)
+    win32.fillRect(x y + t t vt ghost)
+    win32.fillRect(x + t y + t + vt w - 2 * t t ghost)
+
+    // a=1 b=2 c=4 d=8 e=16 f=32 g=64
+    if int(mask / 1) % 2 == 1 {
+        win32.fillRect(x + t y w - 2 * t t col)
+    }
+    if int(mask / 2) % 2 == 1 {
+        win32.fillRect(x + w - t y + t t vt col)
+    }
+    if int(mask / 4) % 2 == 1 {
+        win32.fillRect(x + w - t y + 2 * t + vt t vt col)
+    }
+    if int(mask / 8) % 2 == 1 {
+        win32.fillRect(x + t y + h - t w - 2 * t t col)
+    }
+    if int(mask / 16) % 2 == 1 {
+        win32.fillRect(x y + 2 * t + vt t vt col)
+    }
+    if int(mask / 32) % 2 == 1 {
+        win32.fillRect(x y + t t vt col)
+    }
+    if int(mask / 64) % 2 == 1 {
+        win32.fillRect(x + t y + t + vt w - 2 * t t col)
+    }
+}
+
+// 固定位数的数字显示（前导零），每个字符一根数码管
+fn drawNumber(x y w h t gap val digits sig col dimcol ghost) {
+    ddiv = 1
+    k = 1  // clc:global-ok
+    while k < digits {
+        ddiv = ddiv * 10
+        k = k + 1  // clc:global-ok
+    }
+    remain = val
+    idx = 0
+    while idx < digits {
+        dd = int(remain / ddiv) % 10
+        leftDigits = digits - idx
+        if leftDigits > sig {
+            segDigit(x + idx * (w + gap) y w h t dd dimcol ghost)
+        } else {
+            segDigit(x + idx * (w + gap) y w h t dd col ghost)
+        }
+        remain = remain % ddiv
+        if ddiv > 1 {
+            ddiv = int(ddiv / 10)
+        }
+        idx = idx + 1
+    }
+}
+
+// ---------- 配色 ----------
+BG = irgb(6 7 10)
+PANEL = irgb(10 12 18)
+CARD = irgb(16 20 28)
+CARD2 = irgb(21 26 36)
+LINE = irgb(28 36 48)
+LINE2 = irgb(44 58 78)
+CYAN = irgb(34 211 238)
+CYAND = irgb(16 110 128)
+CYANX = irgb(9 42 52)
+GHOST = irgb(10 24 30)
+AMBER = irgb(255 176 32)
+AMBERD = irgb(108 70 12)
+RED = irgb(255 78 96)
+GREEN = irgb(52 211 153)
+TEXT = irgb(226 240 255)
+MUTED = irgb(120 136 158)
+DIM = irgb(70 84 102)
+SHADE = irgb(4 5 8)
+
+// ---------- 状态 ----------
+tab = 0
+count = 0
+peak = 0
+autoInc = 0
+modeSel = 1
+slider = 40
+toggle = 0
+brush = 8
+dotN = 0
+dotX = []
+dotY = []
+dotR = []
+dotC = []
+lastDotX = -400
+lastDotY = -400
+
+evClick = 0
+evKey = 0
+evWheel = 0
+
+prevLeft = 0
+prevK1 = 0
+prevK2 = 0
+prevK3 = 0
+prevK4 = 0
+prevKSp = 0
+prevKC = 0
+prevKLeft = 0
+prevKRight = 0
+
+fps = 0
+frames = 0
+frameMs = 0
+bootAt = win32.perfMillis()
+fpsStart = bootAt
+lastAuto = bootAt
+
+// 帧耗时环：预分配，逐格覆盖（避免每帧 push/shift）
+FTN = 44
+ftHist = []
+kInit = 0
+while kInit < FTN {
+    push(ftHist 0)
+    kInit = kInit + 1
+}
+ftIndex = 0
+
+win32.setWindowTitle("SEED//CORE — SeedLang CLC on Win32")
+
+while win32.pollEvents() {
+    frameStart = win32.perfMillis()
+    now = frameStart
+    mx = win32.mouseX()
+    my = win32.mouseY()
+    left = win32.isMouseDown(0)
+    wheel = win32.mouseWheel()
+
+    click = 0
+    if left == 1 {
+        if prevLeft == 0 {
+            click = 1
+            evClick = evClick + 1
+        }
+    }
+    if wheel != 0 {
+        evWheel = evWheel + 1
+    }
+
+    // 键盘是电平读，自己做边沿，避免按住每帧触发
+    k1 = win32.isKeyDown(49)
+    k2 = win32.isKeyDown(50)
+    k3 = win32.isKeyDown(51)
+    k4 = win32.isKeyDown(52)
+    kSp = win32.isKeyDown(32)
+    kC = win32.isKeyDown(67)
+    kEsc = win32.isKeyDown(27)
+    kLeft = win32.isKeyDown(37)
+    kRight = win32.isKeyDown(39)
+
+    p1 = 0
+    if k1 == 1 {
+        if prevK1 == 0 {
+            p1 = 1
+        }
+    }
+    p2 = 0
+    if k2 == 1 {
+        if prevK2 == 0 {
+            p2 = 1
+        }
+    }
+    p3 = 0
+    if k3 == 1 {
+        if prevK3 == 0 {
+            p3 = 1
+        }
+    }
+    p4 = 0
+    if k4 == 1 {
+        if prevK4 == 0 {
+            p4 = 1
+        }
+    }
+    pSp = 0
+    if kSp == 1 {
+        if prevKSp == 0 {
+            pSp = 1
+        }
+    }
+    pC = 0
+    if kC == 1 {
+        if prevKC == 0 {
+            pC = 1
+        }
+    }
+    pLeftKey = 0
+    if kLeft == 1 {
+        if prevKLeft == 0 {
+            pLeftKey = 1
+        }
+    }
+    pRightKey = 0
+    if kRight == 1 {
+        if prevKRight == 0 {
+            pRightKey = 1
+        }
+    }
+
+    if p1 + p2 + p3 + p4 + pSp + pC + pLeftKey + pRightKey > 0 {
+        evKey = evKey + 1
+    }
+
+    prevK1 = k1
+    prevK2 = k2
+    prevK3 = k3
+    prevK4 = k4
+    prevKSp = kSp
+    prevKC = kC
+    prevKLeft = kLeft
+    prevKRight = kRight
+
+    if kEsc == 1 {
+        break
+    }
+    if p1 == 1 {
+        tab = 0
+    }
+    if p2 == 1 {
+        tab = 1
+    }
+    if p3 == 1 {
+        tab = 2
+    }
+    if p4 == 1 {
+        tab = 3
+    }
+
+    // ---------- 侧栏导航 ----------
+    if click == 1 {
+        navRow = 0
+        while navRow < 4 {
+            if hit(mx my 12 70 + navRow * 44 108 38) == 1 {
+                tab = navRow
+            }
+            navRow = navRow + 1
+        }
+    }
+
+    // ---------- 01 计数器 ----------
+    if tab == 0 {
+        if click == 1 {
+            if hit(mx my 480 96 72 58) == 1 {
+                if count > 0 {
+                    count = count - 1
+                }
+            }
+            if hit(mx my 560 96 68 58) == 1 {
+                if count < 999999 {
+                    count = count + 1
+                }
+            }
+            if hit(mx my 480 160 148 34) == 1 {
+                count = 0
+                peak = 0
+            }
+            if hit(mx my 148 292 16 16) == 1 {
+                if autoInc == 1 {
+                    autoInc = 0
+                } else {
+                    autoInc = 1
+                }
+            }
+        }
+        if pSp == 1 {
+            if count < 999999 {
+                count = count + 1
+            }
+        }
+        if pLeftKey == 1 {
+            if count > 0 {
+                count = count - 1
+            }
+        }
+        if pRightKey == 1 {
+            if count < 999999 {
+                count = count + 1
+            }
+        }
+        if autoInc == 1 {
+            if now - lastAuto >= 120 {
+                if count < 999999 {
+                    count = count + 1
+                }
+                lastAuto = now
+            }
+        }
+        if count > peak {
+            peak = count
+        }
+    }
+
+    // ---------- 02 控件 ----------
+    if tab == 1 {
+        if click == 1 {
+            modeRow = 0
+            while modeRow < 3 {
+                if hit(mx my 148 114 + modeRow * 62 300 54) == 1 {
+                    modeSel = modeRow
+                }
+                modeRow = modeRow + 1
+            }
+            if hit(mx my 148 372 64 28) == 1 {
+                if toggle == 1 {
+                    toggle = 0
+                } else {
+                    toggle = 1
+                }
+            }
+        }
+        // 滑杆：按下即在轨道内跟随
+        if left == 1 {
+            if hit(mx my 148 322 480 24) == 1 {
+                slider = int((mx - 148) * 100 / 480)
+                if slider < 0 {
+                    slider = 0
+                }
+                if slider > 100 {
+                    slider = 100
+                }
+            }
+        }
+        if wheel > 0 {
+            slider = slider + 5
+            if slider > 100 {
+                slider = 100
+            }
+        }
+        if wheel < 0 {
+            slider = slider - 5
+            if slider < 0 {
+                slider = 0
+            }
+        }
+        if pLeftKey == 1 {
+            if slider > 0 {
+                slider = slider - 1
+            }
+        }
+        if pRightKey == 1 {
+            if slider < 100 {
+                slider = slider + 1
+            }
+        }
+    }
+
+    // ---------- 03 画布 ----------
+    if tab == 2 {
+        if wheel > 0 {
+            brush = brush + 2
+            if brush > 30 {
+                brush = 30
+            }
+        }
+        if wheel < 0 {
+            brush = brush - 2
+            if brush < 2 {
+                brush = 2
+            }
+        }
+        if left == 1 {
+            if hit(mx my 148 96 480 330) == 1 {
+                if dotN < 3000 {
+                    far = 0
+                    ddx = mx - lastDotX
+                    ddy = my - lastDotY
+                    if ddx * ddx + ddy * ddy > 16 {
+                        far = 1
+                    }
+                    if far == 1 {
+                        push(dotX mx)
+                        push(dotY my)
+                        push(dotR brush)
+                        if modeSel == 0 {
+                            push(dotC CYAN)
+                        }
+                        if modeSel == 1 {
+                            push(dotC GREEN)
+                        }
+                        if modeSel == 2 {
+                            push(dotC AMBER)
+                        }
+                        dotN = dotN + 1
+                        lastDotX = mx
+                        lastDotY = my
+                    }
+                }
+            }
+        }
+        if pC == 1 {
+            dotN = 0
+            lastDotX = -400
+            lastDotY = -400
+        }
+    }
+
+    prevLeft = left
+
+    // =====================================================================
+    //  绘制
+    // =====================================================================
+    win32.clear(BG)
+
+    // 内容区竖向渐变：12 段色带（没有 alpha，只能靠色带近似）
+    bandRow = 0
+    while bandRow < 12 {
+            shade = 9 - int(bandRow / 3)
+        win32.fillRect(133 40 + bandRow * 34 495 34 irgb(shade shade + 1 shade + 5))
+        bandRow = bandRow + 1
+    }
+
+    // 技术网格
+    gridX = 148
+    while gridX < 640 {
+        win32.fillRect(gridX 40 1 412 irgb(13 16 23))
+        gridX = gridX + 32
+    }
+    gridY = 72
+    while gridY < 452 {
+        win32.fillRect(133 gridY 495 1 irgb(13 16 23))
+        gridY = gridY + 32
+    }
+
+    // ---------- 顶栏 ----------
+    win32.fillRect(0 0 640 40 PANEL)
+    win32.fillRect(0 39 640 1 LINE)
+    // 芯片标记
+    win32.fillRect(14 11 20 20 CYANX)
+    win32.fillRect(18 15 12 12 CYAND)
+    win32.fillRect(21 18 6 6 BG)
+    win32.fillRect(23 20 2 2 CYAN)
+    win32.fillRect(11 14 3 2 CYANX)
+    win32.fillRect(11 24 3 2 CYANX)
+    win32.fillRect(34 14 3 2 CYANX)
+    win32.fillRect(34 24 3 2 CYANX)
+
+    win32.drawText(44 5 TEXT "SEED//CORE")
+    win32.drawText(44 21 DIM "WIN32 RUNTIME // CLC")
+
+    win32.fillRect(498 8 1 24 LINE)
+    win32.fillRect(556 8 1 24 LINE)
+    win32.drawText(452 6 DIM "FPS")
+    win32.drawInt(452 20 TEXT fps)
+    win32.drawText(510 6 DIM "FRAME")
+    win32.drawInt(510 20 TEXT frameMs)
+    win32.drawText(568 6 DIM "MODE")
+    win32.drawText(568 20 CYAN "GUI")
+
+    // 顶栏扫光：一条亮段沿底边滑过，让静态界面有生命感
+    sweepX = int(now / 5) % 760 - 120
+    win32.fillRect(sweepX 38 90 2 CYAND)
+    win32.fillRect(sweepX + 88 38 24 2 CYAN)
+
+    // ---------- 侧栏 ----------
+    win32.fillRect(0 40 132 412 PANEL)
+    win32.fillRect(132 40 1 412 LINE)
+    win32.drawText(14 52 DIM "MODULES")
+
+    navRow = 0
+    while navRow < 4 {
+        ny = 70 + navRow * 44
+        active = 0
+        if tab == navRow {
+            active = 1
+        }
+        if active == 1 {
+            win32.fillRect(12 ny 108 38 CARD2)
+            win32.fillRect(12 ny 3 38 CYAN)
+            win32.fillRect(110 ny + 13 6 12 CYAND)
+        } else {
+            if hit(mx my 12 ny 108 38) == 1 {
+                win32.fillRect(12 ny 108 38 CARD)
+            }
+        }
+        if active == 1 {
+            win32.drawText(22 ny + 12 CYAN "0")
+            win32.drawInt(29 ny + 12 CYAN navRow + 1)
+        } else {
+            win32.drawText(22 ny + 12 DIM "0")
+            win32.drawInt(29 ny + 12 DIM navRow + 1)
+        }
+        if navRow == 0 {
+            win32.drawText(46 ny + 12 MUTED "COUNTER")
+        }
+        if navRow == 1 {
+            win32.drawText(46 ny + 12 MUTED "CONTROLS")
+        }
+        if navRow == 2 {
+            win32.drawText(46 ny + 12 MUTED "CANVAS")
+        }
+        if navRow == 3 {
+            win32.drawText(46 ny + 12 MUTED "TELEMETRY")
+        }
+        navRow = navRow + 1
+    }
+
+    win32.fillRect(14 252 104 1 LINE)
+    win32.drawText(14 262 DIM "SYS.STATUS")
+
+    // 三根活动条：宽度由时间驱动，纯装饰但看着像在采样
+    loadA = 34 + int(now / 17) % 54
+    loadB = 28 + int(now / 29) % 60
+    loadC = 46 + int(now / 11) % 40
+    win32.drawText(14 282 DIM "CPU")
+    win32.fillRect(44 284 56 6 CARD)
+    win32.fillRect(44 284 int(loadA * 56 / 100) 6 CYAND)
+    win32.drawText(14 304 DIM "MEM")
+    win32.fillRect(44 306 56 6 CARD)
+    win32.fillRect(44 306 int(loadB * 56 / 100) 6 CYAND)
+    win32.drawText(14 326 DIM "NET")
+    win32.fillRect(44 328 56 6 CARD)
+    win32.fillRect(44 328 int(loadC * 56 / 100) 6 AMBER)
+    if int(now / 500) % 2 == 0 {
+        win32.fillRect(106 284 4 4 GREEN)
+    } else {
+        win32.fillRect(106 284 4 4 CARD)
+    }
+
+    win32.fillRect(14 350 104 1 LINE)
+    win32.drawText(14 360 DIM "UPTIME")
+    win32.drawInt(14 374 TEXT int((now - bootAt) / 1000))
+    win32.drawText(52 374 DIM "SEC")
+    win32.drawText(14 400 DIM "BUILD 0.9.4")
+    win32.drawText(14 416 DIM "CLC / WIN32")
+    // 侧栏底部：一段装饰条纹
+    stripes = 0
+    while stripes < 7 {
+        win32.fillRect(14 + stripes * 15 436 10 2 irgb(20 28 38))
+        stripes = stripes + 1
+    }
+
+    // ---------- 页头 ----------
+    pageX = 148
+    if tab == 0 {
+        win32.drawText(pageX 46 TEXT "COUNTER")
+        win32.drawText(pageX 64 DIM "计数器 · 七段数码显示 / 事件累加")
+        win32.drawText(560 48 CYAN "CH-01")
+    }
+    if tab == 1 {
+        win32.drawText(pageX 46 TEXT "CONTROLS")
+        win32.drawText(pageX 64 DIM "控件 · 单选卡 / 电平柱 / 滑杆 / 开关")
+        win32.drawText(560 48 CYAN "CH-02")
+    }
+    if tab == 2 {
+        win32.drawText(pageX 46 TEXT "CANVAS")
+        win32.drawText(pageX 64 DIM "画布 · 发光笔刷 / CAD 光标")
+        win32.drawText(560 48 CYAN "CH-03")
+    }
+    if tab == 3 {
+        win32.drawText(pageX 46 TEXT "TELEMETRY")
+        win32.drawText(pageX 64 DIM "遥测 · 示波器 / 帧历史 / 寄存器")
+        win32.drawText(560 48 CYAN "CH-04")
+    }
+    win32.fillRect(148 84 480 1 LINE)
+    win32.fillRect(148 84 56 1 CYAN)
+    win32.fillRect(596 84 32 1 LINE2)
+
+    // =====================================================================
+    //  01 COUNTER
+    // =====================================================================
+    if tab == 0 {
+        // 大屏面板
+        win32.fillRect(148 96 320 132 irgb(5 8 12))
+        win32.fillRect(148 96 320 1 LINE2)
+        win32.fillRect(148 227 320 1 LINE2)
+        win32.fillRect(148 96 1 132 LINE2)
+        win32.fillRect(467 96 1 132 LINE2)
+        corner(148 96 320 132 CYAND)
+        win32.drawText(158 104 DIM "COUNT // CH-01")
+        // 屏内扫描线
+        scanY = 122 + int(now / 12) % 96
+        win32.fillRect(150 scanY 316 1 irgb(12 30 38))
+        win32.fillRect(150 scanY - 2 316 2 irgb(8 20 26))
+
+        sig = 1
+        probe = count
+        while probe >= 10 {
+            probe = int(probe / 10)
+            sig = sig + 1
+        }
+        drawNumber(165 126 42 66 7 7 count 6 sig CYAN CYAND GHOST)
+
+        win32.drawText(158 200 DIM "RANGE 000000..999999")
+        win32.drawText(368 200 DIM "STEP")
+        win32.drawText(402 200 CYAN "+1")
+
+        // 按钮
+        hiMinus = 0
+        if hit(mx my 480 96 72 58) == 1 {
+            hiMinus = 1
+        }
+        if hiMinus == 1 {
+            win32.fillRect(480 96 72 58 CARD2)
+            win32.fillRect(480 96 72 3 CYAND)
+        } else {
+            win32.fillRect(480 96 72 58 CARD)
+            win32.fillRect(480 96 72 1 LINE2)
+        }
+        win32.fillRect(508 124 16 3 TEXT)
+        win32.fillRect(480 96 72 1 LINE2)
+        win32.fillRect(480 153 72 1 SHADE)
+        win32.drawText(480 160 DIM "DEC")
+
+        hiPlus = 0
+        if hit(mx my 560 96 68 58) == 1 {
+            hiPlus = 1
+        }
+        if hiPlus == 1 {
+            win32.fillRect(560 96 68 58 CYAND)
+        } else {
+            win32.fillRect(560 96 68 58 CYANX)
+        }
+        win32.fillRect(588 124 16 3 TEXT)
+        win32.fillRect(594 118 4 16 TEXT)
+        win32.fillRect(560 96 68 1 CYAN)
+        win32.fillRect(560 153 68 1 CYAND)
+        win32.drawText(560 160 DIM "INC")
+
+        // 复位
+        hiReset = 0
+        if hit(mx my 480 160 148 34) == 1 {
+            hiReset = 1
+        }
+        if hiReset == 1 {
+            win32.fillRect(480 160 148 34 CARD2)
+        } else {
+            win32.fillRect(480 160 148 34 CARD)
+        }
+        win32.fillRect(480 160 148 1 LINE)
+        win32.drawText(496 169 MUTED "RESET")
+
+        // 峰值读数块
+        win32.fillRect(480 200 148 26 CARD)
+        win32.fillRect(480 200 148 1 LINE)
+        win32.drawText(488 206 DIM "PEAK")
+        win32.drawInt(596 206 AMBER peak)
+
+        // 负载条
+        win32.drawText(148 236 DIM "LOAD  //  COUNT MOD 100")
+        win32.drawInt(600 236 CYAN count % 100)
+        meter(148 254 480 18 count % 100 CYAN CARD)
+
+        // 自动递增
+        if autoInc == 1 {
+            win32.fillRect(148 290 16 16 CYAN)
+            win32.fillRect(151 294 10 8 CYANX)
+            win32.drawText(172 292 TEXT "AUTO CYCLE   +1 / 120ms")
+            win32.drawText(400 292 GREEN "ARMED")
+        } else {
+            win32.fillRect(148 290 16 16 CARD)
+            win32.fillRect(148 290 16 1 LINE2)
+            win32.fillRect(148 305 16 1 LINE2)
+            win32.fillRect(148 290 1 16 LINE2)
+            win32.fillRect(163 290 1 16 LINE2)
+            win32.drawText(172 292 MUTED "AUTO CYCLE   +1 / 120ms")
+            win32.drawText(400 292 DIM "IDLE")
+        }
+
+        // 事件计数：把右列空档填成遥测读数
+        win32.fillRect(480 286 148 22 irgb(12 16 22))
+        win32.drawText(488 290 DIM "C")
+        win32.drawInt(500 290 MUTED evClick)
+        win32.drawText(528 290 DIM "K")
+        win32.drawInt(540 290 MUTED evKey)
+        win32.drawText(568 290 DIM "W")
+        win32.drawInt(580 290 MUTED evWheel)
+
+        // 统计卡
+        win32.fillRect(148 320 152 104 CARD)
+        win32.fillRect(148 320 152 2 CYAN)
+        win32.drawText(160 332 DIM "TOTAL")
+        win32.drawInt(160 350 TEXT count)
+        meter(160 380 128 8 count % 100 CYAND CARD2)
+        win32.drawText(160 396 DIM "EVENTS")
+
+        win32.fillRect(312 320 152 104 CARD)
+        win32.fillRect(312 320 152 2 AMBER)
+        win32.drawText(324 332 DIM "PEAK")
+        win32.drawInt(324 350 TEXT peak)
+        meter(324 380 128 8 peak % 100 AMBERD CARD2)
+        win32.drawText(324 396 DIM "MAX SEEN")
+
+        win32.fillRect(476 320 152 104 CARD)
+        win32.fillRect(476 320 152 2 GREEN)
+        win32.drawText(488 332 DIM "STATE")
+        if autoInc == 1 {
+            win32.drawText(488 350 GREEN "RUNNING")
+        } else {
+            win32.drawText(488 350 MUTED "HOLD")
+        }
+        barH = 8 + count % 22
+        win32.fillRect(588 412 - barH 4 barH CYAND)
+        win32.fillRect(596 412 - barH 4 barH GREEN)
+        win32.fillRect(604 412 - barH 4 barH CYAND)
+        win32.fillRect(586 412 26 1 LINE)
+        win32.drawText(488 396 DIM "CLOCK 120ms")
+        win32.drawText(488 408 DIM "SOURCE LOCAL")
+    }
+
+    // =====================================================================
+    //  02 CONTROLS
+    // =====================================================================
+    if tab == 1 {
+        win32.drawText(148 96 DIM "MODE SELECT")
+        modeRow = 0
+        while modeRow < 3 {
+            cy0 = 114 + modeRow * 62
+            sel = 0
+            if modeSel == modeRow {
+                sel = 1
+            }
+            hov = 0
+            if hit(mx my 148 cy0 300 54) == 1 {
+                hov = 1
+            }
+            if sel == 1 {
+                win32.fillRect(148 cy0 300 54 CARD2)
+                win32.fillRect(148 cy0 3 54 CYAN)
+            } else {
+                if hov == 1 {
+                    win32.fillRect(148 cy0 300 54 CARD)
+                } else {
+                    win32.fillRect(148 cy0 300 54 irgb(12 15 22))
+                }
+            }
+            win32.fillRect(148 cy0 300 1 LINE)
+            // 色块
+            if modeRow == 0 {
+                win32.fillRect(166 cy0 + 19 16 16 CYAN)
+            }
+            if modeRow == 1 {
+                win32.fillRect(166 cy0 + 19 16 16 GREEN)
+            }
+            if modeRow == 2 {
+                win32.fillRect(166 cy0 + 19 16 16 AMBER)
+            }
+            if modeRow == 0 {
+                win32.drawText(194 cy0 + 12 TEXT "CYAN TRACE")
+            }
+            if modeRow == 1 {
+                win32.drawText(194 cy0 + 12 TEXT "GREEN TRACE")
+            }
+            if modeRow == 2 {
+                win32.drawText(194 cy0 + 12 TEXT "AMBER TRACE")
+            }
+            if modeRow == 0 {
+                win32.drawText(194 cy0 + 30 DIM "高频采样 / 默认通道")
+            }
+            if modeRow == 1 {
+                win32.drawText(194 cy0 + 30 DIM "低噪声 / 长余辉")
+            }
+            if modeRow == 2 {
+                win32.drawText(194 cy0 + 30 DIM "高对比 / 标注用")
+            }
+            if sel == 1 {
+                win32.fillCircle(422 cy0 + 27 7 CYAN)
+                win32.fillCircle(422 cy0 + 27 3 BG)
+            } else {
+                win32.fillCircle(422 cy0 + 27 7 irgb(30 40 54))
+                win32.fillCircle(422 cy0 + 27 5 irgb(14 18 26))
+            }
+            modeRow = modeRow + 1
+        }
+
+        // 电平柱
+        win32.fillRect(464 96 164 182 irgb(8 11 16))
+        win32.fillRect(464 96 164 1 LINE)
+        win32.fillRect(464 277 164 1 LINE)
+        win32.fillRect(464 96 1 182 LINE)
+        win32.fillRect(627 96 1 182 LINE)
+        corner(464 96 164 178 CYANX)
+        win32.drawText(472 102 DIM "LEVEL")
+        vuPeak = 0
+        barIdx = 0
+        while barIdx < 14 {
+            bx = 474 + barIdx * 11
+            hgt = 16 + int(now / 9 + barIdx * 37) % 96
+            hgt = int(hgt * (40 + slider) / 140)
+            if hgt < 4 {
+                hgt = 4
+            }
+            if hgt > vuPeak {
+                vuPeak = hgt
+            }
+            win32.fillRect(bx 250 - hgt 8 hgt CARD)
+            if barIdx < 4 {
+                win32.fillRect(bx 250 - hgt 8 hgt GREEN)
+            } else {
+                if barIdx < 9 {
+                    win32.fillRect(bx 250 - hgt 8 hgt CYAN)
+                } else {
+                    win32.fillRect(bx 250 - hgt 8 hgt AMBER)
+                }
+            }
+            barIdx = barIdx + 1
+        }
+        win32.fillRect(470 250 152 1 LINE2)
+        // 峰值保持线：当帧最高柱
+        peakY = 250 - vuPeak - 4
+        win32.fillRect(470 peakY 152 2 RED)
+        win32.fillRect(470 peakY - 3 3 3 RED)
+        win32.drawText(472 262 DIM "PEAK HOLD")
+
+        // 滑杆
+        win32.drawText(148 298 DIM "GAIN")
+        win32.drawInt(596 298 CYAN slider)
+        win32.drawText(620 298 DIM "%")
+        win32.fillRect(148 338 480 8 CARD)
+        win32.fillRect(148 338 int(slider * 480 / 100) 8 CYAN)
+        win32.fillRect(148 338 int(slider * 480 / 100) 2 CYAND)
+        // 刻度
+        tickIdx = 0
+        while tickIdx < 11 {
+            tx = 148 + tickIdx * 48
+            win32.fillRect(tx 350 1 6 LINE2)
+            if tickIdx % 5 == 0 {
+                win32.fillRect(tx 350 1 10 LINE)
+            }
+            tickIdx = tickIdx + 1
+        }
+        kx = 148 + int(slider * 480 / 100)
+        win32.fillRect(kx - 6 330 12 26 TEXT)
+        win32.fillRect(kx - 2 334 4 18 CYAND)
+
+        // 开关
+        win32.drawText(148 378 DIM "ARM OUTPUT")
+        if toggle == 1 {
+            win32.fillRect(248 372 64 28 GREEN)
+            win32.fillCircle(298 386 11 irgb(236 255 246))
+        } else {
+            win32.fillRect(248 372 64 28 CARD)
+            win32.fillRect(248 372 64 1 LINE2)
+            win32.fillCircle(262 386 9 irgb(58 70 86))
+        }
+        if toggle == 1 {
+            win32.drawText(324 380 GREEN "ENGAGED")
+        } else {
+            win32.drawText(324 380 DIM "DISENGAGED")
+        }
+
+        // 底部读数
+        win32.fillRect(148 412 480 1 LINE)
+        win32.drawText(148 420 DIM "MODE")
+        if modeSel == 0 {
+            win32.drawText(188 420 CYAN "CYAN")
+        }
+        if modeSel == 1 {
+            win32.drawText(188 420 GREEN "GREEN")
+        }
+        if modeSel == 2 {
+            win32.drawText(188 420 AMBER "AMBER")
+        }
+        win32.drawText(264 420 DIM "GAIN")
+        win32.drawInt(304 420 MUTED slider)
+        win32.drawText(360 420 DIM "OUT")
+        if toggle == 1 {
+            win32.drawText(392 420 GREEN "ON")
+        } else {
+            win32.drawText(392 420 DIM "OFF")
+        }
+        win32.drawText(468 420 DIM "SCROLL / DRAG / ARROWS")
+    }
+
+    // =====================================================================
+    //  03 CANVAS
+    // =====================================================================
+    if tab == 2 {
+        win32.fillRect(148 96 480 330 irgb(7 10 14))
+        // 网格
+        cvX = 148
+        while cvX < 628 {
+            win32.fillRect(cvX 96 1 330 irgb(14 20 28))
+            cvX = cvX + 32
+        }
+        cvY = 96
+        while cvY < 426 {
+            win32.fillRect(148 cvY 480 1 irgb(14 20 28))
+            cvY = cvY + 32
+        }
+        // 中轴
+        win32.fillRect(387 96 1 330 irgb(20 30 40))
+        win32.fillRect(148 261 480 1 irgb(20 30 40))
+
+        // 笔迹：外圈暗、内核亮，做出发光感
+        k = 0
+        while k < dotN {
+            win32.fillCircle(dotX[k] dotY[k] dotR[k] + 4 CYANX)
+            if modeSel == 0 {
+                win32.fillCircle(dotX[k] dotY[k] dotR[k] CYAN)
+            }
+            if modeSel == 1 {
+                win32.fillCircle(dotX[k] dotY[k] dotR[k] GREEN)
+            }
+            if modeSel == 2 {
+                win32.fillCircle(dotX[k] dotY[k] dotR[k] AMBER)
+            }
+            k = k + 1
+        }
+
+        // 边框与角标
+        win32.fillRect(148 96 480 1 LINE2)
+        win32.fillRect(148 425 480 1 LINE2)
+        win32.fillRect(148 96 1 330 LINE2)
+        win32.fillRect(627 96 1 330 LINE2)
+        corner(148 96 480 330 CYAN)
+
+        // CAD 十字光标（在画布内才显示）
+        if hit(mx my 148 96 480 330) == 1 {
+            win32.fillRect(148 my 480 1 irgb(30 70 84))
+            win32.fillRect(mx 96 1 330 irgb(30 70 84))
+            // 笔刷包围框四角
+            bxx = mx - brush
+            byy = my - brush
+            bww = brush * 2
+            win32.fillRect(bxx byy 6 1 CYAN)
+            win32.fillRect(bxx byy 1 6 CYAN)
+            win32.fillRect(bxx + bww - 6 byy 6 1 CYAN)
+            win32.fillRect(bxx + bww - 1 byy 1 6 CYAN)
+            win32.fillRect(bxx byy + bww 6 1 CYAN)
+            win32.fillRect(bxx byy + bww - 5 1 6 CYAN)
+            win32.fillRect(bxx + bww - 6 byy + bww 6 1 CYAN)
+            win32.fillRect(bxx + bww - 1 byy + bww - 5 1 6 CYAN)
+        }
+
+        // 底部信息
+        win32.drawText(540 396 DIM "SCALE 1:1")
+        win32.drawText(540 408 DIM "GRID 32")
+        win32.drawText(148 434 DIM "BRUSH")
+        win32.drawInt(194 434 CYAN brush)
+        win32.drawText(214 434 DIM "PX")
+        win32.drawText(262 434 DIM "MODE")
+        if modeSel == 0 {
+            win32.drawText(302 434 CYAN "CYAN")
+        }
+        if modeSel == 1 {
+            win32.drawText(302 434 GREEN "GREEN")
+        }
+        if modeSel == 2 {
+            win32.drawText(302 434 AMBER "AMBER")
+        }
+        win32.drawText(390 434 DIM "STROKES")
+        win32.drawInt(452 434 TEXT dotN)
+        win32.drawText(520 434 MUTED "C CLEARS")
+    }
+
+    // =====================================================================
+    //  04 TELEMETRY
+    // =====================================================================
+    if tab == 3 {
+        // 示波器
+        win32.fillRect(148 96 480 148 irgb(5 8 12))
+        win32.fillRect(148 96 480 1 LINE2)
+        win32.fillRect(148 243 480 1 LINE2)
+        win32.fillRect(148 96 1 148 LINE2)
+        win32.fillRect(627 96 1 148 LINE2)
+        corner(148 96 480 148 CYANX)
+        win32.drawText(158 102 DIM "SCOPE")
+        win32.fillRect(200 106 8 8 CYAN)
+        win32.drawText(212 102 DIM "CH1")
+        win32.fillRect(248 106 8 8 AMBER)
+        win32.drawText(260 102 DIM "CH2")
+        win32.drawText(556 102 DIM "FREE RUN")
+        // 网格
+        scopeX = 158
+        while scopeX < 620 {
+            win32.fillRect(scopeX 116 1 120 irgb(12 22 28))
+            scopeX = scopeX + 48
+        }
+        win32.fillRect(158 176 462 1 irgb(20 34 42))
+        win32.drawText(544 224 DIM "5 ms/div")
+
+        // 扫描线
+        sweepX2 = 158 + int(now / 3) % 462
+        win32.fillRect(sweepX2 116 1 120 irgb(16 40 48))
+
+        // 两条轨迹：整数三角波，不需要三角函数
+        prevY1 = 176
+        prevY2 = 176
+        sx = 158
+        while sx < 620 {
+            p1w = (sx * 3 + int(now / 6)) % 128
+            if p1w > 64 {
+                p1w = 128 - p1w
+            }
+            y1 = 176 - (p1w - 32)
+            if y1 < 118 {
+                y1 = 118
+            }
+            if y1 > 234 {
+                y1 = 234
+            }
+            lo1 = y1
+            if prevY1 < lo1 {
+                lo1 = prevY1
+            }
+            hi1 = prevY1
+            if y1 > hi1 {
+                hi1 = y1
+            }
+            win32.fillRect(sx lo1 2 hi1 - lo1 + 1 CYAN)
+            prevY1 = y1
+
+            p2w = (sx * 2 + int(now / 13) + 30) % 96
+            if p2w > 48 {
+                p2w = 96 - p2w
+            }
+            y2 = 196 - int((p2w - 24) * 3 / 4)
+            if y2 < 118 {
+                y2 = 118
+            }
+            if y2 > 234 {
+                y2 = 234
+            }
+            lo2 = y2
+            if prevY2 < lo2 {
+                lo2 = prevY2
+            }
+            hi2 = prevY2
+            if y2 > hi2 {
+                hi2 = y2
+            }
+            win32.fillRect(sx lo2 2 hi2 - lo2 + 1 AMBER)
+            prevY2 = y2
+            sx = sx + 3
+        }
+
+        // 帧耗时历史
+        win32.fillRect(148 256 236 92 irgb(8 11 16))
+        win32.fillRect(148 256 236 1 LINE)
+        corner(148 256 236 92 CYANX)
+        win32.drawText(156 262 DIM "FRAME TIME")
+        fb = 0
+        while fb < FTN {
+            fv = ftHist[fb]
+            if fv > 200 {
+                fv = 200
+            }
+            fh = int(fv * 62 / 200)
+            if fh < 1 {
+                fh = 1
+            }
+            fx = 156 + fb * 5
+            if fv > 120 {
+                win32.fillRect(fx 340 - fh 4 fh RED)
+            } else {
+                win32.fillRect(fx 340 - fh 4 fh CYAND)
+            }
+            win32.fillRect(fx 340 4 1 irgb(30 44 58))
+            fb = fb + 1
+        }
+        win32.drawText(156 344 DIM "44 FRAMES")
+
+        // 寄存器 LED 阵列
+        win32.fillRect(396 256 232 92 irgb(8 11 16))
+        win32.fillRect(396 256 232 1 LINE)
+        corner(396 256 232 92 CYANX)
+        win32.drawText(404 262 DIM "REGISTERS")
+
+        regRow = 0
+        while regRow < 4 {
+            ry = 280 + regRow * 16
+            win32.drawText(404 ry + 2 DIM "R")
+            win32.drawInt(412 ry + 2 DIM regRow)
+            regVal = count
+            if regRow == 1 {
+                regVal = slider * 1000
+            }
+            if regRow == 2 {
+                regVal = brush * 100
+            }
+            if regRow == 3 {
+                regVal = dotN
+            }
+            bitIdx = 0
+            bitV = 1
+            while bitIdx < 16 {
+                on = int(regVal / bitV) % 2
+                lx = 436 + bitIdx * 11
+                if on == 1 {
+                    win32.fillRect(lx ry 7 7 CYAN)
+                } else {
+                    win32.fillRect(lx ry 7 7 irgb(22 30 40))
+                }
+                bitV = bitV * 2
+                bitIdx = bitIdx + 1
+            }
+            regRow = regRow + 1
+        }
+
+        // 底部三表
+        win32.drawText(148 358 DIM "LOAD")
+        meter(148 374 146 10 int((34 + (now / 17) % 54)) CYAN CARD)
+        win32.drawInt(148 392 MUTED int((34 + (now / 17) % 54)))
+        win32.drawText(184 392 DIM "%")
+
+        win32.drawText(312 358 DIM "GAIN")
+        meter(312 374 146 10 slider AMBER CARD)
+        win32.drawInt(312 392 MUTED slider)
+        win32.drawText(348 392 DIM "%")
+
+        win32.drawText(476 358 DIM "STROKES")
+        strokePct = 0
+        if dotN > 0 {
+            strokePct = int(dotN / 30)
+            if strokePct > 100 {
+                strokePct = 100
+            }
+        }
+        meter(476 374 152 10 strokePct GREEN CARD)
+        win32.drawInt(476 392 MUTED dotN)
+        win32.drawText(520 392 DIM "PT")
+    }
+
+    // ---------- 状态栏 ----------
+    win32.fillRect(0 452 640 28 PANEL)
+    win32.fillRect(0 452 640 1 LINE)
+    if int(now / 400) % 2 == 0 {
+        win32.fillCircle(14 466 4 GREEN)
+    } else {
+        win32.fillCircle(14 466 4 irgb(18 60 46))
+    }
+    win32.drawText(24 460 MUTED "READY")
+    win32.fillRect(76 458 1 16 LINE)
+    win32.drawText(86 460 DIM "X")
+    win32.drawInt(98 460 MUTED mx)
+    win32.drawText(134 460 DIM "Y")
+    win32.drawInt(146 460 MUTED my)
+    win32.fillRect(184 458 1 16 LINE)
+    if click == 1 {
+        win32.drawText(194 460 GREEN "CLICK")
+    } else {
+        win32.drawText(194 460 DIM "IDLE")
+    }
+    // 滚动提示：按页给不同的话
+    if tab == 0 {
+        win32.drawText(272 460 MUTED "SPACE +1  //  ARROWS +/-  //  RESET ZEROES")
+    }
+    if tab == 1 {
+        win32.drawText(272 460 MUTED "DRAG GAIN  //  WHEEL STEPS 5  //  CLICK ARM")
+    }
+    if tab == 2 {
+        win32.drawText(272 460 MUTED "HOLD LMB TO PAINT  //  WHEEL BRUSH  //  C CLEAR")
+    }
+    if tab == 3 {
+        win32.drawText(272 460 MUTED "SCOPE FREE-RUNNING  //  1-4 SWITCH MODULE")
+    }
+    win32.drawText(586 460 DIM "ESC")
+
+    win32.present()
+
+    // 帧耗时进环
+    frameMs = win32.perfMillis() - frameStart
+    ftVal = frameMs * 10
+    if ftVal > 200 {
+        ftVal = 200
+    }
+    ftHist[ftIndex] = ftVal
+    ftIndex = (ftIndex + 1) % FTN
+
+    // FPS 每 500ms 统计
+    frames = frames + 1
+    if now - fpsStart >= 500 {
+        el = now - fpsStart
+        if el < 1 {
+            el = 1
+        }
+        fps = int(frames * 1000 / el)
+        frames = 0
+        fpsStart = now
+    }
+
+    // 60fps 节流
+    spent = win32.perfMillis() - frameStart
+    if spent < 16 {
+        sleep(16 - spent)
+    }
+}

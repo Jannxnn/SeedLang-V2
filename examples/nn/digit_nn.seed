@@ -1,0 +1,698 @@
+﻿// digit_nn.seed —— 用 SeedLang 从零实现并训练一个神经网络
+//
+// 任务：识别 5x7 点阵数字（渲染到 7x9 画布，随机平移 + 像素翻转）
+// 结构：63 -> 24 (ReLU) -> 10 (Softmax)
+// 训练：交叉熵 + 手写反向传播 + 动量 SGD + L2 正则
+// 依赖：仅语言标准库（数组 / 字符串 / 数学 / 文件）
+//
+// 运行（在仓库根目录执行）：
+//   node dist/cli.js examples/nn/digit_nn.seed
+// 原生编译（CLC 后端）：
+//   node dist/cli.js examples/nn/digit_nn.seed --compile-c -o examples/nn/digit_nn.c
+//
+// 作用域说明：SeedLang 的函数体里裸赋值会写到全局作用域。本程序因此
+// 用 let 声明所有局部量，只有 W1/b1/W2/b2 等模型状态是真正的全局变量。
+
+// ================= 常量与超参数 =================
+IN = 63        // 7 x 9 画布
+HID = 24       // 隐层宽度
+OUT = 10       // 0..9 十个类别
+CW = 7
+CH = 9
+
+TR_N = 320
+TE_N = 160
+NOISE = 0.01
+EPOCHS = 6
+LR = 0.08
+MU = 0.9
+L2 = 0.0005
+BATCH = 16
+MODEL_PATH = "examples/nn/model.txt"
+
+// ================= 确定性随机数 =================
+// Park–Miller 最小标准生成器：同一种子在任何引擎上给出同一序列
+rngState = 20261126
+
+fn seed_rng(s) {
+  rngState = s % 2147483647
+  if rngState <= 0 {
+    rngState = rngState + 2147483646
+  }
+}
+
+fn rnd() {
+  rngState = (rngState * 16807) % 2147483647
+  return rngState / 2147483647.0
+}
+
+fn rnd_int(n) {
+  return toInt(floor(rnd() * n))
+}
+
+// Box–Muller：标准正态
+fn randn() {
+  let u1 = rnd()
+  while u1 < 0.0000000001 {
+    u1 = rnd()
+  }
+  let u2 = rnd()
+  return sqrt(-2.0 * log(u1)) * cos(2.0 * 3.141592653589793 * u2)
+}
+
+// ================= 点阵字模（5x7） =================
+FONT = [
+  ["01110" "10001" "10001" "10001" "10001" "10001" "01110"]
+  ["00100" "01100" "00100" "00100" "00100" "00100" "01110"]
+  ["01110" "10001" "00001" "00010" "00100" "01000" "11111"]
+  ["11111" "00010" "00100" "00010" "00001" "10001" "01110"]
+  ["00010" "00110" "01010" "10010" "11111" "00010" "00010"]
+  ["11111" "10000" "11110" "00001" "00001" "10001" "01110"]
+  ["00110" "01000" "10000" "11110" "10001" "10001" "01110"]
+  ["11111" "00001" "00010" "00100" "01000" "01000" "01000"]
+  ["01110" "10001" "10001" "01110" "10001" "10001" "01110"]
+  ["01110" "10001" "10001" "01111" "00001" "00010" "01100"]
+]
+
+// ================= 数据合成 =================
+fn flux(v) {
+  if v > 0.5 {
+    return 0.0
+  }
+  return 1.0
+}
+
+// 一个样本：字模随机平移 + 少量像素翻转，返回长度 63 的数组
+fn gen_sample(digit noise) {
+  let px = []
+  let i = 0
+  while i < IN {
+    push(px 0.0)
+    i = i + 1
+  }
+  let gx = rnd_int(3)
+  let gy = rnd_int(3)
+  let row = 0
+  while row < 7 {
+    let line = FONT[digit][row]
+    let col = 0
+    while col < 5 {
+      if substring(line col col + 1) == "1" {
+        px[(row + gy) * CW + col + gx] = 1.0
+      }
+      col = col + 1
+    }
+    row = row + 1
+  }
+  i = 0
+  while i < IN {
+    if rnd() < noise {
+      px[i] = flux(px[i])
+    }
+    i = i + 1
+  }
+  return px
+}
+
+// 数据集展平写入两个数组：xs 长度 n*IN，ys 长度 n
+fn fill_dataset(xs ys n noise seedVal) {
+  seed_rng(seedVal)
+  let i = 0
+  while i < n {
+    let d = i % 10
+    let s = gen_sample(d noise)
+    let j = 0
+    while j < IN {
+      push(xs s[j])
+      j = j + 1
+    }
+    push(ys d)
+    i = i + 1
+  }
+}
+
+// ================= 模型状态（全局） =================
+// 预置一个 double 元素，让后端能把数组推断为浮点数组（CLC 需要的类型证据）
+W1 = [0.0]
+b1 = [0.0]
+W2 = [0.0]
+b2 = [0.0]
+vW1 = [0.0]
+vb1 = [0.0]
+vW2 = [0.0]
+vb2 = [0.0]
+ACT = [0.0]       // 隐层激活缓冲（推理时复用，避免每次分配）
+LOGITS = [0.0]
+PROBS = [0.0]
+
+// He 初始化；索引 0 直接覆盖占位元素，其余 push 补齐
+fn init_model(seedVal) {
+  seed_rng(seedVal)
+  let s1 = sqrt(2.0 / IN)
+  let s2 = sqrt(2.0 / HID)
+
+  W1[0] = randn() * s1
+  let j = 1
+  while j < HID * IN {
+    push(W1 randn() * s1)
+    j = j + 1
+  }
+
+  b1[0] = 0.0
+  vb1[0] = 0.0
+  j = 1
+  while j < HID {
+    push(b1 0.0)
+    push(vb1 0.0)
+    j = j + 1
+  }
+
+  W2[0] = randn() * s2
+  j = 1
+  while j < OUT * HID {
+    push(W2 randn() * s2)
+    j = j + 1
+  }
+
+  b2[0] = 0.0
+  vb2[0] = 0.0
+  j = 1
+  while j < OUT {
+    push(b2 0.0)
+    push(vb2 0.0)
+    j = j + 1
+  }
+
+  vW1[0] = 0.0
+  j = 1
+  while j < HID * IN {
+    push(vW1 0.0)
+    j = j + 1
+  }
+
+  vW2[0] = 0.0
+  j = 1
+  while j < OUT * HID {
+    push(vW2 0.0)
+    j = j + 1
+  }
+
+  ACT[0] = 0.0
+  j = 1
+  while j < HID {
+    push(ACT 0.0)
+    j = j + 1
+  }
+
+  LOGITS[0] = 0.0
+  PROBS[0] = 0.0
+  j = 1
+  while j < OUT {
+    push(LOGITS 0.0)
+    push(PROBS 0.0)
+    j = j + 1
+  }
+}
+
+fn param_count() {
+  return len(W1) + len(b1) + len(W2) + len(b2)
+}
+
+// ================= 前向 =================
+// 结果写入全局缓冲：ACT（ReLU 隐层）、LOGITS、PROBS（softmax）
+fn forward(x) {
+  let j = 0
+  while j < HID {
+    let acc = b1[j]
+    let base = j * IN
+    let i = 0
+    while i < IN {
+      acc = acc + W1[base + i] * x[i]
+      i = i + 1
+    }
+    if acc > 0.0 {
+      ACT[j] = acc
+    } else {
+      ACT[j] = 0.0
+    }
+    j = j + 1
+  }
+
+  let k = 0
+  while k < OUT {
+    let acc = b2[k]
+    let base = k * HID
+    let j2 = 0
+    while j2 < HID {
+      acc = acc + W2[base + j2] * ACT[j2]
+      j2 = j2 + 1
+    }
+    LOGITS[k] = acc
+    k = k + 1
+  }
+
+  let mTop = LOGITS[0]
+  k = 1
+  while k < OUT {
+    if LOGITS[k] > mTop {
+      mTop = LOGITS[k]
+    }
+    k = k + 1
+  }
+
+  let z = 0.0
+  k = 0
+  while k < OUT {
+    PROBS[k] = exp(LOGITS[k] - mTop)
+    z = z + PROBS[k]
+    k = k + 1
+  }
+  k = 0
+  while k < OUT {
+    PROBS[k] = PROBS[k] / z
+    k = k + 1
+  }
+}
+
+fn predict(x) {
+  forward(x)
+  let best = 0
+  let k = 1
+  while k < OUT {
+    if PROBS[k] > PROBS[best] {
+      best = k
+    }
+    k = k + 1
+  }
+  return best
+}
+
+// ================= 反向传播 + 参数更新 =================
+// 一个 epoch：打乱 -> 小批量累积梯度 -> 动量更新；返回平均交叉熵
+fn train_epoch(xs ys n lr mu l2 batch) {
+  let idx = []
+  let i = 0
+  while i < n {
+    push(idx i)
+    i = i + 1
+  }
+  i = n - 1
+  while i > 0 {
+    let j = rnd_int(i + 1)
+    let t = idx[i]
+    idx[i] = idx[j]
+    idx[j] = t
+    i = i - 1
+  }
+
+  let gW1 = [0.0]
+  let gb1 = [0.0]
+  let gW2 = [0.0]
+  let gb2 = [0.0]
+  i = 1
+  while i < HID * IN {
+    push(gW1 0.0)
+    i = i + 1
+  }
+  i = 1
+  while i < HID {
+    push(gb1 0.0)
+    i = i + 1
+  }
+  i = 1
+  while i < OUT * HID {
+    push(gW2 0.0)
+    i = i + 1
+  }
+  i = 1
+  while i < OUT {
+    push(gb2 0.0)
+    i = i + 1
+  }
+
+  let totalLoss = 0.0
+  let b0 = 0
+  while b0 < n {
+    let bn = batch
+    if b0 + bn > n {
+      bn = n - b0
+    }
+    i = 0
+    while i < HID * IN {
+      gW1[i] = 0.0
+      i = i + 1
+    }
+    i = 0
+    while i < HID {
+      gb1[i] = 0.0
+      i = i + 1
+    }
+    i = 0
+    while i < OUT * HID {
+      gW2[i] = 0.0
+      i = i + 1
+    }
+    i = 0
+    while i < OUT {
+      gb2[i] = 0.0
+      i = i + 1
+    }
+
+    let s = 0
+    while s < bn {
+      let p = idx[b0 + s]
+      let x = slice(xs p * IN p * IN + IN)
+      let y = ys[p]
+
+      forward(x)
+      let py = PROBS[y]
+      if py < 0.000000000001 {
+        py = 0.000000000001
+      }
+      totalLoss = totalLoss - log(py)
+
+      // dL/dlogits = probs - onehot(y)
+      let k = 0
+      while k < OUT {
+        let d = PROBS[k]
+        if k == y {
+          d = d - 1.0
+        }
+        gb2[k] = gb2[k] + d
+        let base = k * HID
+        let j = 0
+        while j < HID {
+          gW2[base + j] = gW2[base + j] + d * ACT[j]
+          j = j + 1
+        }
+        k = k + 1
+      }
+
+      // 回传至隐层，穿过 ReLU
+      let dh = [0.0]
+      j = 1
+      while j < HID {
+        push(dh 0.0)
+        j = j + 1
+      }
+      k = 0
+      while k < OUT {
+        let d = PROBS[k]
+        if k == y {
+          d = d - 1.0
+        }
+        let base = k * HID
+        j = 0
+        while j < HID {
+          dh[j] = dh[j] + W2[base + j] * d
+          j = j + 1
+        }
+        k = k + 1
+      }
+      j = 0
+      while j < HID {
+        let g = dh[j]
+        if ACT[j] <= 0.0 {
+          g = 0.0
+        }
+        gb1[j] = gb1[j] + g
+        let base = j * IN
+        i = 0
+        while i < IN {
+          gW1[base + i] = gW1[base + i] + g * x[i]
+          i = i + 1
+        }
+        j = j + 1
+      }
+      s = s + 1
+    }
+
+    let inv = 1.0 / bn
+    i = 0
+    while i < HID * IN {
+      let g = gW1[i] * inv + l2 * W1[i]
+      vW1[i] = mu * vW1[i] - lr * g
+      W1[i] = W1[i] + vW1[i]
+      i = i + 1
+    }
+    i = 0
+    while i < HID {
+      vb1[i] = mu * vb1[i] - lr * gb1[i] * inv
+      b1[i] = b1[i] + vb1[i]
+      i = i + 1
+    }
+    i = 0
+    while i < OUT * HID {
+      let g = gW2[i] * inv + l2 * W2[i]
+      vW2[i] = mu * vW2[i] - lr * g
+      W2[i] = W2[i] + vW2[i]
+      i = i + 1
+    }
+    i = 0
+    while i < OUT {
+      vb2[i] = mu * vb2[i] - lr * gb2[i] * inv
+      b2[i] = b2[i] + vb2[i]
+      i = i + 1
+    }
+    b0 = b0 + bn
+  }
+  return totalLoss / n
+}
+
+// ================= 评估 =================
+fn accuracy(xs ys n) {
+  let correct = 0
+  let i = 0
+  while i < n {
+    let x = slice(xs i * IN i * IN + IN)
+    if predict(x) == ys[i] {
+      correct = correct + 1
+    }
+    i = i + 1
+  }
+  return correct / n
+}
+
+// 混淆矩阵，展平为 OUT*OUT：行=真实 列=预测
+fn confusion(xs ys n) {
+  let conf = [0.0]
+  let i = 1
+  while i < OUT * OUT {
+    push(conf 0.0)
+    i = i + 1
+  }
+  i = 0
+  while i < n {
+    let x = slice(xs i * IN i * IN + IN)
+    let p = predict(x)
+    conf[ys[i] * OUT + p] = conf[ys[i] * OUT + p] + 1.0
+    i = i + 1
+  }
+  return conf
+}
+
+// ================= 可视化 =================
+fn art(sample) {
+  let lines = []
+  let r = 0
+  while r < CH {
+    let line = ""
+    let c = 0
+    while c < CW {
+      if sample[r * CW + c] > 0.5 {
+        line = line + "##"
+      } else {
+        line = line + ".."
+      }
+      c = c + 1
+    }
+    push(lines line)
+    r = r + 1
+  }
+  return lines
+}
+
+fn show_sample(x trueLabel) {
+  forward(x)
+  let p = predict(x)
+  let lines = art(x)
+  let mark = "正确"
+  if p != trueLabel {
+    mark = "错误"
+  }
+  print("  真实 " + toString(trueLabel) + "  预测 " + toString(p) +
+        "  " + mark + "  置信 " + toString(round(PROBS[p] * 1000) / 10) + "%")
+  let r = 0
+  while r < CH {
+    print("      " + lines[r])
+    r = r + 1
+  }
+  let top = "      probs:"
+  let c = 0
+  while c < OUT {
+    if PROBS[c] > 0.01 {
+      top = top + "  " + toString(c) + "=" + toString(round(PROBS[c] * 100) / 100)
+    }
+    c = c + 1
+  }
+  print(top)
+  print("")
+}
+
+// ================= 检查点（纯文本，一行一个数） =================
+// 路径用全局 MODEL_PATH：CLC 对未标注的字符串形参缺少类型证据，改用全局可避开
+fn save_model() {
+  let parts = []
+  push(parts toString(IN) + " " + toString(HID) + " " + toString(OUT))
+  let i = 0
+  while i < len(W1) {
+    push(parts toString(W1[i]))
+    i = i + 1
+  }
+  i = 0
+  while i < len(b1) {
+    push(parts toString(b1[i]))
+    i = i + 1
+  }
+  i = 0
+  while i < len(W2) {
+    push(parts toString(W2[i]))
+    i = i + 1
+  }
+  i = 0
+  while i < len(b2) {
+    push(parts toString(b2[i]))
+    i = i + 1
+  }
+  writeFile(MODEL_PATH join(parts "\n"))
+}
+
+fn load_model() {
+  let lines = split(trim(readFile(MODEL_PATH)) "\n")
+  let head = split(lines[0] " ")
+  let inDim = toInt(head[0])
+  let hidDim = toInt(head[1])
+  let outDim = toInt(head[2])
+  let idx = 1
+  let i = 0
+  while i < hidDim * inDim {
+    W1[i] = toFloat(lines[idx])
+    idx = idx + 1
+    i = i + 1
+  }
+  i = 0
+  while i < hidDim {
+    b1[i] = toFloat(lines[idx])
+    idx = idx + 1
+    i = i + 1
+  }
+  i = 0
+  while i < outDim * hidDim {
+    W2[i] = toFloat(lines[idx])
+    idx = idx + 1
+    i = i + 1
+  }
+  i = 0
+  while i < outDim {
+    b2[i] = toFloat(lines[idx])
+    idx = idx + 1
+    i = i + 1
+  }
+}
+
+// ================= 主流程 =================
+fn main() {
+  print("==============================================================")
+  print(" digit_nn · SeedLang 手写神经网络")
+  print(" 结构 63-24-10  ReLU + Softmax   He 初始化   动量 SGD")
+  print(" 数据 5x7 点阵数字 @ 7x9 画布，随机平移 + 像素翻转")
+  print("==============================================================")
+
+  let trX = []
+  let trY = []
+  fill_dataset(trX trY TR_N NOISE 20261101)
+  let teX = []
+  let teY = []
+  fill_dataset(teX teY TE_N NOISE 20261102)
+  print("训练集 " + toString(TR_N) + " 条   测试集 " + toString(TE_N) +
+        " 条   输入 " + toString(IN) + " 维")
+
+  init_model(20261103)
+  print("可训练参数 " + toString(param_count()) + " 个（其中 W1 " + toString(len(W1)) + "）")
+  print("")
+
+  let t0 = time()
+  let epoch = 1
+  while epoch <= EPOCHS {
+    let epStart = time()
+    let loss = train_epoch(trX trY TR_N LR MU L2 BATCH)
+    let trAcc = accuracy(trX trY TR_N)
+    let teAcc = accuracy(teX teY TE_N)
+    print("epoch " + toString(epoch) + "/" + toString(EPOCHS) +
+          "  loss " + toString(round(loss * 10000) / 10000) +
+          "  acc(train) " + toString(round(trAcc * 1000) / 10) + "%" +
+          "  acc(test) " + toString(round(teAcc * 1000) / 10) + "%" +
+          "  " + toString(round(time() - epStart)) + " ms")
+    epoch = epoch + 1
+  }
+  print("")
+  print("训练完成，总耗时 " + toString(round(time() - t0)) + " ms")
+  print("最终测试集准确率 " + toString(round(accuracy(teX teY TE_N) * 10000) / 100) + "%")
+
+  let conf = confusion(teX teY TE_N)
+  print("")
+  print("混淆矩阵（行=真实 列=预测）")
+  print("     " + "  0   1   2   3   4   5   6   7   8   9")
+  let r = 0
+  while r < OUT {
+    let line = "  " + toString(r) + " "
+    let c = 0
+    while c < OUT {
+      let v = toString(toInt(conf[r * OUT + c]))
+      if len(v) == 1 {
+        v = " " + v
+      }
+      line = line + " " + v + " "
+      c = c + 1
+    }
+    print(line)
+    r = r + 1
+  }
+
+  print("")
+  print("样例（左：输入点阵  右：模型输出）")
+  let k = 0
+  let shown = 0
+  while k < TE_N and shown < 3 {
+    let x = slice(teX k * IN k * IN + IN)
+    if predict(x) == teY[k] {
+      show_sample(x teY[k])
+      shown = shown + 1
+    }
+    k = k + 1
+  }
+
+  save_model()
+  print("模型已保存 -> " + MODEL_PATH)
+
+  // 检查点回读：重新载入权重后，用一批全新采样验证
+  load_model()
+  let newX = []
+  let newY = []
+  fill_dataset(newX newY 200 NOISE 20261124)
+  let t1 = time()
+  let acc2 = accuracy(newX newY 200)
+  print("检查点回读后重新采样 200 条：准确率 " + toString(round(acc2 * 10000) / 100) +
+        "%   推理耗时 " + toString(round(time() - t1)) + " ms")
+  print("")
+  print("推理样例")
+  k = 0
+  while k < 3 {
+    let x = slice(newX k * IN k * IN + IN)
+    show_sample(x newY[k])
+    k = k + 1
+  }
+}
+
+main()
+

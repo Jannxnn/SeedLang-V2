@@ -1,0 +1,26 @@
+{
+  "generatedAt": "2026-11-18T17:46:22.841Z",
+  "mode": "steady",
+  "reps": 3,
+  "warm": 2,
+  "workloads": {
+    "scalar": {
+      "vmMs": 5.02
+    },
+    "array": {
+      "vmMs": 9.41
+    },
+    "object": {
+      "vmMs": 0.46
+    },
+    "method": {
+      "vmMs": 1.45
+    },
+    "ctor": {
+      "vmMs": 35.33
+    },
+    "fib": {
+      "vmMs": 0.01
+    }
+  }
+}

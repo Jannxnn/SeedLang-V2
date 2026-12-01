@@ -1,0 +1,42 @@
+// ============================================================
+// build_deck.seed —— 用 Seed 生成带动效的 .pptx
+//
+//   node dist/cli.js examples/seed_pptx/build_deck.seed
+//
+// 数据：deck_parts.seed（部件表，媒体是空串占位）
+// 媒体：assets/ 下的 png / gif / jpeg，运行时用 readFileBytes 读进内存
+// 打包：pptx_zip.seed（ZIP / CRC32 / 字节写出，全部纯 Seed）
+// ============================================================
+import "./pptx_zip.seed"
+import "./deck_parts.seed"
+
+OUT = "G:/Seed/examples/seed_pptx/seed_deck.pptx"
+ASSETS = "G:/Seed/examples/seed_pptx/assets/"
+
+print("seedlang -> pptx (motion deck)")
+print("parts    : " + toString(len(PART_NAMES)))
+
+BODIES = []
+i = 0
+while i < len(PART_NAMES) {
+  let nm = PART_NAMES[i]
+  let txt = PART_BODIES[i]
+  if txt == "" {
+    // 二进制部件：取路径最后一段，去 assets/ 读同名文件
+    let segs = split(nm "/")
+    let base = segs[len(segs) - 1]
+    let path = ASSETS + base
+    let bytes = readFileBytes(path)
+    if bytes == null {
+      throw "读不到媒体文件: " + path
+    }
+    push(BODIES bytes)
+    print("  media  : " + base + "  " + toString(len(bytes)) + " bytes")
+  } else {
+    push(BODIES txt)
+  }
+  i = i + 1
+}
+
+buildPptx(PART_NAMES BODIES OUT)
+print("written  : " + OUT)

@@ -1,0 +1,163 @@
+// Win32 内建 API 覆盖探针（2026-11-26）
+//
+// 用途：每个 API 调用成功后在顶行点亮一个绿色色块，配合
+//   SEED_WIN32_AUTOCLOSE=1 SEED_WIN32_AUTOCLOSE_MS=800 SEED_WIN32_DUMP_BMP=<path>
+// 由 tools/verify-clc-win32-api.js 统计色块数量，判断 API 是否真的跑通。
+// 只调用只读/无副作用 API；注册表写、shellExec、fiberSwitch 不在此列。
+//
+// 构建：
+//   node dist/cli.js examples/clc/win32_api_probe.seed --compile-c --subsystem windows -o build/win32_api_probe.c
+
+win32.setWindowTitle("SeedLang Win32 API probe")
+win32.clear(4278190080)
+
+n = 0
+
+fn mark() {
+    n = n + 1
+    win32.fillRect(n * 10 0 8 8 4278255360)
+}
+
+// ---- 窗口 / 计时 / 环境 ----
+t = win32.perfMillis()
+if t < 0 {
+    t = 0
+}
+mark()
+
+d = win32.envInt("SEED_WIN32_PROBE_MISSING" 42)
+if d == 42 {
+    mark()
+}
+
+w = win32.width()
+h = win32.height()
+if w > 0 && h > 0 {
+    mark()
+}
+
+// ---- 绘图原语 ----
+win32.fillSpan(0 20 40 4278190335)
+mark()
+
+win32.fillRect(0 30 40 20 4286647807)
+mark()
+
+win32.fillCircle(30 80 12 4294901760)
+mark()
+
+win32.setPixel(50 20 4278255360)
+mark()
+
+win32.setPixelUnsafe(51 20 4278255360)
+mark()
+
+win32.drawText(5 105 4294967295 "API")
+mark()
+
+win32.drawInt(60 105 4294967295 123)
+mark()
+
+// ---- 输入（电平/坐标读一次，不依赖真实输入） ----
+k = win32.isKeyDown(27)
+if k == 0 || k == 1 {
+    mark()
+}
+mx = win32.mouseX()
+my = win32.mouseY()
+if mx >= 0 && my >= 0 {
+    mark()
+}
+mb = win32.isMouseDown(0)
+if mb == 0 || mb == 1 {
+    mark()
+}
+mw = win32.mouseWheel()
+mark()
+
+// ---- 软件 3D ----
+win32.r3dBegin()
+mark()
+
+win32.r3dLine(0 0 0 100 100 0 4294967295)
+mark()
+
+win32.r3dTri(0 0 0 4294901760 100 0 0 4278255360 50 100 0 4278190335)
+mark()
+
+rs = win32.r3dStat(0)
+if rs >= 0 {
+    mark()
+}
+
+// ---- 批量绘制 / 脏矩形 ----
+win32.clusterBegin()
+mark()
+
+win32.clusterAddSpan(130 0 40 4286647807)
+mark()
+
+win32.clusterAddRect(0 140 40 10 4278255360)
+mark()
+
+win32.clusterAddCircle(30 170 8 4294901760)
+mark()
+
+win32.clusterFlush()
+mark()
+
+win32.dirtyBegin()
+win32.fillRect(500 300 20 20 4286647807)
+win32.clearDirty(4278190080)
+win32.dirtyEnd()
+
+// 脏区操作可能清掉顶行，这三个 mark 放在脏区流程之后重画
+mark()
+mark()
+mark()
+
+// ---- 注册表只读（键不存在时返回 0/null，不算失败） ----
+rc = win32.regSubKeyCount("HKLM" "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+mark()
+ra = win32.regSubKeyAt("HKLM" "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion" 0)
+mark()
+
+rg = win32.regGetString("HKLM" "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion" "ProductName")
+mark()
+
+// ---- 标题 ----
+win32.setWindowTitleFmt("probe %lld %lld %lld %lld %lld" 1 2 3 4 5)
+mark()
+
+win32.setWindowTitleStats(10 60 2 3 4)
+mark()
+
+// ---- 提交（pollEvents 让运行时走非阻塞消息泵，AUTOCLOSE 才能生效） ----
+win32.present()
+mark()
+
+loop = 0
+while loop < 3 {
+    alive = win32.pollEvents()
+    if alive == 0 {
+        loop = 3
+    }
+    loop = loop + 1
+}
+mark()
+
+// 把通过数画在底部，人工核对用
+win32.drawInt(5 200 4294967295 n)
+win32.present()
+
+// 持续轮询，等 AUTOCLOSE 的 WM_TIMER 触发后写 BMP 再退出。
+// pollEvents 收到 WM_QUIT 会返回 0。
+startMs = win32.perfMillis()
+elapsed = 0
+while elapsed < 3000 {
+    alive = win32.pollEvents()
+    if alive == 0 {
+        elapsed = 3000
+    }
+    elapsed = win32.perfMillis() - startMs
+}

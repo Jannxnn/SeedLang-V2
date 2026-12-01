@@ -43,19 +43,19 @@ fn cut(s n) {
 
 fn clampView() {
     if sel < 0 {
-        sel = 0
+        sel = 0  // clc:global-ok
     }
     if sel > len(view) - 1 {
-        sel = len(view) - 1
+        sel = len(view) - 1  // clc:global-ok
     }
     if sel < top {
-        top = sel
+        top = sel  // clc:global-ok
     }
     if sel > top + ROWS - 1 {
-        top = sel - ROWS + 1
+        top = sel - ROWS + 1  // clc:global-ok
     }
     if top < 0 {
-        top = 0
+        top = 0  // clc:global-ok
     }
 }
 
