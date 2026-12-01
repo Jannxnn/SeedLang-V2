@@ -39,8 +39,29 @@ void sl_win32_fill_circle(int cx, int cy, int r, uint32_t color);
 void sl_win32_draw_text(int x, int y, uint32_t color, const char *text);
 void sl_win32_draw_int(int x, int y, uint32_t color, long long value);
 
-void sl_cluster_begin(void);
-void sl_cluster_begin_direct(void);
+/** 标准对话框。SEED_WIN32_AUTOCLOSE=1 下 messageBox 立即返回 IDOK，
+ *  文件对话框返回空串，保证 CI 不卡住。返回的字符串是 malloc 出来的自有内存。 */
+int sl_win32_message_box(const char *text, const char *caption, int flags);
+char *sl_win32_open_file_dialog(const char *filter, const char *title);
+char *sl_win32_save_file_dialog(const char *filter, const char *title);
+/** 字体大小（6..96px）。name 参数保留给后续扩展，当前固定 Consolas。 */
+void sl_win32_set_font(const char *name, int size_px);
+/** 重建帧缓冲并调整窗口；返回 1 成功。范围夹在 160..2560 x 120..1600。 */
+int sl_win32_resize(int w, int h);
+/** 蜂鸣（freq 37..32767 Hz，ms 1..5000）。AUTOCLOSE 下静默。 */
+void sl_win32_beep(int freq, int ms);
+/** WAV 播放（flags: 1=异步不阻塞, 2=循环需同时置 1）；返回 0=成功。AUTOCLOSE 下静默。 */
+int sl_win32_play_sound(const char *path, int flags);
+int sl_win32_stop_sound(void);
+
+/** 即时模式控件：每帧先 pollEvents，再调用这些，最后 present。
+ *  返回 1 表示本帧被点击；一次点击只被第一个命中的控件消费。 */
+int sl_win32_ui_button(int x, int y, int w, int h, const char *label);
+int sl_win32_ui_menu(int x, int y, int w, int h, const char *label);
+/** items 用 '|' 分隔，如 "苹果|香蕉|梨"；返回新选中下标，未点击返回 -1。 */
+int sl_win32_ui_listbox(int x, int y, int w, int h, const char *items, int selected);
+
+void sl_cluster_begin(void);void sl_cluster_begin_direct(void);
 void sl_cluster_add_span(int y, int x_start, int x_end, uint32_t color);
 void sl_cluster_add_rect(int x, int y, int w, int h, uint32_t color);
 void sl_cluster_add_circle(int cx, int cy, int r, uint32_t color);
@@ -68,6 +89,24 @@ int sl_win32_mouse_x(void);
 int sl_win32_mouse_y(void);
 int sl_win32_is_mouse_down(int button);
 int sl_win32_mouse_wheel(void);
+
+/* ---- 软件 3D 光栅化（深度缓冲 + Gouraud） ----------------------------------
+ * 顶点定点编码（跨语言不传浮点数组）：
+ *   x, y : 屏幕坐标，16.16 定点（65536 = 1 像素）
+ *   z    : 1/w 的定点，scale = 1<<20；越大越近，0 视为无穷远
+ *   color: 0xAABBGGRR（同 fill_rect）
+ * 调用顺序：frame_begin() → 若干 tri()/line() → present()。
+ */
+/** 1 = D3D12 交换链接管窗口，WM_PAINT 不再贴 GDI 位图。 */
+extern int sl_win32_gpu_owned;
+
+void sl_r3d_frame_begin(void);
+void sl_r3d_tri(long long x0, long long y0, long long z0, long long c0, long long x1, long long y1,
+                long long z1, long long c1, long long x2, long long y2, long long z2, long long c2);
+void sl_r3d_line(long long x0, long long y0, long long z0, long long x1, long long y1, long long z1,
+                 long long color);
+/** which: 0 = 提交的三角形数, 1 = 通过深度测试的像素数, 2 = 被剔除的三角形数 */
+long long sl_r3d_stat(int which);
 
 #define SL_VK_LEFT    0x25
 #define SL_VK_UP      0x26

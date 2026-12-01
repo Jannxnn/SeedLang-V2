@@ -398,12 +398,134 @@ const PROBES = {
       expected: '15',
     },
   ],
+  // c_native：C 原生互操作（extern / struct / union / enum / 指针 / 定长数组 /
+  //            sizeof / offsetof / COM vtable / 函数指针）。
+  // 这组**不用解释器当基准**：这些构造在解释器/VM 里会明确报「仅 CLC 支持」，
+  // 因此用 `expected` 直接断言「重建出的编译器」产物的运行结果。
+  c_native: [
+    {
+      name: 'cn-struct-layout',
+      src: `struct Inner {
+  a: u32
+  b: u16
+}
+struct Outer {
+  id: i32
+  inner: Inner
+  buf: [u8; 4]
+}
+union Value {
+  i: u32
+  b: u8
+}
+enum Kind {
+  A = 3
+  B
+  C = 9
+}
+fn probe(): i32 {
+  print(sizeof(Outer))
+  print(offsetof(Outer inner))
+  print(offsetof(Outer buf))
+  let o: Outer = Outer { id: 7 inner: Inner { a: 1 b: 2 } buf: [4 5 6 7] }
+  print(o.id)
+  print(o.inner.a)
+  print(o.inner.b)
+  print(o.buf[2])
+  let v: Value = Value { i: 0x01020304 }
+  print(v.b)
+  print(Kind.B)
+  print(Kind.C)
+  return 0
+}
+print(probe())`,
+      expected: '16\n4\n12\n7\n1\n2\n6\n4\n4\n9\n0',
+    },
+    {
+      name: 'cn-extern-callback',
+      src: `c_import "cn_helper.h"
+
+extern "C" {
+  fn cn_add(a: i32 b: i32): i32
+  fn cn_call_cb(cb: (i32) -> i32 x: i32): i32
+}
+
+fn triple(v: i32): i32 {
+  return v * 3
+}
+
+fn probe(): i32 {
+  print(cn_add(20 22))
+  print(cn_call_cb(triple 10))
+  let f: (i32) -> i32 = triple
+  print(f(7))
+  return 0
+}
+
+print(probe())`,
+      files: {
+        'cn_helper.h': '#ifndef CN_HELPER_H\n#define CN_HELPER_H\nint cn_add(int a, int b);\nint cn_call_cb(int (*cb)(int), int x);\n#endif\n',
+        'cn_helper.c': '#include "cn_helper.h"\nint cn_add(int a, int b) { return a + b; }\nint cn_call_cb(int (*cb)(int), int x) { return cb(x) + 1; }\n',
+      },
+      cSources: ['cn_helper.c'],
+      expected: '42\n31\n21\n0',
+    },
+    {
+      // COM 风格接口：直接走 vtable，含父接口方法（base 路径）与直接方法。
+      name: 'cn-com-vtable',
+      src: `c_import "cn_com.h"
+
+extern interface IUnknown {
+  fn QueryInterface(): i32
+}
+
+extern interface IFoo : IUnknown {
+  fn Value(): i32
+  fn Add(x: i32): i32
+}
+
+extern "C" {
+  fn cn_make_foo(v: i32): *void
+}
+
+fn probe(): i32 {
+  let p: *IFoo = cn_make_foo(40) as *IFoo
+  print(p.Value())
+  print(p.Add(2))
+  print(p.QueryInterface())
+  return 0
+}
+
+print(probe())`,
+      files: {
+        'cn_com.h': '#ifndef CN_COM_H\n#define CN_COM_H\ntypedef struct CnIUnknownVtbl CnIUnknownVtbl;\ntypedef struct CnIUnknown { CnIUnknownVtbl* lpVtbl; } CnIUnknown;\nstruct CnIUnknownVtbl { int (*QueryInterface)(CnIUnknown* self); };\ntypedef struct CnIFooVtbl CnIFooVtbl;\ntypedef struct CnIFoo { CnIFooVtbl* lpVtbl; } CnIFoo;\nstruct CnIFooVtbl { CnIUnknownVtbl base; int (*Value)(CnIFoo* self); int (*Add)(CnIFoo* self, int x); };\nvoid* cn_make_foo(int v);\n#endif\n',
+        'cn_com.c': '#include "cn_com.h"\ntypedef struct { CnIFooVtbl* lpVtbl; int v; } CnFooImpl;\nstatic int cn_qi(CnIUnknown* self) { return 7; }\nstatic int cn_value(CnIFoo* self) { return ((CnFooImpl*)self)->v; }\nstatic int cn_add_m(CnIFoo* self, int x) { return ((CnFooImpl*)self)->v + x; }\nstatic CnIFooVtbl g_vtbl = { { cn_qi }, cn_value, cn_add_m };\nstatic CnFooImpl g_foo = { &g_vtbl, 0 };\nvoid* cn_make_foo(int v) { g_foo.v = v; return (void*)&g_foo; }\n',
+      },
+      cSources: ['cn_com.c'],
+      expected: '40\n42\n7\n0',
+    },
+    {
+      // c_alloc / c_free + 指针下标读写。
+      name: 'cn-pointer-alloc',
+      src: `fn probe(): i32 {
+  let p: *i32 = c_alloc(16) as *i32
+  p[0] = 11
+  p[1] = 22
+  print(p[0] + p[1])
+  c_free(p)
+  return 0
+}
+
+print(probe())`,
+      expected: '33\n0',
+    },
+  ],
 };
 
 function fail(msg) { console.error(`[FATAL] ${msg}`); process.exit(2); }
 
-function gccBuild(cFile, exeFile, work) {
-  const r = attempt(() => run(GCC, ['-O0', '-w', ...INC, cFile, '-o', exeFile, '-lm'], { cwd: work }));
+function gccBuild(cFile, exeFile, work, extra = []) {
+  const r = attempt(() => run(GCC, ['-O0', '-w', ...INC, cFile, ...extra, '-o', exeFile, '-lm'], { cwd: work }));
   return { ok: r.ok && fs.existsSync(exeFile), err: r.ok ? '' : (r.stderr || r.e || '') };
 }
 
@@ -471,7 +593,10 @@ function main() {
       const cc = attempt(() => run(stage1Exe, [sf, cFile]));
       let cRes = { fail: 'compile' };
       if (cc.ok && fs.existsSync(cFile)) {
-        const b = gccBuild(cFile, exe, work);
+        // `cSources`：探针自带的 C 辅助源文件（回调 / COM vtable 等）。
+        const extras = [];
+        if (p.cSources) for (const cs of p.cSources) extras.push(path.join(caseDir, cs));
+        const b = gccBuild(cFile, exe, work, extras);
         if (b.ok) {
           const r = attempt(() => run(exe, [], { timeout: 20000, cwd: work }));
           cRes = r.ok

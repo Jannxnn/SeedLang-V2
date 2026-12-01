@@ -131,11 +131,11 @@ function main() {
   if (!fs.existsSync(TS_CLI)) fail(`找不到 TS 编译器产物: ${TS_CLI}（先跑 npm run build）`);
   if (!attempt(() => run(GCC, ['--version'], { timeout: 15000 })).ok) fail(`不可用的 C 编译器: ${GCC}`);
 
-  const work = KEEP
-    ? fs.mkdtempSync(path.join(os.tmpdir(), 'clc-ts-accept-'))
-    : path.join(os.tmpdir(), 'clc-ts-accept');
-  if (!KEEP) { try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* 首次运行目录不存在 */ } }
-  fs.mkdirSync(work, { recursive: true });
+  /**
+   * 每次都用**唯一**临时目录：固定目录名（`clc-ts-accept`）在两份验收
+   * 并行/连续运行时会被对方清空，出现 `ENOENT ... o5.seed` 的假失败。
+   */
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'clc-ts-accept-'));
 
   console.log('=== 路径 C：TypeScript CLC 自举验收 ===\n');
   console.log(`stage0 : ${path.relative(ROOT, STAGE0)}`);

@@ -30,7 +30,9 @@ function walk(dir, out = []) {
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
+      // `tests/unit/_clc_tmp` 是单测运行时生成的临时目录（见 .gitignore），
+      // 里面的 .seed 会随测试增减、并非代码变化，扫描时跳过。
+      if (e.name === 'node_modules' || e.name.startsWith('.') || e.name === '_clc_tmp') continue;
       walk(full, out);
     } else if (e.isFile() && e.name.endsWith('.seed')) {
       out.push(full);

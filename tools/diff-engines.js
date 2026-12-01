@@ -36,7 +36,7 @@
  *   clc:divergent      两边都跑通但输出不同  -> **需要关注**
  *   clc:build-fail     生成的 C 用 gcc 编不过 -> **需要关注**
  *   clc:compile-fail   CLC 拒绝编译（且不像已知未支持特性） -> **需要关注**
- *   clc:unsupported    命中 import/export/macro/coro/async 等已知缺口（预期内）
+ *   clc:unsupported    命中 import/coro/async/await/yield 等已知缺口（预期内）
  *   clc:interp-builtin-gap  解释器缺该内置（pop/shift/sum/format…），CLC 有（预期内）
  *   clc:gui-skip       用了 win32.*，需要窗口消息循环，不参与比对
  *   clc:timeout        任一侧超时
@@ -84,7 +84,9 @@ const targets = argv.filter((a) => !a.startsWith('--') && !/^\d+$/.test(a));
 // ---------------------------------------------------------------------------
 
 /** VM 明确不提供的内置（见 docs/VM_CHARACTERISTICS.md 第 1 节） */
-const VM_MISSING_BUILTINS = ['readFile', 'writeFile', 'exists', 'listDir', 'mkdir', 'remove', 'date'];
+// 2026-11-23：date/clamp/has/isMap/replaceAll 已在 builtins/extras.js 补齐，
+// 这里只剩**有意不提供**的文件 IO（VM 沙箱边界，见 builtins/io.js）。
+const VM_MISSING_BUILTINS = ['readFile', 'writeFile', 'exists', 'listDir', 'mkdir', 'remove'];
 
 /** 结果分类 */
 const CATEGORY = {
@@ -213,12 +215,17 @@ function normalizeOutput(raw) {
 }
 
 /**
- * 解释器缺失、但 CLC / VM 支持的内置（实测，见 `tools/probe-interp-builtins.js`）。
+ * 「解释器可能缺失、但 CLC / VM 支持」的内置**候选清单**。
  *
- * ⚠️ 这些名字在解释器上**既没有全局函数、也没有方法形式** ——
- * `pop(arr)` 报 `Undefined variable: pop`，`arr.pop()` 报 `Cannot call non-function: null`。
- * 因此 `tests/seed` 语料（由 VM 驱动，见 tests/seed/test-seed-runner.js）大量使用它们时，
- * 解释器会整批失败，而 CLC 正常。这属于**解释器侧缺口**，不是 CLC 的缺陷。
+ * ⚠️ 2026-11-30 实测：这些名字现在**全部已存在**于解释器（见
+ * `notes/language-boundary-verification.md`）。清单保留仅为两处用途：
+ *   1) 单元测试 test-diff-classifier.js 的回归夹具；
+ *   2) 将来若真出现解释器未注册的内置，分类规则能识别。
+ * **不要**把本清单当作「当前缺口」的实时状态——真实缺口用
+ * `node tools/probe-interp-builtins.js` 探测。
+ *
+ * 关键：分类判据必须校验解释器的真实错误（Undefined variable: <name>），
+ * 不能只看源码里出现过这些名字，否则会把真回归洗白成 known。
  */
 const INTERP_MISSING_BUILTINS = [
   'sum', 'avg',
@@ -232,14 +239,32 @@ const INTERP_MISSING_BUILTINS = [
   'matmul', 'matAdd', 'matSub', 'matScale', 'matTranspose', 'matDet', 'matZeros', 'matIdentity',
 ];
 
-/** 依赖 `win32.*` 的脚本面向 CLC/Win32，解释器侧无此命名空间 */
+/**
+ * 去掉 SeedLang 的注释，只留代码部分。
+ *
+ * 用途：`gpu.*` / `win32.*` 的判定不能看注释 —— `cuda_tex_probe.seed` 开头
+ * 只是写了「`gpu.tex()` 当纹理采样回来…」，却因此被当成 GUI 程序，
+ * 白白套上 `--subsystem windows` 并超时。
+ */
+function stripSeedComments(source) {
+  return source.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+}
+
+/**
+ * 依赖 `win32.*` / `gpu.*` 的脚本面向 CLC/Win32，解释器侧无这两个命名空间。
+ *
+ * `gpu.*` 也要算进来：`gpu.begin/camera/light/mesh` 只是 D3D12 前门，
+ * 链接期要 `--subsystem windows` 才带 `sl_gpu_*` 运行时（seedthree.seed 这类
+ * 纯库文件没有 `win32.`，但一样只能在 GUI 目标里成程序）。
+ */
 function usesWin32Namespace(source) {
-  return /\bwin32\s*\./.test(source);
+  const code = stripSeedComments(source);
+  return /\bwin32\s*\./.test(code) || /\bgpu\s*\./.test(code);
 }
 
 function isKnownModuleGap(source, ip, vm) {
   if (!usesWin32Namespace(source)) return false;
-  return /Undefined variable:\s*win32/.test(ip.stderr + ip.stdout) && vm.ok;
+  return /Undefined variable:\s*(win32|gpu)\b/.test(ip.stderr + ip.stdout) && vm.ok;
 }
 
 /** 解释器缺某个内置（如 sum），而 VM 有 */
@@ -266,6 +291,17 @@ function classify(source, ip, vm) {
       (mentionsMissingVMBuiltin(ip.stderr + ip.stdout) || mentionsMissingVMBuiltin(vm.stderr + vm.stdout))) {
     return CATEGORY.KNOWN_BUILTIN_GAP;
   }
+  // 2026-11-23：VM 编译期检查后，有意不提供的内置（文件 IO）从"静默 null"变成
+  // 明确报错——解释器 ok、VM 失败。这仍是有意沙箱边界，不算真分歧。
+  // 关键约束：报错名必须恰好是 VM_MISSING_BUILTINS 里的名字，且源码确实调用了它，
+  // 否则不能洗白真 bug（test-diff-classifier.js 有专门用例守住）。
+  if (ip.ok && !vm.ok) {
+    const names = undefinedNames(vm.stderr + vm.stdout);
+    if (names.size > 0 && [...names].every((n) => VM_MISSING_BUILTINS.includes(n)) &&
+        [...names].some((n) => new RegExp(`\\b${n}\\s*\\(`).test(source))) {
+      return CATEGORY.KNOWN_BUILTIN_GAP;
+    }
+  }
   return CATEGORY.DIVERGENT;
 }
 
@@ -281,11 +317,10 @@ function classify(source, ip, vm) {
  *   （i32 数组错配、listDir 索引取值、includes 落到数组版却"偶然正确"）。
  *   两类都不会让解释器报错，只有差分能抓住。
  *
- * 为什么**自己调 gcc**，而不是相信 CLI 的链接结果：
- *   `src/cli/cli_clc_native.ts` 依次尝试 cl → gcc → clang → tcc，每一步都是
- *   `catch {}` 空吞 —— **报错被完全吞掉**。于是"生成的 C 有语法错"会被降级成
- *   "悄悄用 tcc 编出一个能跑的坏二进制"，表现为"编译不出原生二进制"却零诊断。
- *   这里显式用 gcc 编译生成的 .c，把 build-fail 单独拎出来，这是最有价值的信号。
+ * 为什么**自己调 gcc**，而不是只相信 CLI 的链接结果：
+ *   `src/cli/cli_clc_native.ts` 现在会记录每次编译器拒绝并在降级时打印诊断，
+ *   `SEED_CLC_STRICT_BUILD=1` 还能让降级直接失败；但 diff 工具显式用同一个 gcc
+ *   编译生成的 .c，可以把 build-fail 单独分类，避免编译器回退链的噪声干扰结论。
  */
 const CLC_CATEGORY = {
   MATCH: 'clc:match',
@@ -308,28 +343,46 @@ const CLC_CATEGORY = {
  *     **透明标记**（`parseExportStmt` 直接返回内层语句），实测 `export fn` /
  *     `export let` / `export const` / `export class` 四种形式都能编译并正确运行 ——
  *     留着它只会让所有用 export 的语料**跳过 CLC 评估**，真实回归无人发现。
- *   - `import <标识符>` **仍然准确**：CLC 的 `parseImportStmt` 要求 `import` 后面是
- *     **字符串路径**，所以 `import math` 这类命名模块确实被拒。注意
- *     `import "./x.seed"` **不会**命中该正则（`"` 不属于 `[A-Za-z_]`），
- *     而文件 import 现在是被支持的 —— 这正是想要的。
+ *   - `import <标识符>` **2026-11-30 收窄**：CLC 现在支持内置命名模块
+ *     （`CLC_BUILTIN_MODULES`，当前只有 `math`），`import math` / `import math as m`
+ *     都能编译并运行，实测三端输出一致（2 / 3 / 4,true）。但 `import http` 这类
+ *     CLC 没有实现的模块**仍然被拒**（报 `module not found`），所以判据按**模块名**
+ *     区分，不再一刀切跳过所有命名 import。
+ *     `import "./x.seed"` 不受影响（文件 import 一直支持）。
  */
 const CLC_UNSUPPORTED = [
-  [/\bimport\s+[A-Za-z_]/, 'import'],
-  [/\bmacro\s+[A-Za-z_]\w*\s*\(/, 'macro'],
-  [/\bcoro\s+[A-Za-z_]\w*\s*\(/, 'coro'],
-  [/\basync\s+fn\b/, 'async fn'],
-  [/\bawait\b/, 'await'],
-  [/\byield\b/, 'yield'],
+  /**
+   * `coro` / `async fn` / `await` / `yield` **已移除（2026-11-21）**：
+   * CLC 现在支持这些特性（async 同步降级；coro 用 Windows Fiber），
+   * 继续把它们列为 unsupported 会让使用这些特性的语料**跳过差分**，
+   * 真实回归无人发现 —— 与本文件头部警告的失效模式相同。
+   */
 ];
+
+/**
+ * CLC 支持的内置命名模块（与 `src/cli.ts` 的 `CLC_BUILTIN_MODULES` 保持一致）。
+ * 新增一个必须同步两处，否则门禁会把"已支持"当"不支持"而跳过差分。
+ */
+const CLC_BUILTIN_MODULES = new Set(['math']);
 
 function clcUnsupportedReason(source) {
   for (const [re, why] of CLC_UNSUPPORTED) if (re.test(source)) return why;
+  // 命名模块 import：白名单外的模块 CLC 没有实现，跳过差分
+  const namedImport = /\bimport\s+([A-Za-z_]\w*)/g;
+  let m;
+  while ((m = namedImport.exec(source)) !== null) {
+    if (!CLC_BUILTIN_MODULES.has(m[1])) return 'import';
+  }
   return null;
 }
 
-/** `win32.*` 需要窗口消息循环，无法在无头环境比对输出 —— 只编译不运行。 */
+/**
+ * `win32.*` / `gpu.*` 需要窗口消息循环与 D3D12 运行时，无法在无头环境比对输出
+ * —— 只编译（`--subsystem windows`）不运行。
+ */
 function usesWin32(source) {
-  return /\bwin32\s*\./.test(source);
+  const code = stripSeedComments(source);
+  return /\bwin32\s*\./.test(code) || /\bgpu\s*\./.test(code);
 }
 
 /**
@@ -366,12 +419,18 @@ function classifyClc(source, ip, clc) {
   if (clc.stage === 'gcc') return CLC_CATEGORY.BUILD_FAIL;
 
   /**
-   * 解释器缺这些内置（既无全局函数、也无方法形式），CLC 有 —— 属**解释器侧缺口**。
-   * 先判这条，否则整批 `tests/seed` 语料都会被算成 clc:divergent，把真分歧淹掉。
+   * 解释器缺某内置、CLC 有 —— 属**解释器侧缺口**，预期内。
+   *
+   * 判据必须看**解释器的真实错误**：仅凭源码里出现 `pop(...)` 就洗白是危险的——
+   * 解释器现在已补齐 pop/shift/sum/matmul 等（实测见 probe-interp-builtins.js），
+   * 若因别的原因失败也会被旧判据误判成「预期内差异」，把真回归漏掉。
+   * 只有明确报 `Undefined variable: <名字>` 且名字在候选清单里，才算已知缺口。
    */
-  if (!ip.ok && clc.ok &&
-      INTERP_MISSING_BUILTINS.some((b) => new RegExp(`\\b${b}\\s*\\(`).test(source))) {
-    return CLC_CATEGORY.INTERP_BUILTIN_GAP;
+  if (!ip.ok && clc.ok) {
+    const missing = undefinedNames(ip.stderr + ip.stdout);
+    if (missing.size > 0 && [...missing].every((n) => INTERP_MISSING_BUILTINS.includes(n))) {
+      return CLC_CATEGORY.INTERP_BUILTIN_GAP;
+    }
   }
 
   let clcOut = clc.stdout;
@@ -485,7 +544,7 @@ async function main() {
   if (CLC_MODE) {
     const gcc = resolveGcc();
     console.log(`  gcc: ${gcc}`);
-    console.log('  注：显式用 gcc 编译生成的 .c —— CLI 的编译器回退链会吞掉 gcc 报错。');
+    console.log('  注：显式用 gcc 编译生成的 .c，以便把 build-fail 与运行分歧分开。');
   }
   console.log('='.repeat(78));
 

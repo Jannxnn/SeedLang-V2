@@ -94,6 +94,14 @@ class SeedFormatter {
     }
     
     formatLine(line, indentLevel) {
+        /**
+         * **`=>` 必须整体保护**：运算符加空格的规则把 `=>` 拆成 `= >`，格式化后的
+         * 文件直接解析失败（Lexer Error: Unexpected token: >）。
+         * 先替换成哨兵、处理完再还原。`match` 的 `=>` 与箭头函数共用同一 token。
+         */
+        const ARROW = '\u0001ARROW\u0001';
+        line = line.split('=>').join(ARROW);
+
         line = this.formatSpaces(line);
         
         line = this.formatOperators(line);
@@ -103,6 +111,8 @@ class SeedFormatter {
         line = this.formatStrings(line);
         
         line = this.formatComments(line);
+
+        line = line.split(ARROW).join('=>');
         
         return line;
     }
