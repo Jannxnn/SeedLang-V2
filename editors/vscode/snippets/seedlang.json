@@ -6,7 +6,7 @@
       "\t${3:body}",
       "}"
     ],
-    "description": "Create a function declaration (params: space-separated, NO commas)"
+    "description": "函数声明（参数用空格分隔，逗号也可选）"
   },
   "Async Function": {
     "prefix": "async",
@@ -15,14 +15,14 @@
       "\t${3:body}",
       "}"
     ],
-    "description": "Create an async function"
+    "description": "异步函数"
   },
   "Arrow Function": {
     "prefix": "arrow",
     "body": [
       "(${1:params}) => ${2:expression}"
     ],
-    "description": "Create an arrow function"
+    "description": "箭头函数"
   },
   "If Statement": {
     "prefix": "if",
@@ -31,18 +31,18 @@
       "\t${2:body}",
       "}"
     ],
-    "description": "Create an if statement"
+    "description": "if 语句"
   },
   "If-Else Statement": {
     "prefix": "ifelse",
     "body": [
       "if ${1:condition} {",
-      "\t${2:then}",
+      "\t${2:thenBody}",
       "} else {",
-      "\t${3:else}",
+      "\t${3:elseBody}",
       "}"
     ],
-    "description": "Create an if-else statement"
+    "description": "if-else 语句"
   },
   "While Loop": {
     "prefix": "while",
@@ -53,12 +53,21 @@
       "\t${1:i} = ${1:i} + 1",
       "}"
     ],
-    "description": "Create a while loop (SeedLang uses while, NOT for-in)"
+    "description": "while 循环（需要显式自增；遍历集合用 for-in）"
+  },
+  "For-In Loop": {
+    "prefix": "forin",
+    "body": [
+      "for ${1:item} in ${2:collection} {",
+      "\t${3:body}",
+      "}"
+    ],
+    "description": "for-in 遍历数组 / 集合 / 协程"
   },
   "Switch Statement": {
     "prefix": "switch",
     "body": [
-      "switch ${1:value} {",
+      "switch (${1:value}) {",
       "\tcase ${2:pattern}:",
       "\t\t${3:body}",
       "\t\tbreak",
@@ -66,18 +75,28 @@
       "\t\t${4:defaultBody}",
       "}"
     ],
-    "description": "Create a switch statement"
+    "description": "switch 语句（表达式必须带括号）"
+  },
+  "Match Expression": {
+    "prefix": "match",
+    "body": [
+      "match ${1:value} {",
+      "\t${2:pattern} => ${3:result}",
+      "\t_ => ${4:fallback}",
+      "}"
+    ],
+    "description": "match 模式匹配（支持字面量 / 范围 a..b / 或模式 a | b / 守卫 if）"
   },
   "Try-Catch": {
     "prefix": "try",
     "body": [
       "try {",
       "\t${1:tryBlock}",
-      "} catch ${2:e} {",
+      "} catch (${2:e}) {",
       "\t${3:catchBlock}",
       "}"
     ],
-    "description": "Create a try-catch block"
+    "description": "try-catch（catch 的参数必须带括号）"
   },
   "Interface": {
     "prefix": "interface",
@@ -86,95 +105,74 @@
       "\t${2:property}: ${3:type}",
       "}"
     ],
-    "description": "Create an interface"
+    "description": "接口定义"
   },
   "Type Alias": {
     "prefix": "type",
     "body": [
       "type ${1:Name} = ${2:TypeExpression}"
     ],
-    "description": "Create a type alias"
+    "description": "类型别名"
   },
   "Class": {
     "prefix": "class",
     "body": [
       "class ${1:Name} {",
-      "\tfn init() {",
-      "\t\t${2:body}",
+      "\tfn init(${2:params}) {",
+      "\t\t${3:body}",
       "\t}",
       "}"
     ],
-    "description": "Create a class"
+    "description": "类定义（init 是构造器）"
   },
   "Import Statement": {
     "prefix": "import",
     "body": [
       "import ${1:module} from \"${2:path}\""
     ],
-    "description": "Create an import statement"
+    "description": "导入模块"
   },
   "Export Statement": {
     "prefix": "export",
     "body": [
       "export ${1:name}"
     ],
-    "description": "Create an export statement"
+    "description": "导出声明"
   },
   "print Output": {
     "prefix": "log",
     "body": [
       "print(\"${1:message}\")"
     ],
-    "description": "Create a print output statement (NOT print)"
-  },
-  "Symbolic Declaration": {
-    "prefix": "!s",
-    "body": [
-      "!s#v${1:A}>${2:variable} = ${3:value}"
-    ],
-    "description": "Create a symbolic declaration"
-  },
-  "Symbolic Write": {
-    "prefix": "!w",
-    "body": [
-      "!w#v${1:A}>${2:content}"
-    ],
-    "description": "Create a symbolic write action"
-  },
-  "Symbolic Question": {
-    "prefix": "?",
-    "body": [
-      "?#v${1:A}?>${2:condition}->${3:action}"
-    ],
-    "description": "Create a symbolic question"
+    "description": "print 输出一行"
   },
   "Map Function": {
     "prefix": "map",
     "body": [
       "map(${1:array} (${2:item}) => ${3:expression})"
     ],
-    "description": "Create a map function call (NO commas between args)"
+    "description": "map 映射（实参用空格分隔，逗号也可选）"
   },
   "Filter Function": {
     "prefix": "filter",
     "body": [
       "filter(${1:array} (${2:item}) => ${3:condition})"
     ],
-    "description": "Create a filter function call (NO commas between args)"
+    "description": "filter 过滤（实参用空格分隔，逗号也可选）"
   },
   "Reduce Function": {
     "prefix": "reduce",
     "body": [
       "reduce(${1:array} (${2:acc} ${3:item}) => ${4:expression} ${5:initial})"
     ],
-    "description": "Create a reduce function call (NO commas between args)"
+    "description": "reduce 归约（顺序是「数组、初值、函数」，与 JS 的 arr.reduce(fn, init) 相反）"
   },
   "Array Literal": {
     "prefix": "arr",
     "body": [
       "[${1:item1} ${2:item2} ${3:item3}]"
     ],
-    "description": "Create an array literal (NO commas between elements)"
+    "description": "数组字面量（元素用空格分隔，逗号也可选）"
   },
   "Object Literal": {
     "prefix": "obj",
@@ -184,28 +182,28 @@
       "\t${3:key2}: ${4:value2}",
       "}"
     ],
-    "description": "Create an object literal (NO commas between properties)"
+    "description": "对象字面量（属性用空格分隔，逗号也可选）"
   },
   "Range": {
     "prefix": "range",
     "body": [
       "range(${1:start} ${2:end})"
     ],
-    "description": "Create a range (NO commas between args)"
+    "description": "range 序列（实参用空格分隔，逗号也可选）"
   },
   "Length": {
     "prefix": "len",
     "body": [
       "len(${1:array})"
     ],
-    "description": "Get array/string length"
+    "description": "取数组 / 字符串长度"
   },
   "Push to Array": {
     "prefix": "push",
     "body": [
       "push(${1:array} ${2:item})"
     ],
-    "description": "Push item to array (NO commas between args)"
+    "description": "向数组追加元素（实参用空格分隔，逗号也可选）"
   },
   "Comment Block": {
     "prefix": "comment",
@@ -214,20 +212,20 @@
       " * ${1:comment}",
       " */"
     ],
-    "description": "Create a comment block"
+    "description": "块注释"
   },
   "Variable Declaration": {
     "prefix": "var",
     "body": [
       "${1:name} = ${2:value}"
     ],
-    "description": "Create a variable declaration"
+    "description": "变量赋值"
   },
   "Return Statement": {
     "prefix": "ret",
     "body": [
       "return ${1:value}"
     ],
-    "description": "Create a return statement"
+    "description": "return 语句"
   }
 }

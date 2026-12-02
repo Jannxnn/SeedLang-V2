@@ -150,6 +150,9 @@ const allTestFiles = [
     { name: 'AST Validation', file: 'unit/test-ast-validation.js', expected: 12, format: 'unit', tier: TIER_QUICK },
     { name: 'Built-in Automatic Constants', file: 'unit/test-auto-macros.js', expected: 6, format: 'unit', tier: TIER_QUICK },
     { name: 'AST Format', file: 'unit/test-format-ast.js', expected: 4, format: 'unit', tier: TIER_QUICK },
+    // 片段文件从初版就带着 parser 不认识的「符号语法」，以及 switch/catch 缺括号；
+    // 因为片段是纯数据，语言侧的测试永远看不到它。这组把它接到真解析器上。
+    { name: 'VS Code Snippets', file: 'unit/test-vscode-snippets.js', expected: 4, format: 'unit', tier: TIER_QUICK },
     // 39 条里有 2 条走 AST DB 索引，同样依赖 node:sqlite（Node >= 22.5）。
     { name: 'Language Server (LSP)', file: 'unit/test-lsp.js', expected: 39, format: 'unit', tier: TIER_QUICK, skipReasons: ['no-sqlite'] },
     // 网络 / npm 相关组串行跑：并行时曾连续多轮卡在 npm install 的 300s 子进程超时
