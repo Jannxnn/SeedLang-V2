@@ -1,5 +1,7 @@
 # Examples（CLC + Win32 对照）
 
+[← 返回根 README](../README.md)
+
 本目录已 **收窄**：仅保留 **C 后端（CLC）** 与 **Win32 / 对照基准** 相关示例。`--web` 运行时 / 跨栈 compare / 大型浏览器游戏 / sandbox / deliverables 脚本等已移除（`browser/` 不属 Web 运行时，是用能力前门驱动外部浏览器的示例，见下）；稳定性 golden 见 **`tests/deliverables/fixtures/stability-check/`**。
 
 ## 布局

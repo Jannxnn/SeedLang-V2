@@ -1,5 +1,7 @@
 # 编译器 / flag 实验脚本
 
+[← 返回根 README](../../README.md)
+
 2026-11-23 那次 `-march` 档位、`-flto`、GCC vs LLVM、AVX-512 降频实测的可复现脚本。
 结论写在 `notes/seedlang-compiler-flag-tuning.md` 与 `notes/seedlang-avx512-downclock.md`，
 这里是产出那些数字的原始程序。

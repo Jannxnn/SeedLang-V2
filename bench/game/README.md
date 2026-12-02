@@ -1,51 +1,52 @@
-# Game Bench Monitoring Guide
+# 游戏向基准门禁与趋势监控
 
-This directory contains the game-oriented benchmark gate and trend scripts.
+[← 返回根 README](../../README.md)
 
-## Scope
+本目录是游戏场景的基准门禁与趋势脚本，**不是**行业标准测评套件，也不承诺云端 CI。
 
-- Primary stability target: `G10`
-- Primary metrics:
-- `passRate` (latest 7 runs)
-- `avgP95` (latest 7 runs)
-- `stdP95` (latest 7 runs)
+## 范围
 
-## Run Commands
+- 稳定性主指标目标：`G10`
+- 主指标（均取最近 7 次运行）：
+  - `passRate` — 通过率
+  - `avgP95` — P95 均值
+  - `stdP95` — P95 标准差
 
-- CI gate (single sample):
-- `npm run bench:game:ci`
-- Trend report (non-blocking by default):
-- `npm run bench:game:trend`
-- Trend report (strict exit):
-- `npm run bench:game:trend:strict`
+## 运行命令
 
-## Monitoring Mode
+| 用途 | 命令 |
+|---|---|
+| 门禁（单次采样） | `npm run bench:game:ci` |
+| 趋势报告（默认不阻塞） | `npm run bench:game:trend` |
+| 趋势报告（严格退出码） | `npm run bench:game:trend:strict` |
 
-- Default mode: monitor only, no VM code changes.
-- Suggested low-frequency patrol:
-- once per day
-- or once after each VM runtime change
+## 监控模式
 
-## Stop Optimization Conditions
+默认**只监控、不改 VM 代码**。建议低频巡检：
 
-When all of the following are true, stop active optimization and keep monitor-only mode:
+- 每天一次，或
+- 每次改动 VM 运行时之后一次
 
-- `passRate = 100%` in recent windows
+## 停止优化条件
+
+以下条件**全部**成立时，停止主动优化，保持只监控：
+
+- 近期窗口 `passRate = 100%`
 - `avgP95 <= 2.30ms`
 - `stdP95 <= 0.22`
-- no recent `FAIL` in gate runs
+- 门禁运行中无近期 `FAIL`
 
-## Restart Optimization Conditions
+## 重启优化条件
 
-Restart targeted optimization only when at least one of the following is triggered:
+以下条件**任一**触发时，重启定向优化：
 
-- any `FAIL` appears in gate runs
-- `avgP95 > 2.4ms` for 2 consecutive runs (aggressive mode)
+- 门禁运行出现 `FAIL`
+- `avgP95 > 2.4ms` 连续 2 次（激进模式）
 - `stdP95 > 0.35`
 
-## Current Policy
+## 当前策略
 
-- Keep `G10` as the first-priority stability KPI.
-- Prefer stability over aggressive micro-optimizations.
-- Use single-axis changes only (one hotspot class per optimization round).
-- Current threshold profile is set to aggressive mode (`2.4ms` restart trigger).
+- `G10` 作为第一优先级的稳定性 KPI
+- 稳定性优先于激进的微优化
+- 单轴改动：每轮优化只处理一类热点
+- 当前阈值档位为激进模式（`2.4ms` 触发重启）
